@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .source = .{
-            .url = "git+https://github.com/google/boringssl#535cc391915c37912ff9b3edb0cff9b3c5c77db0",
-            .hash = "N-V-__8AADGOTAg2qy2JMjVSleelXVWZhf9UTIjkuioQsv9-",
+            .url = "https://github.com/google/boringssl/releases/download/0.20261105.0/boringssl-0.20261105.0.tar.gz",
+            .hash = "N-V-__8AAOmbgA5EZOl7Ab5SwaV3OYkpkxc8qGL5-G75QWBM",
         },
     },
     .paths = .{
