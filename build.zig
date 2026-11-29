@@ -353,6 +353,28 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(picoquic_lib);
 
+    const client_lib = b.addLibrary(.{
+        .name = "lyune_client",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/client_sdk.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    client_lib.root_module.addImport("xev", dep_xev.module("xev"));
+    for (include_dirs) |inc| client_lib.root_module.addIncludePath(b.path(inc));
+    client_lib.root_module.addIncludePath(b.path("src/client"));
+    client_lib.root_module.addCSourceFile(.{
+        .file = b.path("src/client/tls_init.c"),
+        .flags = &.{ "-std=c11", "-fvisibility=hidden" },
+    });
+    client_lib.root_module.linkLibrary(picoquic_lib);
+    client_lib.root_module.linkLibrary(boringssl);
+    client_lib.installHeader(b.path("src/client/lyune_client.h"), "lyune_client.h");
+    const client_step = b.step("client-sdk", "Build the native client library and C header");
+    client_step.dependOn(&b.addInstallArtifact(client_lib, .{}).step);
+
     // ==========================================================================
     // 主程序
     // ==========================================================================

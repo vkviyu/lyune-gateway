@@ -4,3 +4,4 @@ zig-out
 .comate
 .DS_Store
 zig-pkg
+/bindings/node/compile_commands.json

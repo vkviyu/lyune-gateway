@@ -57,4 +57,5 @@ fn printUsage() void {
 test {
     std.testing.refAllDecls(@This());
     _ = app;
+    _ = @import("client/tests.zig");
 }

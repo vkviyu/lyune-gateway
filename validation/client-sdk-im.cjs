@@ -1,0 +1,119 @@
+// node validation/client-sdk-im.cjs 或 electron validation/client-sdk-im.cjs。
+// 注册临时测试账号并在目标 Reactor 数据库中保留群和消息。
+const assert = require('node:assert/strict')
+const { randomUUID } = require('node:crypto')
+const dgram = require('node:dgram')
+const path = require('node:path')
+
+async function main() {
+  const { Client, GatewayError } = await import('../bindings/node/client.mjs')
+  const rawOptions = {
+    host: '127.0.0.1', port: Number(process.env.SDK_RAW_PORT ?? 8443),
+    serverName: 'localhost', caFile: process.env.SDK_CA ?? path.resolve(__dirname, '../server.crt'),
+  }
+  const wssOptions = {
+    url: process.env.SDK_WSS_URL ?? 'wss://localhost:8444/lyune/v2',
+    origin: 'http://localhost:5173',
+  }
+  const clients = []
+  const json = value => Buffer.from(JSON.stringify(value))
+  const suffix = randomUUID().slice(0, 8)
+  const password = randomUUID()
+  async function auth(c, username, action, secret = password) {
+    const result = await c.authenticate(json({ action, username, password: secret }))
+    assert.equal(result.routeKey, 0x11)
+    assert.ok(result.destId > 0n)
+    return { ...JSON.parse(result.body), destId: result.destId }
+  }
+  function command(c, session, type, fields = {}) {
+    return c.request(1, 2, json({ token: session.token, type, ...fields }), { noResponse: type === 'typing' })
+      .then(result => {
+        if (result === null) return null
+        const parsed = JSON.parse(result.body)
+        assert.equal(parsed.ok, true, parsed.error)
+        return parsed
+      })
+  }
+  async function verifyPush(sender, senderSession, receiver, group, text) {
+    let resolvePush, rejectPush
+    const push = new Promise((resolve, reject) => { resolvePush = resolve; rejectPush = reject })
+    const timer = setTimeout(() => rejectPush(new Error('PeerPushTimeout')), 8000)
+    const onPush = m => {
+      const data = JSON.parse(m.body)
+      if (data.type === 'message' && data.message.text === text) resolvePush(data.message)
+    }
+    receiver.on('push', onPush)
+    try {
+      const [{ message }, delivered] = await Promise.all([
+        command(sender, senderSession, 'send_message', { group_id: group.id, text }), push,
+      ])
+      assert.equal(delivered.id, message.id)
+      return message.id
+    } finally {
+      clearTimeout(timer)
+      receiver.off('push', onPush)
+    }
+  }
+  try {
+    // UDP sink accepts packets without handshaking. Only this deadline permits fallback.
+    const sink = dgram.createSocket('udp4')
+    await new Promise((resolve, reject) => { sink.once('error', reject); sink.bind(0, '127.0.0.1', resolve) })
+    try {
+      const fallback = await Client.connect({
+        raw: { ...rawOptions, port: sink.address().port, timeoutMs: 150 }, wss: wssOptions,
+      })
+      clients.push(fallback)
+      assert.equal(fallback.transport, 'wss')
+      fallback.close()
+    } finally { sink.close() }
+    await assert.rejects(Client.connect({
+      raw: { ...rawOptions, serverName: 'wrong-host.invalid' }, wss: wssOptions,
+    }), { code: 'TlsHandshakeFailed' })
+    if (process.env.SDK_UNTRUSTED_CA) {
+      await assert.rejects(Client.connect({
+        raw: { ...rawOptions, caFile: process.env.SDK_UNTRUSTED_CA }, wss: wssOptions,
+      }), { code: 'TlsHandshakeFailed' })
+    }
+    const raw = await Client.connectRaw(rawOptions)
+    clients.push(raw)
+    const wss = await Client.connectWss(wssOptions)
+    clients.push(wss)
+    const name = 'sdk_raw_' + suffix
+    const [a, b] = await Promise.all([auth(raw, name, 'register'), auth(wss, 'sdk_wss_' + suffix, 'register')])
+    assert.notEqual(a.destId, b.destId)
+    const login = await Client.connectWss(wssOptions)
+    clients.push(login)
+    assert.equal((await auth(login, name, 'login')).destId, a.destId)
+    login.close()
+    const bad = await Client.connectRaw(rawOptions)
+    clients.push(bad)
+    await assert.rejects(auth(bad, name, 'login', randomUUID()), e => e instanceof GatewayError && e.event.routeKey === 0x12)
+    bad.close()
+    const controller = new AbortController()
+    const abandoned = raw.request(1, 2, json({ type: 'list_groups', token: a.token }), { signal: controller.signal })
+    controller.abort()
+    await assert.rejects(abandoned, { name: 'AbortError' })
+    const { group } = await command(raw, a, 'create_group', { name: 'SDK ' + suffix })
+    await command(wss, b, 'join_group', { invite_code: group.invite_code })
+    const ids = [
+      await verifyPush(raw, a, wss, group, 'raw ' + suffix),
+      await verifyPush(wss, b, raw, group, 'wss ' + suffix),
+    ]
+    assert.equal(await command(wss, b, 'typing', { group_id: group.id }), null)
+    const [history, groups] = await Promise.all([
+      command(raw, a, 'history', { group_id: group.id }), command(raw, a, 'list_groups'),
+    ])
+    for (const id of ids) assert.ok(history.messages.some(m => m.id === id))
+    assert.ok(groups.groups.some(g => g.id === group.id))
+    console.log(JSON.stringify({ runtime: process.versions.electron ?? process.version, process: process.type ?? 'node', group: group.id, ids, push: 'both directions', authFailure: true, fallback: true, invalidCertRejected: true }))
+  } finally {
+    for (const c of clients) c.close()
+  }
+}
+
+if (process.versions.electron && process.type === 'browser') {
+  const { app } = require('electron')
+  app.whenReady().then(main).then(() => app.exit(0), e => { console.error(e); app.exit(1) })
+} else {
+  main().catch(e => { console.error(e); process.exitCode = 1 })
+}

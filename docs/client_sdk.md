@@ -1,0 +1,76 @@
+# 原生客户端 SDK
+
+Electron 桌面端的连接由主进程持有。渲染进程通过 preload 暴露的业务方法登录、发消息、订阅推送。Flutter、KMP、React Native 等原生宿主可以绑定同一份 C 头文件。当前可运行的绑定是 Node / Electron。
+
+```text
+Electron renderer → preload / IPC → Electron main
+                                     └─ bindings/node/client.mjs
+                                          └─ lyune_client.node (Node-API)
+                                               └─ liblyune_client (C ABI)
+                                                    ├─ Session + protocol
+                                                    ├─ Raw QUIC → picoquic + libxev
+                                                    └─ WSS 信封 ↔ 宿主 WebSocket
+```
+
+## 从哪里开始读
+
+1. [session.zig](../src/client/session.zig) 管理双向流编号和在途请求。客户端从 0 开始每次加 4，服务端推送使用另一组编号。收到 FIN 后用共享的 `FrameScanner` 校验 OPEN、DATA 和 EOF，从认证结果或推送中取出业务负载。
+2. [client.zig](../src/client/client.zig) 把同一个可靠交换接到两种传输。Raw 直接写 QUIC stream，WSS 复用网关的 [envelope.zig](../src/wss/envelope.zig) 产生 binary message。WSS 宿主把来包送回核心。网关拒绝、对端 RESET、空 FIN 接纳和普通响应各有独立事件。
+3. [raw.zig](../src/client/raw.zig) 复用网关已有的 [AsyncClient](../src/reactor/client.zig)，每个 SDK 客户端拥有独立的 UDP socket 和 libxev loop。TLS 校验使用调用方提供的 CA 和服务名，握手成功才允许发请求。
+4. [lyune_client.h](../src/client/lyune_client.h) 是语言绑定入口。[addon.c](../bindings/node/addon.c) 只转换句柄、字节、整数和事件。[client.mjs](../bindings/node/client.mjs) 把事件接到 Promise 和 EventEmitter，并接入宿主的 DNS、定时器和 WebSocket。
+
+## 构建和复验
+
+网关根目录使用项目锁定的 Zig 0.16.0 和已初始化的子模块。以下命令分别构建 C 库及头文件、构建包含原生库的 Node 绑定。
+
+```bash
+zig build client-sdk -Doptimize=ReleaseSafe
+node bindings/node/build.mjs
+```
+
+C 头文件在 `zig-out/include`，动态库和 `lyune_client.node` 在 `zig-out/lib`。构建脚本从当前 Node 安装目录找 `node_api.h`，也接受 `NODE_INCLUDE_DIR`。macOS 默认以 13.0 为最低部署目标，可通过 `MACOSX_DEPLOYMENT_TARGET` 覆盖。打包 Electron 时，把 `client.mjs`、`.node` 和同架构的动态库放在同一实际目录（例如应用 resources 下），主进程从该目录导入。addon 按相邻路径加载动态库。
+
+构建脚本同时生成本机的 `bindings/node/compile_commands.json`，供 clangd 解析 `addon.c`。切换 Node 安装或调整 `NODE_INCLUDE_DIR` 后，重新运行 `node bindings/node/build.mjs` 即可刷新。
+
+在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL，以及相邻的 `lyune-reactor/reactor`。下面第二条命令使用本工作区的 Electron，启动真正的 Electron 主进程。两条都可以独立运行。
+
+```bash
+./validation/run-client-sdk-im.sh
+ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron" \
+  ./validation/run-client-sdk-im.sh
+```
+
+脚本启动独立的 Gateway 和 Go Reactor，生成临时 P-256 CA、localhost 证书以及 SQLite 数据库，保留现有 IM demo 配置。默认使用 UDP 18443、TCP 18444、UDP 19443。可分别用 `SDK_RAW_PORT`、`SDK_WSS_PORT`、`SDK_REACTOR_PORT` 覆盖。如需指定已经构建的二进制，使用 `SDK_GATEWAY_BIN` 和 `SDK_REACTOR_BIN`。运行失败时日志和数据库留在打印出的临时目录，成功后自动清理。
+
+验收用两个用户注册、建群、入群，双向发送消息，并将推送 ID 与 SQLite 历史逐条核对。另测错误密码、并发请求、单请求取消、typing 的空 FIN、UDP 无响应时的 WSS 回退、错误主机名和不受信任的签发者。仓库 IM demo 的 `server.crt` 是自签的服务端叶证书，本次 Raw 客户端使用验证链的 CA 文件；验收脚本会准备完整链。
+
+## 在 Electron 主进程使用
+
+```js
+import { Client } from './bindings/node/client.mjs'
+
+const client = await Client.connect({
+  raw: { host: '127.0.0.1', port: 8443, serverName: 'localhost', caFile: '/path/to/ca.pem' },
+  wss: { url: 'wss://localhost:8444/lyune/v2', origin: 'http://localhost:5173' },
+})
+client.on('push', ({ body }) => {
+  const event = JSON.parse(body)
+  // 在这里向已获授权的窗口分发业务事件。
+})
+const json = value => Buffer.from(JSON.stringify(value))
+const grant = await client.authenticate(json({ action: 'login', username, password }))
+const { token } = JSON.parse(grant.body)
+const response = await client.request(1, 2, json({ token, type: 'list_groups' }))
+const { groups } = JSON.parse(response.body)
+// 退出账号或应用时调用 client.close()
+```
+
+`authenticate` 返回的 `destId` 是 BigInt，`ttlSeconds` 是秒数。凭据、token 与业务 JSON 的格式由 Reactor 定义。宿主可以用 `connectRaw` 或 `connectWss` 指定传输，也可以像上例一样提供两种入口。双入口模式仅在 Raw 建连超时后尝试 WSS。TLS 校验失败会返回错误；已发请求在断线后由业务层决定如何处理。WSS 的证书信任由宿主配置，Node 本地测试通过进程启动时的 `NODE_EXTRA_CA_CERTS` 指定 CA。使用其他 WebSocket 实现可以传入 `createWebSocket(url, protocol)`。
+
+`request(group, routeKey, bytes, { noResponse, timeoutMs, signal })` 默认需要业务响应。一次性上行最多 65,535 字节。下行支持分片与多帧聚合，每条流的线格式字节上限为 256 KiB，每个连接最多同时跟踪 64 条双向流。无响应模式成功时返回 `null`，网关明确拒绝时抛出带原始事件的 `GatewayError`。空 FIN 表示准入，消息持久化以 `send_message` 返回的业务结果为准。
+
+## C 宿主约定和当前范围
+
+每个客户端在同一线程上创建、驱动并销毁。Raw 使用 `poll` 非阻塞驱动 libxev，当前 Node 绑定每 5 ms 调用一次。每次驱动后用 `peek` 读取事件，处理或复制完字节后用 `pop` 释放。终止错误前已经入队的事件也应取完。WSS 宿主完成证书校验和子协议 `lyune.v2` 协商之后创建句柄，把 `LYUNE_WSS_WRITE` 事件交给 WebSocket 发送，将收到的完整 binary message 送回 `feed_wss`。
+
+本阶段针对单节点可靠消息。Raw 拨号使用 IPv4，客户端支持一次性上行、整条下行和接收服务端推送。持续上行、双传输对等的 datagram 接口、集群 redirect 后重连认证，以及移动端绑定仍待实现。远程 Linux 与移动设备的实际运行验证仍在后续阶段。
