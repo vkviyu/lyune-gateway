@@ -10,55 +10,62 @@ import (
 const (
 	ALPN        = "lyune/2"
 	MaxBodySize = 1<<16 - 1
-)
 
-type FrameType uint8
+	FlagEOF    Flags = 1 << 0
+	FlagReport Flags = 1 << 1
+	knownFlags       = FlagEOF | FlagReport | Flags(1<<2)
 
-const (
 	FrameOpen FrameType = 0x00
 	FrameData FrameType = 0x01
-)
 
-type DestKind uint8
-
-const (
 	DestGateway   DestKind = 0x00
 	DestService   DestKind = 0x01
 	DestPeer      DestKind = 0x02
 	DestMulticast DestKind = 0x03
+
+	ResponseRequired ResponseMode = 0x00
+	ResponseNone     ResponseMode = 0x01
+
+	ControlHeartbeat    uint8 = 0x00
+	ControlHeartbeatAck uint8 = 0x01
+	ControlPing         uint8 = 0x02
+	ControlPong         uint8 = 0x03
+	ControlAuthRequest  uint8 = 0x10
+	ControlAuthSuccess  uint8 = 0x11
+	ControlAuthFailure  uint8 = 0x12
+	ControlKickOff      uint8 = 0x20
+	ControlDisconnect   uint8 = 0x21
+	ControlForceClose   uint8 = 0x22
+	ControlRedirect     uint8 = 0x23
+	ControlGatewayError uint8 = 0xF0
 )
 
-type Flags uint8
+type (
+	FrameType uint8
 
-const (
-	FlagEOF    Flags = 1 << 0
-	FlagReport Flags = 1 << 1
-	knownFlags       = FlagEOF | FlagReport | Flags(1<<2)
+	DestKind uint8
+
+	Flags uint8
+
+	ResponseMode uint8
+
+	Header struct {
+		Type     FrameType    `json:"type"`
+		Flags    Flags        `json:"flags"`
+		BodyLen  uint16       `json:"body_len"`
+		DestKind DestKind     `json:"dest_kind"`
+		Response ResponseMode `json:"response_mode"`
+		Group    uint8        `json:"group"`
+		RouteKey uint8        `json:"route_key"`
+	}
+
+	Frame struct {
+		Header Header `json:"header"`
+		Body   []byte `json:"-"`
+	}
 )
 
 func (f Flags) IsEOF() bool { return f&FlagEOF != 0 }
-
-type ResponseMode uint8
-
-const (
-	ResponseRequired ResponseMode = 0x00
-	ResponseNone     ResponseMode = 0x01
-)
-
-type Header struct {
-	Type     FrameType    `json:"type"`
-	Flags    Flags        `json:"flags"`
-	BodyLen  uint16       `json:"body_len"`
-	DestKind DestKind     `json:"dest_kind"`
-	Response ResponseMode `json:"response_mode"`
-	Group    uint8        `json:"group"`
-	RouteKey uint8        `json:"route_key"`
-}
-
-type Frame struct {
-	Header Header `json:"header"`
-	Body   []byte `json:"-"`
-}
 
 var (
 	ErrUnknownFrameType = errors.New("unknown frame type")
@@ -142,43 +149,55 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	return &Frame{Header: header, Body: body}, nil
 }
 
-func WriteFrame(w io.Writer, frame *Frame) error {
+func MarshalFrame(frame *Frame) ([]byte, error) {
 	if len(frame.Body) > MaxBodySize {
-		return ErrBodyTooLarge
+		return nil, ErrBodyTooLarge
 	}
 	if frame.Header.Flags&^knownFlags != 0 || (frame.Header.Type == FrameData && frame.Header.Flags&FlagReport != 0) {
-		return ErrReservedBits
+		return nil, ErrReservedBits
 	}
 
 	headerSize := 4
 	if frame.Header.Type == FrameOpen {
 		headerSize = 8
 		if err := validateDest(frame.Header.DestKind); err != nil {
-			return err
+			return nil, err
+		}
+		if err := validateResponse(frame.Header.Response); err != nil {
+			return nil, err
 		}
 	} else if frame.Header.Type != FrameData {
-		return ErrUnknownFrameType
+		return nil, ErrUnknownFrameType
 	}
 
-	header := make([]byte, headerSize)
-	header[0] = byte(frame.Header.Type)
-	header[1] = byte(frame.Header.Flags)
-	binary.BigEndian.PutUint16(header[2:4], uint16(len(frame.Body)))
+	encoded := make([]byte, headerSize+len(frame.Body))
+	encoded[0] = byte(frame.Header.Type)
+	encoded[1] = byte(frame.Header.Flags)
+	binary.BigEndian.PutUint16(encoded[2:4], uint16(len(frame.Body)))
 	if frame.Header.Type == FrameOpen {
-		header[4] = byte(frame.Header.DestKind)
-		if err := validateResponse(frame.Header.Response); err != nil {
+		encoded[4] = byte(frame.Header.DestKind)
+		encoded[5] = byte(frame.Header.Response)
+		encoded[6] = frame.Header.Group
+		encoded[7] = frame.Header.RouteKey
+	}
+	copy(encoded[headerSize:], frame.Body)
+	return encoded, nil
+}
+
+func WriteFrame(w io.Writer, frame *Frame) error {
+	encoded, err := MarshalFrame(frame)
+	if err != nil {
+		return err
+	}
+	for len(encoded) > 0 {
+		n, err := w.Write(encoded)
+		if err != nil {
 			return err
 		}
-		header[5] = byte(frame.Header.Response)
-		header[6] = frame.Header.Group
-		header[7] = frame.Header.RouteKey
-	}
-	if _, err := w.Write(header); err != nil {
-		return err
-	}
-	if len(frame.Body) > 0 {
-		_, err := w.Write(frame.Body)
-		return err
+		if n <= 0 || n > len(encoded) {
+			return io.ErrShortWrite
+		}
+		encoded = encoded[n:]
 	}
 	return nil
 }

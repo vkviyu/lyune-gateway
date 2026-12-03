@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/wire"
+	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/agent"
+	agentconfig "github.com/vkviyu/lyune-gateway/validation/client-agent/internal/config"
+	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
 	"golang.org/x/net/websocket"
 )
 
@@ -99,9 +101,9 @@ func TestBackendHalfCloseValidationAgent(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			conn := connectHalfCloseAgent(t, ctx, rawAddr)
-			done := make(chan exchangeResult, 1)
+			done := make(chan agent.ExchangeResult, 1)
 			go func() {
-				done <- runExchange(ctx, conn, exchangeRequest{
+				done <- agent.RunExchange(ctx, conn, agent.ExchangeRequest{
 					Kind: "service", Group: 1, Chunks: []string{"agent-head", "agent-tail"},
 					DelayMS: 500, TimeoutMS: 6000, ResponseMode: "required",
 				})
@@ -151,11 +153,11 @@ func TestBackendHalfCloseValidationAgent(t *testing.T) {
 				t.Fatal("validation agent did not complete")
 			}
 			// Prove the physical connection survives cancellation/half close.
-			ping := runExchange(ctx, conn, exchangeRequest{
-				Kind: "control", RouteKey: 2, Chunks: []string{"after-half-close"},
+			ping := agent.RunExchange(ctx, conn, agent.ExchangeRequest{
+				Kind: "control", RouteKey: wire.ControlPing, Chunks: []string{"after-half-close"},
 				TimeoutMS: 1000, ResponseMode: "required",
 			})
-			if ping.Error != "" || len(ping.ResponseFrames) != 1 || ping.ResponseFrames[0].RouteKey != 3 || ping.ResponseFrames[0].Body != "after-half-close" {
+			if ping.Error != "" || len(ping.ResponseFrames) != 1 || ping.ResponseFrames[0].RouteKey != wire.ControlPong || ping.ResponseFrames[0].Body != "after-half-close" {
 				t.Fatalf("same-connection ping failed: %+v", ping)
 			}
 			t.Log("real agent exchange retained business response; same-connection ping passed")
@@ -186,15 +188,15 @@ func connectHalfCloseAgent(t *testing.T, ctx context.Context, addr string) *quic
 	t.Helper()
 	// Reuse the real validation agent connect path. Explicit stream operations
 	// let the next upload depend on receipt of FIN instead of a timed delay.
-	a := &Agent{}
+	srv := agent.New(agentconfig.Config{})
 	req := httptest.NewRequestWithContext(ctx, "POST", "/api/connect", strings.NewReader(fmt.Sprintf(
 		`{"address":%q,"server_name":"localhost","insecure_skip_verify":true}`, addr)))
 	w := httptest.NewRecorder()
-	a.handleConnect(w, req)
+	srv.Handler().ServeHTTP(w, req)
 	if w.Code != 200 {
 		t.Fatalf("agent connect: %s", w.Body.String())
 	}
-	conn, err := a.connection()
+	conn, err := srv.DiagnosticConn()
 	halfCloseCheck(t, err)
 	t.Cleanup(func() { _ = conn.CloseWithError(0, "test done") })
 	return conn

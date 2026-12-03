@@ -7,23 +7,35 @@ import (
 	"testing"
 )
 
+type shortWriter struct {
+	bytes.Buffer
+	limit int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	if len(p) > w.limit {
+		p = p[:w.limit]
+	}
+	return w.Buffer.Write(p)
+}
+
 func TestRoundTripExchange(t *testing.T) {
 	open, _ := NewOpen(DestService, 1, 0, ResponseRequired, 0, []byte("first"))
 	data, _ := NewData(FlagEOF, []byte("last"))
 
-	var encoded bytes.Buffer
-	if err := WriteFrame(&encoded, open); err != nil {
+	encoded := &shortWriter{limit: 3}
+	if err := WriteFrame(encoded, open); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteFrame(&encoded, data); err != nil {
+	if err := WriteFrame(encoded, data); err != nil {
 		t.Fatal(err)
 	}
 
-	gotOpen, err := ReadFrame(&encoded)
+	gotOpen, err := ReadFrame(&encoded.Buffer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotData, err := ReadFrame(&encoded)
+	gotData, err := ReadFrame(&encoded.Buffer)
 	if err != nil {
 		t.Fatal(err)
 	}
