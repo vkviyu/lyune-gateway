@@ -32,7 +32,7 @@ C 头文件在 `zig-out/include`，动态库和 `lyune_client.node` 在 `zig-out
 
 构建脚本同时生成本机的 `bindings/node/compile_commands.json`，供 clangd 解析 `addon.c`。切换 Node 安装或调整 `NODE_INCLUDE_DIR` 后，重新运行 `node bindings/node/build.mjs` 即可刷新。
 
-在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL，以及相邻的 `lyune-reactor/reactor`。下面第二条命令使用本工作区的 Electron，启动真正的 Electron 主进程。两条都可以独立运行。
+在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL、sqlite3，以及相邻的 `lyune-reactor/reactor`。下面第二条命令使用本工作区的 Electron，启动真正的 Electron 主进程。两条都可以独立运行。
 
 ```bash
 ./validation/run-client-sdk-im.sh
@@ -40,9 +40,11 @@ ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Ele
   ./validation/run-client-sdk-im.sh
 ```
 
-脚本启动独立的 Gateway 和 Go Reactor，生成临时 P-256 CA、localhost 证书以及 SQLite 数据库，保留现有 IM demo 配置。默认使用 UDP 18443、TCP 18444、UDP 19443。可分别用 `SDK_RAW_PORT`、`SDK_WSS_PORT`、`SDK_REACTOR_PORT` 覆盖。如需指定已经构建的二进制，使用 `SDK_GATEWAY_BIN` 和 `SDK_REACTOR_BIN`。运行失败时日志和数据库留在打印出的临时目录，成功后自动清理。
+脚本启动独立的 Gateway 和 Go Reactor，生成临时 P-256 CA、多域名证书以及两个独立 SQLite 数据库，保留现有 IM demo 配置。默认使用 UDP 18443、TCP 18444、UDP 19443 和 19444。可分别用 `SDK_RAW_PORT`、`SDK_WSS_PORT`、`SDK_REACTOR_PORT`、`SDK_SECOND_REACTOR_PORT` 覆盖。如需指定已经构建的二进制，使用 `SDK_GATEWAY_BIN` 和 `SDK_REACTOR_BIN`。运行失败时日志和数据库留在打印出的临时目录，成功后自动清理。
 
 验收用两个用户注册、建群、入群，双向发送消息，并将推送 ID 与 SQLite 历史逐条核对。另测错误密码、并发请求、单请求取消、typing 的空 FIN、UDP 无响应时的 WSS 回退、错误主机名和不受信任的签发者。仓库 IM demo 的 `server.crt` 是自签的服务端叶证书，本次 Raw 客户端使用验证链的 CA 文件；验收脚本会准备完整链。
+
+脚本还会切换到具名 realm，在运行中的 Gateway 追加第二个认证后端，验证不同密码、认证路由、SNI 别名及策略变更被拒后的连接行为。见[本次 Mac 验收](validation.md#按-realm-认证与-im-回归)。
 
 ## 在 Electron 主进程使用
 

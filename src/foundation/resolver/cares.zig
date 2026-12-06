@@ -175,7 +175,8 @@ pub const CaresResolver = struct {
         var service_buf: [16]u8 = undefined;
         const service = std.fmt.bufPrintZ(&service_buf, "{}", .{port}) catch return error.InvalidHost;
         var hints: c.struct_ares_addrinfo_hints = std.mem.zeroes(c.struct_ares_addrinfo_hints);
-        hints.ai_family = std.posix.AF.UNSPEC;
+        // 后端 AsyncClient 的 UDP socket 绑定 IPv4。只取可通过该 socket 发送的地址。
+        hints.ai_family = std.posix.AF.INET;
         hints.ai_socktype = std.posix.SOCK.DGRAM;
         hints.ai_flags = c.ARES_AI_ADDRCONFIG;
 
@@ -420,7 +421,7 @@ test "CaresResolver resolves localhost asynchronously" {
 
     try std.testing.expect(ctx.done);
     switch (ctx.result.?) {
-        .address => {},
+        .address => |address| try std.testing.expect(address == .ip4),
         .err => |err| return err,
     }
 }

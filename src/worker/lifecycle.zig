@@ -47,7 +47,7 @@ pub fn revokeAdmission(self: *GatewayWorker, ctx: *ConnectionContext, reason: Ev
 }
 
 fn publish(self: *GatewayWorker, ctx: *ConnectionContext, kind: EventKind, reason: Event.Reason) void {
-    const route = self.auth_policy.lifecycle_route orelse return;
+    const route = ctx.auth_policy.lifecycle_route orelse return;
     const now = quic.c.currentTime();
     if (kind == .online) ctx.lifecycle_refreshed_at = now;
     ctx.lifecycle_sequence +%= 1;

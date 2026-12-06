@@ -98,7 +98,7 @@ nodeId(cid)     —— 集群路径：同上校验后取 node_id；非本节点�
 
 ### 4.2 node_id 分配
 
-**静态配置**，即 `config.cluster.node_id`（当前实现为 u16，见 §9 配置）。
+**静态配置**，即 `runtime.node_id`（当前实现为 u16，见 §9 配置）。
 理由：网关节点是运维显式部署的（不是弹性容器随意伸缩到数千个），静态分配即可；
 这是本设计能砍掉 Raft 的前提之一——不引入"动态 id 分配"这个唯一需要强一致的需求。
 节点启动时通过 gossip 广播自己的 `node_id → advertise_address` 绑定；
@@ -316,9 +316,9 @@ SWIM 状态机不做 I/O：输入是消息和单调时钟，输出是待发送�
 
 ```json
 {
+  "runtime": { "node_id": 1 },
   "cluster": {
-    "enabled": false,
-    "node_id": 1,
+    "enabled": true,
     "advertise_host": "10.0.0.1",
     "advertise_port": 7946,
     "forward_port": 7947,

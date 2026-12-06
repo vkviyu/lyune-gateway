@@ -29,19 +29,8 @@
 //!
 //! 所以连接按 transport 隔离，共享只到"传输设施"这一层为止。
 //!
-//! ## 共享一个 AsyncClient 的两个前提
-//!
-//! 1. **picoquic 天生支持一个上下文承载多条连接**，入站包由它按 CID 自己解复用
-//!    （`Endpoint.handleIncomingPacket`），所以多条连接共用一个 socket 不需要我们分流。
-//! 2. **TLS 参数必须是全局一致的**：alpn / verify_cert / root_cert_file 来自
-//!    `RuntimeConfig.direct` 这一份模板，每条路由只替换 `endpoints`。若将来要按路由
-//!    配不同的证书，就必须按证书分组建多个池——`acquireClient` 会在参数不一致时报错，
-//!    而不是静默用第一次的配置。
-//!
-//! 回调只带 `conn: *QUICConnection`，而共享客户端只有一个 `user_context`，
-//! 因此池里有一张 cnx 指针 → 连接的 O(1) 索引（`CnxIndex`）。它对 `BackendConn`
-//! 这个类型零知识：注册方交一个 `*anyopaque` 加一张 `ConnHooks`，池只管转交。
-//! 这让将来的对等节点出站链路可以复用同一个池。
+//! TLS 身份、拥塞算法和超时相同的连接共用一个 AsyncClient。各客户端的
+//! 回调经同一张 cnx 索引回到各自的 BackendConn，接收容量仍由 Worker 统一控制。
 
 const std = @import("std");
 const xev = @import("xev");
@@ -83,8 +72,6 @@ pub const Config = struct {
 pub const Error = error{
     /// 后端连接数超过 `max_conns`。
     TooManyConnections,
-    /// 已存在一个 TLS 参数不同的客户端；按证书分组另建池。
-    ClientConfigMismatch,
     OutOfMemory,
 };
 
@@ -371,10 +358,7 @@ pub const BackendPool = struct {
     event_loop: *xev.Loop,
     config: Config,
 
-    /// 全池共用的 QUIC 客户端；懒建——一个后端连接都没有时不占 socket。
-    client: ?AsyncClient,
-    /// 建 client 时用的 TLS 参数，用来拒绝参数不一致的第二次 acquire。
-    client_config: ?ClientIdentity,
+    clients: std.ArrayList(*ClientGroup) = .empty,
 
     index: CnxIndex,
     arena: SlotArena,
@@ -399,6 +383,8 @@ pub const BackendPool = struct {
     /// 客户端证书也在其中，而且它是这张表**最不能漏**的一项：漏掉它意味着两条配了不同
     /// 客户端证书的路由会静默共用第一个 client，第二条路由配的证书被悄悄忽略——那正是
     /// 一次网关向后端出示错误身份的降级，而且没有任何报错。
+    const ClientGroup = struct { identity: ClientIdentity, client: AsyncClient };
+
     const ClientIdentity = struct {
         alpn: [:0]const u8,
         verify_cert: bool,
@@ -406,9 +392,10 @@ pub const BackendPool = struct {
         cert_file: ?[:0]const u8,
         key_file: ?[:0]const u8,
         idle_timeout_ms: u64,
+        congestion: quic.config.Config.CongestionAlgorithm,
 
         fn eql(a: ClientIdentity, b: ClientIdentity) bool {
-            if (a.verify_cert != b.verify_cert) return false;
+            if (a.congestion != b.congestion or a.verify_cert != b.verify_cert) return false;
             if (a.idle_timeout_ms != b.idle_timeout_ms) return false;
             if (!std.mem.eql(u8, a.alpn, b.alpn)) return false;
             if (!samePath(a.root_cert_file, b.root_cert_file)) return false;
@@ -428,6 +415,7 @@ pub const BackendPool = struct {
             return .{
                 .alpn = config.base.alpn,
                 .verify_cert = config.base.verify_cert,
+                .congestion = config.base.congestion_algorithm,
                 .root_cert_file = config.base.root_cert_file,
                 .cert_file = config.cert_file,
                 .key_file = config.key_file,
@@ -446,8 +434,6 @@ pub const BackendPool = struct {
             .allocator = allocator,
             .event_loop = event_loop,
             .config = config,
-            .client = null,
-            .client_config = null,
             .index = index,
             .arena = arena,
             .live = 0,
@@ -461,45 +447,32 @@ pub const BackendPool = struct {
     /// 调用方必须先销毁所有后端连接（它们会 `unregister` 并把槽位还回来）。
     /// 池不主动关连接：连接的所有权不在这里（见文件头）。
     pub fn deinit(self: *BackendPool) void {
-        if (self.client) |*client| client.deinit();
-        self.client = null;
+        for (self.clients.items) |group| {
+            group.client.deinit();
+            self.allocator.destroy(group);
+        }
+        self.clients.deinit(self.allocator);
         self.index.deinit(self.allocator);
         self.arena.deinit(self.allocator);
     }
 
-    /// 取得共享客户端，必要时建立。
-    ///
-    /// 第二次调用若 TLS 参数与第一次不同则报错，**不静默复用**：静默复用意味着
-    /// 某条路由配的 root_cert 或 verify_cert 被悄悄忽略，那是一次证书校验的降级。
-    pub fn acquireClient(self: *BackendPool, config: QUICConfig) Error!*AsyncClient {
+    /// 回调和 xev completion 会保存客户端地址，单独分配以允许列表扩容。
+    pub fn acquireClient(self: *BackendPool, config: QUICConfig) !*AsyncClient {
         const identity = ClientIdentity.of(config);
-        if (self.client) |*client| {
-            if (!self.client_config.?.eql(identity)) return Error.ClientConfigMismatch;
-            return client;
+        for (self.clients.items) |group| {
+            if (group.identity.eql(identity)) return &group.client;
         }
-
-        // 共享客户端的回调统一进池，再由 cnx 索引转交给具体注册方。
-        self.client = AsyncClient.init(self.allocator, config, self.event_loop) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => Error.OutOfMemory,
-                else => Error.TooManyConnections,
-            };
-        };
-        self.client_config = identity;
-
-        const client = &self.client.?;
+        try self.clients.ensureUnusedCapacity(self.allocator, 1);
+        const group = try self.allocator.create(ClientGroup);
+        errdefer self.allocator.destroy(group);
+        group.* = .{ .identity = identity, .client = try AsyncClient.init(self.allocator, config, self.event_loop) };
+        const client = &group.client;
+        if (identity.verify_cert) quic.c.c.picoquic_set_client_cert_verification_policy(client.endpoint.getContext(), 1);
+        self.clients.appendAssumeCapacity(group);
         client.setCallbacks(self, dispatchConnected, dispatchStreamData, dispatchClose);
         client.setStreamControlCallback(dispatchStreamControl);
         client.start();
         return client;
-    }
-
-    /// 冲刷共享客户端中由应用层新排入的 QUIC 数据。
-    ///
-    /// client 懒建之前调用是安全的 no-op；正常发送路径已经持有 ready 连接，所以此时
-    /// client 必然存在。保留 no-op 让池的生命周期边界保持简单。
-    pub fn flushClient(self: *BackendPool) void {
-        if (self.client) |*client| client.flush();
     }
 
     /// 分配一个 Worker 内唯一的连接 id。

@@ -91,19 +91,13 @@ Mac 多 Worker/reuseport 增量门禁使用 `./run-im-demo.sh --workers 2`。脚
 
 ```bash
 # 1. Go 后端，监听 127.0.0.1:9443
-cd ../lyune-reactor
-go -C reactor run . \
-  --listen 127.0.0.1:9443 \
-  --cert ../../lyune-gateway/server.crt \
-  --key ../../lyune-gateway/server.key \
-  --db /private/tmp/lyune-im-mac-stage.sqlite
+go -C ../lyune-reactor/reactor run . --config config/reactor.json
 
 # 2. Zig 网关，监听 127.0.0.1:8443/UDP 与 :8444/TCP，并连接 Reactor :9443
-cd ../lyune-gateway
 zig build run -- server --config config/validation-im-macos.json
 
 # 3. 原生 QUIC client-agent
-go -C validation/client-agent run . --listen 127.0.0.1:8787
+go -C validation/client-agent run . --config config/client-agent.json
 
 # 4. React 验证页面
 cd validation/web-client
@@ -113,7 +107,7 @@ npm run dev
 
 正式记录时分别保存 Reactor、Gateway、agent 三份日志，不要只保留浏览器截图。
 
-M7 Raw QUIC 压力负对照另开 Reactor `9444/UDP` 和 Gateway `8444/UDP`；UDP 与主验证的 WSS `8444/TCP` 可共用端口号，但日志必须写明协议。Reactor 增加 `--echo-delay 250ms`，Gateway 使用 `config/validation-pressure-macos.json`。该配置故意把 `max_receive_queue` 设为 8，只用于证明满载时的失败是完整、及时且可解释的，不能拿它做吞吐结论。
+M7 Raw QUIC 压力负对照另开 Reactor `9444/UDP` 和 Gateway `8444/UDP`；UDP 与主验证的 WSS `8444/TCP` 可共用端口号，但日志必须写明协议。Reactor JSON 设置 `"echo_delay": "250ms"`，Gateway 使用 `config/validation-pressure-macos.json`。该配置故意把 `runtime.backend_receive_slots_per_worker` 设为 8，只用于证明满载时的失败是完整、及时且可解释的，不能拿它做吞吐结论。
 
 ### 3.3 场景顺序
 
@@ -161,7 +155,7 @@ WSS 轮逐项复用 M0–M18 的业务判据，并至少覆盖三种会话组合
 - 有效/缺失/错误 Origin、Host-SNI 不一致、错误 path/subprotocol、未 masked、分片、超大或畸形 frame；
 - 单 WSS 会话输出队列打满时只隔离该会话，其他 WSS/QUIC 用户仍可收发；EPHEMERAL 可丢，可靠消息不能静默丢；
 - WSS TCP 中断、Gateway/Reactor 重启后失败明确，重连后按 `message_id`/cursor 补齐持久消息，typing 等瞬时事件不重放；
-- `threads > 1` 时 TCP reuseport、连接所有权和 SessionHandle generation 正确；
+- `runtime.workers > 1` 时 TCP reuseport、连接所有权和 SessionHandle generation 正确；
 - 混合负载后的 RSS、accepted/listener FD、clients、Exchange、inflight、receive slot 和 SQLite 趋势有明确基线。
 
 ### 3.6 人工浏览器验收状态
@@ -206,7 +200,7 @@ remote Linux: lyune-reactor
 - `io_uring` 实际启用情况及回退路径；
 - `SO_REUSEPORT` 与 cBPF attach，多个 Worker socket 的真实内核分流；
 - 主机防火墙、安全组、NAT、MTU 与 UDP 空闲超时；
-- `threads > 1` 下 CID owner、内核分流和用户态 handoff 的一致性；
+- `runtime.workers > 1` 下 CID owner、内核分流和用户态 handoff 的一致性；
 - Mac 与 Linux 上相同场景的握手、错误、延迟和资源趋势对照；
 - 服务重启、远端网络中断、丢包/延迟/重排，之后再进入 `tc netem` 与 soak。
 
@@ -425,3 +419,19 @@ remote Linux: lyune-reactor
 CI 不是当前阻断项。当前优先完成源码逐行审计和文档/实现对齐；现有本机脚本与自动化证据已经足够支持审计期间的回归。最小 CI 能固定格式化、单元测试和干净构建，但不能替代真实浏览器、Linux 内核路径或故障验证。
 
 源码审计完成、下一阶段明确后再决定是否引入最小 CI，并逐步接入成本可控的冒烟场景。高成本的 Linux cBPF、netem 和 soak 应使用独立流水线或手工验证窗口，不进入每次提交。任何阶段都不自动发布版本。
+
+## 按 realm 认证与 IM 回归
+
+2026-12-06 在 Apple Silicon Mac、Zig 0.16.0 上使用真实网关、Go Reactor 和独立的临时 SQLite 数据库。重跑 SDK 和多域用例可在仓库根目录执行 `./validation/run-client-sdk-im.sh`。设置 `ELECTRON_BIN` 可在 Electron 主进程重复单域 IM 验收。
+
+| 场景 | 观测结果 |
+| --- | --- |
+| 独立认证 | realm 7 在 `(1,1)` 使用 required，realm 65535 在 `(9,17)` 使用 optional。两个 Reactor 分别注册同名用户，各自密码成功、交换密码失败。直接查询两个 SQLite 库，session 中的 realm 分别为 7 和 65535。 |
+| 准入与热加载 | required 在认证前拒绝 echo，optional 允许 echo，disabled 允许 echo 且显式登录失败。热加载新增 realm 和 SNI 别名后可登录。未知 SNI 被拒。尝试更改已有 realm 策略后，老连接继续工作，新连接仍受原准入策略约束。 |
+| Zig 回归 | 启动独立 Go Reactor 作为外部集成测试后端，开启 `-Denable-integration-tests=true`，Debug 与 ReleaseSafe 各 311/311 通过。React 的 TypeScript 检查和 Vite 生产构建通过。 |
+| SDK 双向群聊 | Node 和 Electron 分别注册 Raw QUIC 与 WSS 用户，建群、入群、双向实时推送及持久化历史一致。错误密码和不受信任的网关证书被拒，UDP 握手超时后回退 WSS。 |
+| React 页面 | 一键脚本以两个 Worker 启动。两个独立 Chromium 渲染窗口通过页面注册、建群、输入邀请码，分别选择 Raw QUIC（本地 agent）和浏览器直连 WSS。两条消息均在对方页面实时显示。 |
+| 混合负载 | 双 Worker，8 个真实用户，32 条持久消息、64 次 typing、32 次查询。SQLite 历史核对了全部 32 条消息。 |
+| IM 回归 | 三用户混合群聊、离线后从 SQLite 补历史及恢复实时推送、同账号双连接在线计数 2 → 1 → 续租 → 0 均通过。另用独立进程重复停止/恢复 Reactor 三次、重启 Gateway 两次，恢复登录成功。 |
+
+本次一键脚本使用 `LYUNE_IM_RUN_DIR` 和 `LYUNE_IM_DATABASE` 指向独立路径；日常演示库保留。混合负载命令为 `go -C validation/client-agent run ./cmd/im-mixed-load`。重跑页面和现有 IM 门禁时，先执行 `./run-im-demo.sh --workers 2 --no-open`，再在另一终端运行 `node validation/wss-mixed-im.mjs`、`node validation/wss-reconnect-im.mjs` 和 `node validation/wss-presence.mjs`。故障恢复脚本需要先停止演示环境以释放端口。

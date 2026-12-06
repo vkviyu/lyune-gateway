@@ -7,8 +7,8 @@ readonly REACTOR_ROOT="$(cd "${SCRIPT_DIR}/../lyune-reactor" 2>/dev/null && pwd 
 readonly REACTOR_APP="${REACTOR_ROOT}/reactor"
 readonly AGENT_APP="${SCRIPT_DIR}/validation/client-agent"
 readonly WEB_APP="${SCRIPT_DIR}/validation/web-client"
-readonly RUN_DIR="/private/tmp/lyune-im-demo"
-readonly DATABASE_PATH="/private/tmp/lyune-im-demo.sqlite"
+readonly RUN_DIR="${LYUNE_IM_RUN_DIR:-/private/tmp/lyune-im-demo}"
+readonly DATABASE_PATH="${LYUNE_IM_DATABASE:-/private/tmp/lyune-im-demo.sqlite}"
 readonly WEB_URL="http://127.0.0.1:5173"
 readonly GENERATED_GATEWAY_CONFIG="${RUN_DIR}/gateway-config.json"
 
@@ -30,12 +30,13 @@ usage() {
   Browser WSS :8444 / Raw QUIC via agent :8787 -> Gateway -> Reactor :9443 -> SQLite
 
 选项：
-  --reset      启动前清空 /private/tmp/lyune-im-demo.sqlite 及其 WAL 文件
+  --reset      启动前清空当前演示数据库及其 WAL 文件
   --no-open    启动后不自动打开浏览器
   --workers N  使用 N 个 Gateway Worker；默认 1，Mac 多 Worker 验证使用 2
   -h, --help   显示帮助
 
-所有服务日志写入 /private/tmp/lyune-im-demo/。按 Ctrl+C 有序停止全部服务。
+LYUNE_IM_RUN_DIR 和 LYUNE_IM_DATABASE 可指定独立的日志目录和 SQLite 文件。
+默认日志目录为 /private/tmp/lyune-im-demo/。按 Ctrl+C 有序停止全部服务。
 EOF
 }
 
@@ -135,12 +136,22 @@ mkdir -p "${RUN_DIR}"
 : >"${RUN_DIR}/agent.log"
 : >"${RUN_DIR}/web.log"
 
-# 保留版本库中的单 Worker 验证配置不变；多 Worker 只生成运行期副本，避免为了一个
-# 数字维护整份重复 JSON。替换后立即核验，配置格式变化时脚本会明确失败。
-sed "s/\"threads\": 1/\"threads\": ${WORKER_COUNT}/" \
-    "${SCRIPT_DIR}/config/validation-im-macos.json" >"${GENERATED_GATEWAY_CONFIG}"
-grep -Fq "\"threads\": ${WORKER_COUNT}" "${GENERATED_GATEWAY_CONFIG}" ||
-    fail "无法在验证配置中设置 Worker 数量"
+# 在运行目录生成副本。证书路径保持指向原配置引用的文件。
+node - "$SCRIPT_DIR/config/validation-im-macos.json" "$GENERATED_GATEWAY_CONFIG" "$WORKER_COUNT" "$DATABASE_PATH" <<'JS'
+const fs = require('node:fs')
+const path = require('node:path')
+const [source, target, workers, database] = process.argv.slice(2)
+const config = JSON.parse(fs.readFileSync(source))
+config.runtime.workers = Number(workers)
+for (const key of ['certificate_file', 'private_key_file']) {
+  config.listeners.tls[key] = path.resolve(path.dirname(source), config.listeners.tls[key])
+}
+fs.writeFileSync(target, JSON.stringify(config, null, 2))
+fs.writeFileSync(path.join(path.dirname(target), 'reactor.json'), JSON.stringify({
+  ...config.listeners.tls,
+  listen: '127.0.0.1:9443', database_path: path.resolve(database), echo_delay: '0s', presence_lease: '45s',
+}, null, 2))
+JS
 
 if [[ "${RESET_DATABASE}" == true ]]; then
     log "清空演示数据库 ${DATABASE_PATH}"
@@ -263,11 +274,7 @@ fi
 log "启动 Reactor :9443"
 (
     cd "${REACTOR_APP}"
-    exec "${RUN_DIR}/lyune-reactor" \
-        --listen 127.0.0.1:9443 \
-        --cert "${SCRIPT_DIR}/server.crt" \
-        --key "${SCRIPT_DIR}/server.key" \
-        --db "${DATABASE_PATH}"
+    exec "${RUN_DIR}/lyune-reactor" --config "${RUN_DIR}/reactor.json"
 ) >"${RUN_DIR}/reactor.log" 2>&1 &
 REACTOR_PID=$!
 wait_for_log "Reactor" "${REACTOR_PID}" "${RUN_DIR}/reactor.log" "QUIC server listening"
@@ -285,7 +292,7 @@ wait_for_log "Gateway WSS" "${GATEWAY_PID}" "${RUN_DIR}/gateway.log" "[WSS] list
 log "启动 client-agent :8787"
 (
     cd "${AGENT_APP}"
-    exec "${RUN_DIR}/lyune-client-agent" --listen 127.0.0.1:8787
+    exec "${RUN_DIR}/lyune-client-agent" --config "${AGENT_APP}/config/client-agent.json"
 ) >"${RUN_DIR}/agent.log" 2>&1 &
 AGENT_PID=$!
 wait_for_http "client-agent" "${AGENT_PID}" "http://127.0.0.1:8787/api/health" "${RUN_DIR}/agent.log"

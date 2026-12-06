@@ -13,8 +13,7 @@
 **目标定位有两层**：自用的 IM / 大文件 / AI 流式 / 文档协作 / 多人游戏网关，以及
 对外的 **IM SaaS**——第三方接入方使用本网关 + 官方 SDK，鉴权由接入方自己的服务端完成。
 后者不改线格式，但改了命名空间、配额和证书运维的语义，见 §12。当前代码已经实现
-realm 隔离、配额和网关侧后端客户端证书能力，但还没有完成生产配置强制与真实多 realm
-部署验证；当前状态统一见 `docs/status.md`。
+realm 隔离、配额和网关侧后端客户端证书能力，已在 Mac 上跑通多 realm 认证。生产配置强制与远程 Linux 部署仍待验证；当前状态统一见 `docs/status.md`。
 
 重写的前提是当前没有任何外部使用者，因此**不考虑线格式兼容**。
 
@@ -1402,9 +1401,8 @@ realm 会**独立**分配标识，而网关的键原先是全局的，最坏后�
 - **`ScopedRoute = (realm, group, route_key)`**：注册表的键（`backend/registry.zig`）。
   A 的 `(1,0)` 与 B 的 `(1,0)` 指向不同 transport 实例。启动期校验拒绝重复键——
   它原先会静默顶掉前一个注册。
-- **认证服务路由**：`auth_policy.route` 仍是单个 `(group, route_key)`，但查表时补上连接的
-  realm。于是每个 realm 在同一个路由键上注册自己的认证服务，不需要 per-realm 策略配置；
-  某个 realm 没注册就认证不过（失败关闭）。
+- **认证服务路由**由各 realm 的 `handles: ["auth"]` 声明。握手时选择本域策略，委托时以
+  `(realm, group, route_key)` 查表。两个 realm 可以使用不同的认证键、不同的后端证书以及不同的准入模式。
 - **`(realm, group_id)`**：组播成员索引的键（`ConnectionManager.groups`）。它与
   `dest_index` 共用同一份 `HeadTable` 实现，因此隔离规则也完全一致。三处一起才够：
   索引键带 realm、`joinGroup` 不接受 realm 参数（从连接上下文取）、以及后端 →
@@ -1455,16 +1453,9 @@ realm 写进 `ConnectionContext` 后不可变，`bindDest` / `joinGroup` 都不�
 的跨 realm 泄露。用配置显式分配的 id，碰撞概率为零，代价只是多一段配置。未登记的 SNI
 在多 realm 部署下**失败关闭**（拒连），否则一个拼错的域名会静默落进别人的命名空间。
 
-**配置形态**（`foundation/config.zig`，解析表在 `foundation/realm.zig`）：
-
-```json
-"realms": [ { "server_name": "a.gw.example.com", "id": 1 } ],
-"backend": { "direct": { "routes": [ { "realm": 1, "group": 1, "route_key": 0, ... } ] } }
-```
-
-`realms` 留空 = 单域部署，任何 SNI 都落进 `realm 0`，路由的 `realm` 也必须是 0。一旦登记了
-任何域名就切成失败关闭。SNI 比较**不区分大小写**（RFC 6066 要求），重复登记同一域名在启动期
-被拒——否则第二条会静默失效。SNI 原文不写进日志：它是对端可控的字节串。
+单域接收任意 SNI 时，显式声明唯一的 `id: 0, default: true`。多域部署以各 realm 的
+`server_names` 匹配握手 SNI，匹配忽略 ASCII 大小写。重复名称在加载时拒绝，未匹配或缺失
+SNI 的连接在接入时拒绝。各域的 `routes` 引用顶层 `backends` 的名称。完整示例见[网关配置](configuration.md)。
 
 ### 12.4 配额必须按 realm
 
@@ -1494,7 +1485,7 @@ realm 写进 `ConnectionContext` 后不可变，`bindDest` / `joinGroup` 都不�
 不会回收已经超过份额的存量资源，也不保证一个后来进入的 realm 能立即获得平均份额。
 
 计数表完整覆盖 `RealmId = u16` 的 **0–65535**，长度由类型推导，调用方不能缩小范围。
-realm 编号可以稀疏配置；`realm_capacity` 约束 SNI 登记条目数，不约束编号大小。
+realm 编号可以稀疏配置；`runtime.realm_capacity` 约束 SNI 登记条目数，不约束编号大小。
 启动或热加载登记的任何合法 realm 都参与 `counts`、`total` 和 `active_realms` 统计，
 没有“编号超出计数范围就放行或跳过记账”的分支。
 
@@ -1576,7 +1567,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
 1. **不新增任何网络暴露面。** 授权就是"谁能给这个进程发信号"，由操作系统按 uid 判定——
    而一个写错的管理端口认证就是一个远程后门。
 2. **原样复用既有的解析与校验。** 走的还是 `foundation.config.load`，因此热加载自动继承
-   全部启动期校验（域名重复、路由指向未登记 realm、`(realm, group, route_key)` 重复……）。
+   全部启动期校验（域名重复、路由引用未声明的 backend、`(realm, group, route_key)` 重复……）。
    另建一条命令通路等于把这些校验抄第二遍，两份迟早不一致。
 3. **形态与现状连续**：运维本来就是"编辑 JSON + 重启"，现在只是去掉了重启。
 
@@ -1587,7 +1578,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
 #### 两张表的并发形态
 
 `foundation/realm.zig` 的 SNI 表与 `backend/catalog.zig` 的路由目录用同一套办法：
-**定容 slab + 原子长度**。启动期按 `realm_capacity` / `route_capacity` 一次分配，运行期只填
+**定容 slab + 原子长度**。启动期按 `runtime.realm_capacity` / `runtime.route_capacity` 一次分配，运行期只填
 后面的空位；已登记部分只读、永不移动、永不释放，所以正在扫表的读者不可能踩到搬迁或悬垂。
 写者先填好槽位再用 release 序发布长度，读者用 acquire 序读长度——读到的长度所覆盖的内容
 必定已经写完。**因此不需要锁、不需要 RCU、也不需要回收宽限期。**
@@ -1602,7 +1593,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
 - **删**：判据是"表里有、文件里没有"，因此运维也不能靠删掉文件里的条目来清理。
 
 两者都**整次拒绝**（全有或全无）：部分生效会让配置文件与进程状态处于一个谁都说不清的中间态。
-热加载失败时两张表一个字节都没动，服务不受影响。
+写者只填未发布的槽位，全部准备成功后先发布路由、再发布 SNI。失败时读者继续使用原来的条目。
 
 #### 新 realm 的路由怎么来
 
@@ -1709,7 +1700,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
   代价低几个数量级。`src/io/handoff.zig` 的文件注释里也已经写明这个立场。
 
 - ~~**realm 注册的动态运维接口**~~ **已实现**（形态与理由见 §12.7）。
-- **单域部署不能动态加 realm**，这是刻意的：启动时没登记任何域名意味着 `fallback` 是
+- **单域部署不能动态加 realm**，这是刻意的：显式选择默认域意味着 `fallback` 是
   `default_realm`，此刻登记第一个 realm 会把它翻成"未登记就拒连"，于是所有现有客户端的
   下一次连接都被拒。这是部署形态的改变，只能重启（`Error.SingleRealmDeployment`）。
 

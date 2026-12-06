@@ -501,7 +501,7 @@ fn openServiceExchange(self: *GatewayWorker, ctx: *ConnectionContext, stream_id:
     //
     // 判据是"已认证且未过期"。只看 authenticated 的话，token 过期与账号吊销
     // 都无法反映到已经建立的连接上（设计文档 §10.2）。
-    if (self.auth_policy.required and !ctx.isAdmitted(now)) {
+    if (ctx.auth_policy.required and !ctx.isAdmitted(now)) {
         std.log.warn("[AUTH] rejecting exchange, admission not valid: stream={}", .{stream_id});
         self.replyControl(ctx.session_handle, stream_id, .gateway_error, "authentication required");
         return .continue_stream;
@@ -738,7 +738,7 @@ pub fn handleEphemeral(self: *GatewayWorker, session: SessionHandle, data: []con
         self.datagrams_dropped +%= 1;
         return;
     };
-    if (self.auth_policy.required and !ctx.isAdmitted(quic.c.currentTime())) {
+    if (ctx.auth_policy.required and !ctx.isAdmitted(quic.c.currentTime())) {
         self.datagrams_dropped +%= 1;
         return;
     }
@@ -803,7 +803,7 @@ pub fn bindChannel(self: *GatewayWorker, ctx: *ConnectionContext, stream_id: u64
 /// 判定并（在通过时）落实一次绑定。
 pub fn resolveBind(self: *GatewayWorker, ctx: *ConnectionContext, parsed: codec.Frame) BindOutcome {
     // 门禁与 `.service` 交换同一道：未认证的连接不该拿到任何投递能力。
-    if (self.auth_policy.required and !ctx.isAdmitted(quic.c.currentTime())) return .not_admitted;
+    if (ctx.auth_policy.required and !ctx.isAdmitted(quic.c.currentTime())) return .not_admitted;
 
     const binding = protocol.body.ChannelBinding.decode(parsed.body) catch return .malformed;
     if (!self.conn_manager.isGroupMember(ctx.session_handle, binding.group_id)) return .not_a_member;

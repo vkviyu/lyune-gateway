@@ -30,6 +30,15 @@ pub const RealmId = u16;
 /// 自用部署（整个网关只有一个隔离域）时的取值。
 pub const default_realm: RealmId = 0;
 
+pub const Policy = struct {
+    /// true 时未认证连接的数据帧一律拒绝，只放行控制帧。
+    required: bool = false,
+    /// 认证服务的完整路由键（Group + RouteKey）；null 表示未配置认证服务。
+    route: ?@import("../protocol/frame.zig").RouteId = null,
+    /// 认证后连接级 online/offline 事件的后端路由；null 表示不发布。
+    lifecycle_route: ?@import("../protocol/frame.zig").RouteId = null,
+};
+
 pub const Error = error{
     /// 登记表已满（`slots` 用尽）。
     TableFull,
@@ -73,10 +82,12 @@ pub const Table = struct {
     /// 它在启动期由配置定死、**运行期不可变**：把它从 `default_realm` 翻成 null 会让
     /// 每个 SNI 未登记的客户端在下一次连接时被拒。
     fallback: ?RealmId = default_realm,
+    default_policy: Policy = .{},
 
     pub const Entry = struct {
         sni: []const u8 = &.{},
         realm: RealmId = 0,
+        policy: Policy = .{},
     };
 
     /// 已登记的条目（只读视图）。
@@ -90,11 +101,14 @@ pub const Table = struct {
     /// 大小写无关比较），客户端发 `A.GW.Example.COM` 是合法的。区分大小写会让这类
     /// 客户端静默落进 fallback 或被拒，而原因极难定位。
     pub fn resolve(self: *const Table, sni: ?[]const u8) ?RealmId {
-        const name = sni orelse return self.fallback;
-        for (self.entries()) |entry| {
-            if (std.ascii.eqlIgnoreCase(entry.sni, name)) return entry.realm;
+        return (self.match(sni) orelse return null).realm;
+    }
+
+    pub fn match(self: *const Table, sni: ?[]const u8) ?Entry {
+        if (sni) |name| {
+            for (self.entries()) |entry| if (std.ascii.eqlIgnoreCase(entry.sni, name)) return entry;
         }
-        return self.fallback;
+        return .{ .realm = self.fallback orelse return null, .policy = self.default_policy };
     }
 
     /// 追加一条登记。`sni` 必须在进程生命周期内有效（本表只借用）。

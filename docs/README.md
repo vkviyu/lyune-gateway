@@ -24,6 +24,7 @@
 | --- | --- |
 | 当前是否已经实现、测试是否通过 | `status.md` |
 | 当前为什么冻结、怎样逐行审计、发现如何分类 | `code_audit.md` |
+| 如何声明后端、按 realm 配置认证和路由、重载配置 | [网关配置](configuration.md) |
 | 真实环境怎样验证、实际结果如何 | `validation.md` |
 | 下一步先做什么 | `roadmap.md` |
 | 一个事件实际怎样穿过各模块、状态归谁 | `execution_flow.md` |

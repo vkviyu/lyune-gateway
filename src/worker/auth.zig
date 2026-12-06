@@ -28,21 +28,10 @@ const io = @import("../io/mod.zig");
 const protocol = @import("../protocol/mod.zig");
 const quic = @import("../quic/mod.zig");
 const backend = @import("../backend/mod.zig");
-const RouteId = backend.RouteId;
 const connection = @import("connection.zig");
 const ConnectionContext = connection.ConnectionContext;
 const inflight = @import("inflight.zig");
 const GatewayWorker = @import("worker.zig").GatewayWorker;
-
-/// 接入认证策略（由配置装配）。
-pub const Policy = struct {
-    /// true 时未认证连接的数据帧一律拒绝，只放行控制帧。
-    required: bool = false,
-    /// 认证服务的完整路由键（Group + RouteKey）；null 表示未配置认证服务。
-    route: ?RouteId = null,
-    /// 认证后连接级 online/offline 事件的后端路由；null 表示不发布。
-    lifecycle_route: ?RouteId = null,
-};
 
 /// 认证服务响应的判定结果。
 pub const Result = enum { success, failure, invalid };
@@ -80,16 +69,12 @@ fn buildAuthRequest(
 
 /// 把认证请求转发给后端认证服务，网关不解析 token。
 ///
-/// 认证路由键是全局配置（一个 `(group, route_key)`），但查表时会带上这条连接的
-/// realm：每个 realm 必须在同一个路由键上注册自己的认证服务，于是"各接入方用自己的
-/// 认证体系"是自动成立的，不需要 per-realm 的策略配置（设计文档 §12）。
-/// 某个 realm 没注册认证服务时这里会查不到，连接就认证不过——失败关闭。
-///
+/// 连接在握手时绑定所属 realm 的认证策略。
 /// 转发的不是原帧，而是"`AuthContext` 前缀 + 客户端原样 body"重编出的帧。前缀里的
 /// `conn_token` 是后端之后精确 kick 这条连接的唯一依据（§7.2）。这仍然不违反"网关
 /// 不解析 token"：网关只写自己的定长前缀，客户端那段字节一个都不看。
 pub fn delegateAuth(self: *GatewayWorker, ctx: *ConnectionContext, client_stream_id: u64, parsed: protocol.codec.Frame) void {
-    const route = self.auth_policy.route orelse {
+    const route = ctx.auth_policy.route orelse {
         self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication not configured");
         return;
     };

@@ -42,7 +42,7 @@ lyune-gateway/
 │   ├── app/                      # 组合根（应用装配层）
 │   │   ├── mod.zig               # serve()：加载配置 → 装配 → 运行
 │   │   ├── config.zig            # RuntimeConfig：原始配置 → 组件可用配置
-│   │   ├── reload.zig            # SIGHUP 热加载：只接受新增的 realm 与路由
+│   │   ├── reload.zig            # SIGHUP 热加载：校验并发布新增的后端、realm、别名与路由
 │   │   └── bootstrap.zig         # 进程/Worker 编排：Coordinator、socket 组、启动闸门
 │   │
 │   ├── worker/                   # 数据面 per-core 组件
@@ -82,7 +82,7 @@ lyune-gateway/
 │   │   ├── registry.zig          # TransportPath + ScopedRoute → Transport 实例映射（每 Worker 私有）
 │   │   ├── catalog.zig           # 路由声明目录：定容 + 原子长度，进程级共享，可运行期追加
 │   │   ├── factory.zig           # 每 Worker 的直连实例工厂与仓库（实例只能在自己线程上建）
-│   │   ├── pool.zig              # 每 Worker 一份的共享传输设施：一个 QUIC 客户端 + 一份接收槽位池
+│   │   ├── pool.zig              # 每 Worker 一份的共享传输设施：按 TLS/QUIC 参数复用客户端，共享接收槽位池
 │   │   └── direct.zig            # 直连实现：每 Worker/ScopedRoute 一个实例，内部管理副本
 │   │
 │   ├── protocol/                 # 帧协议组件

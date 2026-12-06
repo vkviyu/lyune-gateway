@@ -42,7 +42,7 @@ pub const Error = error{
 /// 一条直连路由的声明。
 pub const RouteEntry = struct {
     route: ScopedRoute = .{},
-    endpoints: []const direct.Endpoint = &.{},
+    config: direct.DirectConfig = .{ .endpoints = &.{} },
 };
 
 /// 进程级共享的直连路由目录。
@@ -93,7 +93,7 @@ test "a route can be found by its scoped key" {
     var slots: [4]RouteEntry = @splat(.{});
     var catalog = RouteCatalog{ .slots = &slots };
 
-    try catalog.register(.{ .route = ScopedRoute.init(1, 2, 3), .endpoints = testEndpoints() });
+    try catalog.register(.{ .route = ScopedRoute.init(1, 2, 3), .config = .{ .endpoints = testEndpoints() } });
     try std.testing.expect(catalog.find(ScopedRoute.init(1, 2, 3)) != null);
 
     // realm 参与键：同样的 (group, route_key) 在别的 realm 里是另一条路由，
@@ -105,17 +105,17 @@ test "the catalog refuses duplicates and reports exhaustion" {
     var slots: [2]RouteEntry = @splat(.{});
     var catalog = RouteCatalog{ .slots = &slots };
 
-    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .endpoints = testEndpoints() });
+    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = testEndpoints() } });
     // 重复登记会让 find 命中哪条取决于插入顺序——把一个配置错误变成一次随机的错投。
     try std.testing.expectError(
         Error.DuplicateRoute,
-        catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .endpoints = testEndpoints() }),
+        catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = testEndpoints() } }),
     );
 
-    try catalog.register(.{ .route = ScopedRoute.init(2, 0, 0), .endpoints = testEndpoints() });
+    try catalog.register(.{ .route = ScopedRoute.init(2, 0, 0), .config = .{ .endpoints = testEndpoints() } });
     try std.testing.expectError(
         Error.CatalogFull,
-        catalog.register(.{ .route = ScopedRoute.init(3, 0, 0), .endpoints = testEndpoints() }),
+        catalog.register(.{ .route = ScopedRoute.init(3, 0, 0), .config = .{ .endpoints = testEndpoints() } }),
     );
 }
 
@@ -125,15 +125,15 @@ test "appending never disturbs what is already registered" {
     var slots: [8]RouteEntry = @splat(.{});
     var catalog = RouteCatalog{ .slots = &slots };
 
-    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .endpoints = testEndpoints() });
+    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = testEndpoints() } });
     const first = catalog.find(ScopedRoute.init(1, 0, 0)).?;
 
     var i: u8 = 2;
     while (i < 8) : (i += 1) {
-        try catalog.register(.{ .route = ScopedRoute.init(i, 0, 0), .endpoints = testEndpoints() });
+        try catalog.register(.{ .route = ScopedRoute.init(i, 0, 0), .config = .{ .endpoints = testEndpoints() } });
     }
 
     const again = catalog.find(ScopedRoute.init(1, 0, 0)).?;
-    try std.testing.expectEqual(first.endpoints.ptr, again.endpoints.ptr);
+    try std.testing.expectEqual(first.config.endpoints.ptr, again.config.endpoints.ptr);
     try std.testing.expectEqual(@as(usize, 7), catalog.entries().len);
 }

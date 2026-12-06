@@ -105,7 +105,7 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
     // 配置热加载：只接受新增，形态与理由见 app/reload.zig。
     // 两个 defer 的 LIFO 顺序是有约束的——必须先停掉信号线程（它是两张表唯一的写者），
     // 再释放它分配的内存，而那时 Worker 也已经全部停止，不存在任何读者。
-    var reloader = reload.Reloader.init(io_iface, allocator, config_path, &config.realms, &config.routes);
+    var reloader = reload.Reloader.init(io_iface, allocator, config_path, config.source, &config.realms, &config.routes);
     defer reloader.deinit();
     const reload_thread = try reload.spawn(&reloader);
     defer reload.shutdown(&reloader, reload_thread);
@@ -341,7 +341,6 @@ fn runSingleWorker(
         registry,
         &config.realms,
         config.backend_poll_interval_ms,
-        .{ .required = config.auth_required, .route = config.auth_route, .lifecycle_route = config.lifecycle_route },
         socket_fd,
         if (config.peer_quic) |peer_config|
             .{ .config = peer_config, .socket_fd = peer_socket_fd }
@@ -354,7 +353,7 @@ fn runSingleWorker(
     const dns_resolver = try foundation.resolver.Cares.init(allocator, worker.event_loop);
     defer dns_resolver.deinit();
 
-    // 每 Worker 一份的后端传输设施：一个 QUIC 客户端（1 socket / 1 picoquic 上下文 /
+    // 每 Worker 一份的后端传输设施：每组 QUIC/TLS 参数一个客户端（1 socket / 1 picoquic 上下文 /
     // 1 定时器 / 1 份 GSO 缓冲）+ 一份共享接收槽位池。
     //
     // 它必须晚于所有 DirectTransport 销毁——那些 transport 在 deinit 里会把连接从池的
@@ -376,8 +375,7 @@ fn runSingleWorker(
         worker.event_loop,
         dns_resolver.asResolver(),
         &backend_pool,
-        config.direct,
-        config.route_slots.len,
+        config.routes.slots.len,
     );
     defer direct_factory.deinit();
     worker.attachBackendRoutes(&config.routes, &direct_factory);

@@ -1,0 +1,67 @@
+# 网关配置
+
+网关从 `--config PATH` 指定的 JSON 启动。客户端握手选择 realm，realm 定义本域的准入策略和路由，路由通过名称引用后端。改 Reactor 副本地址只需编辑一处。同一个 Reactor 也可以被多个 realm 或多条路由引用。后端若共用业务数据库，用户、组和消息的数据隔离仍由后端负责。
+
+## 两个 realm 的例子
+
+下面的配置供两个本地 Reactor 使用，分别监听 UDP 9443、9444。监听证书应覆盖两个域名。路径按网关配置文件所在目录解析。
+
+```json
+{
+  "runtime": { "workers": 2, "node_id": 1 },
+  "listeners": {
+    "tls": { "certificate_file": "../server.crt", "private_key_file": "../server.key" },
+    "quic": { "host": "127.0.0.1", "port": 8443 },
+    "wss": { "host": "127.0.0.1", "port": 8444, "allowed_origins": ["http://localhost:5173"] }
+  },
+  "backends": {
+    "alpha": { "transport": "quic", "endpoints": [{"host": "127.0.0.1", "port": 9443}], "tls": {"verify_certificate": false} },
+    "beta":  { "transport": "quic", "endpoints": [{"host": "127.0.0.1", "port": 9444}], "tls": {"verify_certificate": false} }
+  },
+  "realms": [
+    {
+      "id": 7, "server_names": ["a.example.test"], "auth": "required",
+      "routes": [
+        { "group": 1, "route_key": 1, "backend": "alpha", "handles": ["auth"] },
+        { "group": 1, "route_key": 2, "backend": "alpha" },
+        { "group": 1, "route_key": 3, "backend": "alpha", "handles": ["lifecycle"] }
+      ]
+    },
+    {
+      "id": 9, "server_names": ["b.example.test"], "auth": "optional",
+      "routes": [
+        { "group": 9, "route_key": 17, "backend": "beta", "handles": ["auth"] },
+        { "group": 1, "route_key": 2, "backend": "beta" }
+      ]
+    }
+  ]
+}
+```
+
+客户端始终发送同一种 `auth_request` 控制帧。上例中，网关把 A 的请求交给 `(7, 1, 1)`，把 B 的交给 `(9, 9, 17)`。两端业务帧都可以使用 `(1, 2)`。连接保存握手选中的策略，每次请求无需解析 JSON 或查找 backend 名称。
+
+## 认证与命名
+
+| realm.auth | 未认证连接的业务流量 | 显式登录 | 带 auth 角色的路由数 |
+| --- | --- | --- | --- |
+| `required` | 需要有效准入 | 交给本域后端 | 1 |
+| `optional` | 放行，后端继续做业务授权 | 交给本域后端 | 1 |
+| `disabled` | 放行，后端继续做业务授权 | 网关返回 `auth_failure` | 0 |
+
+`handles` 可省略，也可同时包含 `auth` 和 `lifecycle`。后者指定接收已认证连接上线、续租和下线事件的路由。每个角色在一个 realm 内最多声明一次。无认证服务时请显式写 `"auth": "disabled"`。域内重复的路由键、未声明的后端名称和无效的角色组合都会阻止启动或热加载。
+
+单域接收任意 SNI 时，显式声明唯一的 `{"id":0,"default":true,"auth":…,"routes":[…]}`。按域名接入时，每个 realm 使用唯一的 `id` 和非空 `server_names`。名称按 ASCII 大小写无关精确匹配，可以给同一 realm 配多个别名。未发送 SNI 或名称未登记的连接会被拒绝。默认域与命名域不能混用。
+
+## 监听、后端与容量
+
+- `listeners.tls` 供 Raw QUIC 和 WSS 共用。省略 `listeners.wss` 即关闭 TCP 入口，启用时应配置浏览器 Origin 白名单。当前 QUIC 监听和出站 UDP 使用 IPv4。
+- 每个 backend 的 `endpoints` 声明同一服务的副本。各 backend 独立配置 `alpn`、`idle_timeout_ms`、`congestion_control` 和 `tls`。后端默认校验证书，需要提供 `root_certificate_file`。mTLS 还需配对填写 `client_certificate_file` 和 `client_private_key_file`。示例关闭后端证书验证以运行本地开发服务。
+- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的全部后端连接共享。`runtime.backend_poll_interval_ms` 默认 10。
+- `runtime.realm_capacity` 默认 256，限制 SNI 登记数，每个别名占一项，默认域部署至少需要一个槽位。`runtime.route_capacity` 默认 256，限制所有域的路由总数。realm ID 可以稀疏分配到 65535。
+- 单机可省略 `cluster`。`runtime.node_id` 默认 1，集群参数及 seed 配置见[集群设计](cluster_design.md)。
+
+## SIGHUP
+
+网关重新解析整个文件，校验通过后先发布新路由，再发布新 SNI。可以追加 backend、命名 realm、域名别名和普通路由。已有 realm 的认证模式、控制路由、已有路由的 backend 引用和既有 backend 的 TLS、超时、副本列表等变更需要重启。监听、Worker 数、容量和集群参数的变更也需要重启。无效加载保留上一次成功配置。
+
+发布完成表示路由已经可以查到。对于新增路由，每个 Worker 首次使用时才创建 transport 并发起后端握手。在首个副本就绪前，请求可能收到后端暂不可用。启动时已声明的路由由各 Worker 提前建连。

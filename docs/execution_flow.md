@@ -141,7 +141,7 @@ WebSocket 二进制消息先由 RFC 6455 parser 重组，再由 WSS envelope 还
 两种 binding 最终都进入 `acceptClientSession`：
 
 1. Coordinator 已 draining 时拒绝；
-2. 用握手 SNI 从 `realm.Table` 解析 realm，客户端帧不能修改；
+2. 用握手 SNI 从 `realm.Table` 解析 realm 及其控制路由与认证策略，客户端帧不能修改；
 3. ConnectionManager 检查全局槽位和 realm 公平配额；
 4. 从空闲链表取得槽位、递增 generation，写入 `ConnectionContext`；
 5. 返回稳定的 `SessionHandle`。
@@ -162,7 +162,7 @@ Raw QUIC stream callback 与 WSS STREAM record 都进入
 ### 5.1 `.gateway`
 
 由 Worker 本地处理控制交换：heartbeat/ping、认证、bind/unbind channel、disconnect 等。
-控制交换当前必须一次性完成，不创建后端流。认证是例外：请求 body 原样委托到配置的认证
+控制交换当前必须一次性完成，不创建后端流。认证是例外：请求 body 原样委托到当前连接所属 realm 的认证
 route，`PendingAuth` 记录客户端会话与响应策略。
 
 认证响应完成后，`auth.completeAuth` 才会：
@@ -188,8 +188,7 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 
 ## 6. 后端回程
 
-每个 Worker 的 `BackendPool` 只有一个共享 `AsyncClient`、一个 picoquic context/socket 和
-一份有界接收槽位 arena。每个 DirectTransport 仍拥有自己的 endpoint 连接状态与队列，
+每个 Worker 的 `BackendPool` 按 TLS 身份、ALPN、超时和拥塞算法复用 `AsyncClient`，每组拥有独立 picoquic context/socket。所有组共用一份有界接收槽位 arena。每个 DirectTransport 仍拥有自己的 endpoint 连接状态与队列，
 不会共享 RouteId 语义。
 
 后端 callback 先由 BackendPool 按 cnx 索引交回所属 BackendConn；数据被放进该连接的

@@ -53,9 +53,6 @@ const lifecycle = @import("lifecycle.zig");
 
 const codec = protocol.codec;
 
-/// 接入认证策略（由配置装配）。实现见 auth.zig。
-pub const AuthPolicy = auth.Policy;
-
 /// drain 等待上限：即使 QUIC 空闲超时配得很大，停机也不应无限期挂着。
 const max_drain_timeout_us: u64 = 60 * std.time.us_per_s;
 const metrics_interval_us: u64 = 60 * std.time.us_per_s;
@@ -220,7 +217,6 @@ pub const GatewayWorker = struct {
     /// 定位的一类故障。线程私有，因此不需要原子。
     datagrams_in: u64 = 0,
     datagrams_dropped: u64 = 0,
-    auth_policy: AuthPolicy,
 
     // Backend receive polling timer.
     backend_timer: xev.Timer,
@@ -246,7 +242,7 @@ pub const GatewayWorker = struct {
     /// socket_fd 的所有权从入参那一刻就转移给本函数——包括所有失败分支，
     /// 因此每条 early return 前都要 closeSocket，否则 reuseport 组会漏 fd。
     /// 成功之后 fd 交给 ServerDriver 持有。
-    pub fn init(allocator: std.mem.Allocator, config: QUICConfig, thread_id: u8, transport_registry: TransportRegistry, realms: *const foundation.realm.Table, backend_poll_interval_ms: u64, auth_policy: AuthPolicy, socket_fd: ?std.posix.socket_t, peer_listener: ?PeerListener, coordinator: *control.Coordinator) !Self {
+    pub fn init(allocator: std.mem.Allocator, config: QUICConfig, thread_id: u8, transport_registry: TransportRegistry, realms: *const foundation.realm.Table, backend_poll_interval_ms: u64, socket_fd: ?std.posix.socket_t, peer_listener: ?PeerListener, coordinator: *control.Coordinator) !Self {
 
         // GatewayWorker owns a supplied socket from entry, even if setup fails early.
         const event_loop = allocator.create(xev.Loop) catch |err| {
@@ -385,7 +381,6 @@ pub const GatewayWorker = struct {
             .auth_scratch = auth_scratch,
             .datagram_frame_buf = datagram_frame_buf,
             .datagram_out_buf = datagram_out_buf,
-            .auth_policy = auth_policy,
             .backend_timer = backend_timer,
             .backend_poll_interval_ms = backend_poll_interval_ms,
             .drain_timeout_us = @min(
@@ -560,6 +555,8 @@ pub const GatewayWorker = struct {
             entry.route.route.group,
             entry.route.route.route_key,
         });
+        // 热加载路由也需要 DNS 与 QUIC 握手，首次命中立即发起，无需等维护定时器。
+        erased.resolve(scope.route, onBackendReady, self);
         return erased;
     }
 
@@ -694,14 +691,15 @@ pub const GatewayWorker = struct {
     /// 和 ConnectionManager 槽位，避免第二种传输复制出一套稍有差异的准入逻辑。
     pub fn acceptClientSession(self: *Self, transport: TransportSession, server_name: ?[]const u8) AcceptSessionError!SessionHandle {
         if (!self.coordinator.acceptsNewConnections()) return error.NotAcceptingConnections;
-        const realm = self.realms.resolve(server_name) orelse return error.UnregisteredRealm;
-        const ctx = try self.conn_manager.addSession(transport, realm);
+        const entry = self.realms.match(server_name) orelse return error.UnregisteredRealm;
+        const ctx = try self.conn_manager.addSession(transport, entry.realm);
+        ctx.auth_policy = entry.policy;
         std.log.info("[CONN] new {s} session: worker={} slot={} generation={} realm={}", .{
             @tagName(ctx.transport.kind()),
             self.worker_id,
             ctx.session_handle.slot,
             ctx.session_handle.generation,
-            realm,
+            entry.realm,
         });
         return ctx.session_handle;
     }
@@ -1564,7 +1562,7 @@ fn testWorker(
     config.base.max_datagram_frame_size = 1200;
     // realms 用默认表：单 realm 部署（任何 SNI 都落进 default_realm）。
     // 不建集群监听器：这些用例走的是离线分派路径，不需要真的监听。
-    return GatewayWorker.init(allocator, config, 0, registry, &test_realms, 10, .{}, null, null, coordinator);
+    return GatewayWorker.init(allocator, config, 0, registry, &test_realms, 10, null, null, coordinator);
 }
 
 /// 测试用的 realm 表：槽位为空 + fallback = default_realm，即单域部署。

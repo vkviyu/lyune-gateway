@@ -47,8 +47,6 @@ pub const DirectFactory = struct {
     resolver: foundation.resolver.Resolver,
     /// 每 Worker 一份的共享传输设施；**借用**，销毁顺序上它必须晚于本工厂。
     pool: *pool_mod.BackendPool,
-    /// 直连传输的公共参数模板；每条路由只替换 `endpoints`。
-    template: direct.DirectConfig,
 
     /// 实例仓库；`live` 之前的槽位已建好且地址稳定。
     slots: []DirectTransport,
@@ -59,7 +57,6 @@ pub const DirectFactory = struct {
         event_loop: *xev.Loop,
         resolver: foundation.resolver.Resolver,
         pool: *pool_mod.BackendPool,
-        template: direct.DirectConfig,
         capacity: usize,
     ) Error!DirectFactory {
         const slots = try allocator.alloc(DirectTransport, capacity);
@@ -68,7 +65,6 @@ pub const DirectFactory = struct {
             .event_loop = event_loop,
             .resolver = resolver,
             .pool = pool,
-            .template = template,
             .slots = slots,
         };
     }
@@ -89,13 +85,11 @@ pub const DirectFactory = struct {
     /// 这样"造实例"与"登记映射"两件事的失败可以分别处置。
     pub fn create(self: *DirectFactory, entry: RouteEntry) Error!*DirectTransport {
         if (self.live == self.slots.len) return Error.TooManyRoutes;
-        var config = self.template;
-        config.endpoints = entry.endpoints;
 
         const slot = &self.slots[self.live];
         slot.* = DirectTransport.init(
             self.allocator,
-            config,
+            entry.config,
             self.event_loop,
             self.resolver,
             entry.route.realm,
@@ -165,14 +159,13 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
         &loop,
         static_resolver.asResolver(),
         &pool,
-        .{ .endpoints = &.{} },
         2,
     );
     defer factory.deinit();
 
     const endpoints = [_]direct.Endpoint{.{ .host = "127.0.0.1", .port = 9000 }};
-    const first = try factory.create(.{ .route = registry.ScopedRoute.init(1, 0, 0), .endpoints = &endpoints });
-    const second = try factory.create(.{ .route = registry.ScopedRoute.init(2, 0, 0), .endpoints = &endpoints });
+    const first = try factory.create(.{ .route = registry.ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = &endpoints } });
+    const second = try factory.create(.{ .route = registry.ScopedRoute.init(2, 0, 0), .config = .{ .endpoints = &endpoints } });
     try std.testing.expect(first != second);
     // realm 随路由传进实例：它决定这条连接占用的共享接收槽位算在谁头上。
     try std.testing.expectEqual(@as(u16, 1), first.realm);
@@ -180,10 +173,10 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
 
     try std.testing.expectError(
         Error.TooManyRoutes,
-        factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .endpoints = &endpoints }),
+        factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .endpoints = &endpoints } }),
     );
 
     factory.discardLast(second);
-    const replacement = try factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .endpoints = &endpoints });
+    const replacement = try factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .endpoints = &endpoints } });
     try std.testing.expectEqual(second, replacement);
 }

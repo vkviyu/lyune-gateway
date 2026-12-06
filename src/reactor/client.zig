@@ -153,7 +153,7 @@ pub const AsyncClient = struct {
     ///
     /// 现在句柄自己就是稳定的（picoquic 分配的 `picoquic_cnx_t*`），复用同一个
     /// 客户端建 N 条连接是安全的。这是把"一条后端连接一个 AsyncClient"收敛成
-    /// "一个 Worker 一个 AsyncClient"的前提：那样 socket、picoquic 上下文、定时器、
+    /// "每 Worker 按连接参数共享 AsyncClient"的前提：那样 socket、picoquic 上下文、定时器、
     /// GSO 缓冲都只有一份，而它们原先是每条后端连接一份。
     ///
     /// 入站包由 picoquic 按 CID 自己解复用（`Endpoint.handleIncomingPacket`），
@@ -330,7 +330,7 @@ pub const AsyncClient = struct {
 // ============================================================================
 
 // 一个客户端上并存多条连接，是把"一条后端连接一个 AsyncClient"收敛成
-// "一个 Worker 一个 AsyncClient"的前提——socket、picoquic 上下文、定时器、
+// "每 Worker 按连接参数共享 AsyncClient"的前提——socket、picoquic 上下文、定时器、
 // GSO 缓冲从此各只有一份，而它们原先是每条后端连接一份（约 2.1 MiB + 1 fd）。
 //
 // 这条用例锁的是**旧 API 表达不出来的那件事**：早先 connectAddress 返回

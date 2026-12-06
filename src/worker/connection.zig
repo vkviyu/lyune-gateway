@@ -151,6 +151,7 @@ pub const ConnectionContext = struct {
     /// 命名空间前缀，中途改变等于把一条连接搬进别人的命名空间。客户端在帧里
     /// 没有任何字段能影响它。
     realm: RealmId,
+    auth_policy: foundation.realm.Policy = .{},
     /// 是否已通过接入认证（由后端认证服务返回 auth_success 后置位）
     authenticated: bool = false,
     /// 这是一条**对等网关节点**的连接，不是客户端连接。

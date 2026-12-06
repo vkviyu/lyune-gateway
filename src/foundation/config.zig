@@ -18,56 +18,79 @@ pub const ConfigError = error{
 
 /// `gateway.json` 的严格 schema；未知或缺失必填字段会在加载阶段失败。
 pub const GatewayConfig = struct {
-    runtime: Runtime,
-    server: Server,
-    backend: Backend,
-    worker: Worker,
-    cluster: Cluster,
-    auth: Auth = .{},
-    /// 隔离域登记表（设计文档 §12）；留空即"整个网关只有一个隔离域"。
-    ///
-    /// 非空时改为**失败关闭**：未登记的 SNI 一律拒连。理由是这条边界上一次静默
-    /// 回落就等于把一个接入方的连接放进了另一个接入方的命名空间。
-    realms: []const Realm = &.{},
-    /// 隔离域登记表的槽位总数，决定运行期还能追加多少个接入方（设计文档 §12.5）。
-    ///
-    /// 表是启动期一次分配、运行期只追加的定容 slab，所以这个数字就是"这个进程一生
-    /// 能服务多少个 realm"。它必须不小于 `realms` 的长度，否则启动期就装不下。
-    ///
-    /// 之所以是显式配置而不是按 `realms.len` 推算：推算出来的余量迟早会用光，
-    /// 而那时的症状是"新接入方登记失败"，运维完全看不出上限从哪来。
-    realm_capacity: usize = 256,
+    runtime: Runtime = .{},
+    listeners: Listeners,
+    backends: std.json.ArrayHashMap(Backend),
+    realms: []const Realm,
+    cluster: Cluster = .{},
 
-    /// 一个隔离域：它的接入域名与编号。
-    ///
-    /// id 显式配置而不是哈希域名：哈希碰撞在这条边界上就是静默的跨域泄露。
-    pub const Realm = struct {
-        /// 客户端在 TLS SNI 里给出的主机名，比较不区分大小写。
-        server_name: []const u8,
-        /// 该域的编号；0 是单域部署的默认值，多域部署应从 1 开始分配。
-        id: u16,
-    };
-
-    /// 进程与 Worker 并发配置。
     pub const Runtime = struct {
-        threads: u16,
+        workers: u16 = 1,
+        node_id: u16 = 1,
+        backend_poll_interval_ms: u64 = 10,
+        backend_receive_slots_per_worker: usize = 1024,
+        realm_capacity: usize = 256,
+        route_capacity: usize = 256,
     };
+    pub const Listeners = struct {
+        tls: struct { certificate_file: []const u8, private_key_file: []const u8 },
+        quic: struct {
+            host: []const u8 = "0.0.0.0",
+            port: u16 = 8443,
+            max_connections: u32 = 10000,
+            idle_timeout_ms: u64 = 30000,
+            alpn: []const u8 = "lyune/2",
+            congestion_control: []const u8 = "bbr",
+            max_datagram_frame_size: u16 = 1200,
+        },
+        wss: ?Wss = null,
+    };
+    pub const Backend = struct {
+        transport: enum { quic },
+        endpoints: []const struct { host: []const u8, port: u16 },
+        tls: struct {
+            verify_certificate: bool = true,
+            root_certificate_file: ?[]const u8 = null,
+            client_certificate_file: ?[]const u8 = null,
+            client_private_key_file: ?[]const u8 = null,
+        } = .{},
+        idle_timeout_ms: u64 = 30000,
+        alpn: []const u8 = "lyune/2",
+        congestion_control: []const u8 = "bbr",
+    };
+    pub const Realm = struct {
+        id: u16,
+        default: bool = false,
+        server_names: []const []const u8 = &.{},
+        auth: enum { required, optional, disabled },
+        routes: []const Route,
 
-    /// 客户端侧 QUIC 服务监听与证书配置。
-    pub const Server = struct {
-        listen_host: []const u8,
-        listen_port: u16,
-        certificate_file: []const u8,
-        private_key_file: []const u8,
-        quic: Quic,
-        /// 浏览器与 QUIC 不可用网络的 TLS/TCP 回退。默认关闭，不改变 Raw QUIC 基线。
-        wss: Wss = .{},
+        pub fn policy(self: Realm) ConfigError!@import("realm.zig").Policy {
+            var result = @import("realm.zig").Policy{ .required = self.auth == .required };
+            for (self.routes) |route| {
+                for (route.handles) |role| {
+                    const slot = switch (role) {
+                        .auth => &result.route,
+                        .lifecycle => &result.lifecycle_route,
+                    };
+                    if (slot.* != null) return error.InvalidAuthConfig;
+                    slot.* = .{ .group = route.group, .route_key = route.route_key };
+                }
+            }
+            if ((self.auth == .disabled) != (result.route == null)) return error.InvalidAuthConfig;
+            return result;
+        }
+    };
+    pub const Route = struct {
+        group: u8,
+        route_key: u8,
+        backend: []const u8,
+        handles: []const enum { auth, lifecycle } = &.{},
     };
 
     pub const Wss = struct {
-        enabled: bool = false,
-        listen_host: []const u8 = "0.0.0.0",
-        listen_port: u16 = 8444,
+        host: []const u8 = "0.0.0.0",
+        port: u16 = 8444,
         /// 浏览器 Origin 精确白名单。不支持通配符，避免把凭据可用范围无意放大。
         allowed_origins: []const []const u8 = &.{},
         /// 原生 WSS 客户端可能不带 Origin；只能通过这一项显式允许。
@@ -82,84 +105,12 @@ pub const GatewayConfig = struct {
         handshake_timeout_ms: u64 = 5_000,
     };
 
-    /// 可从 JSON 表达的通用 QUIC 参数。
-    pub const Quic = struct {
-        max_connections: u32,
-        idle_timeout_ms: u64,
-        alpn: []const u8,
-        congestion_control: []const u8,
-        /// 本端愿意接收的单个 QUIC DATAGRAM 上限（字节）；0 表示关闭不可靠通路。
-        ///
-        /// **有默认值**，与本结构其他字段不同：不可靠通路是一项可选能力，不配它的
-        /// 部署不该被迫在配置里写一行自己不关心的数字。默认 1200 落在 IPv6 最小 MTU
-        /// 扣掉各层包头后的安全区里，因此满载 datagram 不会触发 IP 分片（§6.2）。
-        max_datagram_frame_size: u16 = 1200,
-    };
-
-    /// 所有后端 Transport 实现的配置容器。
-    pub const Backend = struct {
-        direct: Direct,
-    };
-
-    /// 直连 QUIC Transport 的路由、副本和连接参数。
-    pub const Direct = struct {
-        /// 直连路由表：每条 (group, route_key) 组合路由到一个后端 endpoint。
-        /// 这是 DirectTransport 的内部寻址配置，客户端与 Worker 均不感知。
-        routes: []const Route,
-        /// 路由目录的槽位总数，决定运行期还能追加多少条路由（设计文档 §12.5）。
-        ///
-        /// 它同时是**每个 Worker 的直连实例仓库容量**：实例地址必须稳定（注册表里存的是
-        /// 指针），所以仓库不能扩容搬迁，用满时明确报错。理由与 `realm_capacity` 相同——
-        /// 显式配置而不是按 `routes.len` 推算，否则余量用光时的症状是"新接入方的请求全都
-        /// route not found"，运维看不出上限从哪来。
-        route_capacity: usize = 256,
-        verify_certificate: bool,
-        root_certificate_file: ?[]const u8,
-        /// 网关向后端出示的客户端证书与私钥（设计文档 §10.1 的 mTLS）。
-        ///
-        /// 两个都给才生效，只给一个是配置错误——那种半配状态会让运维以为双向认证已经开了，
-        /// 而实际上握手仍然是单向的。多 realm 部署下这一项是上线阻塞项：不配它，任何能连上
-        /// realm B 后端端口的东西都能冒充网关，包括 realm A。
-        client_certificate_file: ?[]const u8 = null,
-        client_private_key_file: ?[]const u8 = null,
-        max_receive_queue: usize,
-        idle_timeout_ms: u64,
-        alpn: []const u8,
-        congestion_control: []const u8,
-
-        /// 一个 RouteId 对应的逻辑服务及其后端副本集合。
-        pub const Route = struct {
-            /// 这条路由属于哪个隔离域（设计文档 §12.2）。
-            ///
-            /// `(group, route_key)` 由客户端在帧里给出，多个接入方用同一组取值是常态，
-            /// 因此注册表键必须带上 realm，否则后注册的会顶掉前一个。
-            realm: u16 = 0,
-            group: u8,
-            route_key: u8 = 0,
-            /// 该路由（逻辑服务）的后端实例列表，由对应的 DirectTransport 实例
-            /// 用连接池统一管理。
-            endpoints: []const Endpoint,
-
-            /// 单个直连后端的主机与 QUIC 端口。
-            pub const Endpoint = struct {
-                host: []const u8,
-                port: u16,
-            };
-        };
-    };
-
-    /// Worker 轮询后端接收队列的调度参数。
-    pub const Worker = struct {
-        backend_poll_interval_ms: u64,
-    };
-
     /// 网关集群身份、gossip、转发隧道和静态引导配置。
     pub const Cluster = struct {
         /// false 时不创建 membership socket/线程，单机部署保持零额外开销。
         enabled: bool = false,
-        node_id: u16,
-        advertise_host: []const u8,
-        advertise_port: u16,
+        advertise_host: []const u8 = "127.0.0.1",
+        advertise_port: u16 = 7946,
         /// 节点间原始 QUIC 包转发隧道端口，必须与 gossip 端口不同。
         forward_port: u16 = 7947,
         /// 客户端侧入口网络模型，决定是否启用跨节点转发与 L4 回程。
@@ -167,7 +118,7 @@ pub const GatewayConfig = struct {
         deployment_mode: DeploymentMode = .direct,
         /// 每个 Worker 最多记录的 L4 回程地址数量。
         return_path_capacity: usize = 4096,
-        handoff_queue_capacity: usize,
+        handoff_queue_capacity: usize = 1024,
         /// 每个 Worker 的应用消息交接队列深度（跨 Worker 投递通路）。
         ///
         /// 与 `handoff_queue_capacity` 分开：包队列是深队列浅槽位（2KB 槽位，吸收
@@ -258,196 +209,155 @@ pub const GatewayConfig = struct {
         };
     };
 
-    /// 接入认证策略。
-    ///
-    /// 网关本身不解析 token：auth_request 帧会被原样转发给 group + route_key
-    /// 指向的后端认证服务，由其校验并返回 auth_success / auth_failure 帧，
-    /// 网关只根据结果标记连接的认证状态。
-    pub const Auth = struct {
-        /// 是否强制认证：true 时未认证连接的数据帧一律拒绝，只放行控制帧。
-        required: bool = false,
-        /// 认证服务的服务分组；null 表示未配置认证服务。
-        group: ?u8 = null,
-        /// 认证服务的组内路由，与 group 组合构成完整路由键。
-        route_key: u8 = 0,
-        /// 认证成功以后用于接收连接级 online/offline 事件的后端路由。
-        /// null 表示部署不需要生命周期事件；Gateway 不在本地聚合用户在线状态。
-        lifecycle: ?LifecycleRoute = null,
-
-        pub const LifecycleRoute = struct {
-            group: u8,
-            route_key: u8,
-        };
-    };
-
     /// 校验端口、容量、路由、认证与集群安全约束；不执行 I/O。
     pub fn validate(self: GatewayConfig) ConfigError!void {
-        if (self.runtime.threads == 0 or self.runtime.threads > 256) return error.InvalidThreadCount;
-        if (self.server.listen_port == 0) return error.InvalidPort;
-        if (self.worker.backend_poll_interval_ms == 0) return error.InvalidPollInterval;
-        if (self.server.listen_host.len == 0 or self.server.certificate_file.len == 0 or self.server.private_key_file.len == 0) return error.InvalidConfig;
-        if (self.server.quic.max_connections == 0 or self.server.quic.idle_timeout_ms == 0 or self.server.quic.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms or self.server.quic.alpn.len == 0 or self.server.quic.alpn.len > 255) return error.InvalidQuicConfig;
+        if (self.runtime.workers == 0 or self.runtime.workers > 256) return error.InvalidThreadCount;
+        if (self.runtime.backend_poll_interval_ms == 0) return error.InvalidPollInterval;
+        if (self.runtime.backend_receive_slots_per_worker == 0) return error.InvalidBackendConfig;
+        try validateListeners(self.listeners);
+        try self.validateBackends();
+        try self.validateRealms();
+        try validateCluster(self.cluster, self.runtime.node_id);
+    }
+
+    fn validateListeners(listeners: Listeners) ConfigError!void {
+        if (listeners.quic.port == 0) return error.InvalidPort;
+        if (listeners.quic.host.len == 0 or listeners.tls.certificate_file.len == 0 or listeners.tls.private_key_file.len == 0) return error.InvalidConfig;
+        if (listeners.quic.max_connections == 0 or listeners.quic.idle_timeout_ms == 0 or listeners.quic.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms or listeners.quic.alpn.len == 0 or listeners.quic.alpn.len > 255) return error.InvalidQuicConfig;
         // 不可靠通路的上限：0 = 关闭，否则必须落在"装得下 2 字节头再加点负载"到
         // "一个以太网帧装得下"之间。上界是真正的护栏：配大了之后每一个 datagram 都会
         // 被 picoquic 拒发，而那是一次静默的全量失效，运维只会看到"不可靠通路不通"。
-        if (self.server.quic.max_datagram_frame_size != 0 and
-            (self.server.quic.max_datagram_frame_size < 16 or self.server.quic.max_datagram_frame_size > 1452))
+        if (listeners.quic.max_datagram_frame_size != 0 and
+            (listeners.quic.max_datagram_frame_size < 16 or listeners.quic.max_datagram_frame_size > 1452))
         {
             return error.InvalidQuicConfig;
         }
-        if (self.server.wss.enabled) {
+        if (listeners.wss) |wss| {
             // 65535 body + 8 Lyune header + 20 envelope + 最长 10-byte WS header。
             const largest_wire_record: usize = 65_573;
-            if (self.server.wss.listen_host.len == 0 or self.server.wss.listen_port == 0 or
-                self.server.wss.max_connections_per_worker == 0 or
-                self.server.wss.max_queued_bytes < largest_wire_record or
-                self.server.wss.max_queued_records < 2 or
-                self.server.wss.tls_bio_capacity < 16 * 1024 or
-                self.server.wss.handshake_timeout_ms == 0)
+            if (wss.host.len == 0 or wss.port == 0 or
+                wss.max_connections_per_worker == 0 or
+                wss.max_queued_bytes < largest_wire_record or
+                wss.max_queued_records < 2 or
+                wss.tls_bio_capacity < 16 * 1024 or
+                wss.handshake_timeout_ms == 0)
             {
                 return error.InvalidWssConfig;
             }
             // 浏览器一定带 Origin。若既没有白名单又不显式允许缺失，监听器会拒绝所有
             // 客户端，这通常是误配置，直接在启动期指出。
-            if (self.server.wss.allowed_origins.len == 0 and !self.server.wss.allow_missing_origin) {
+            if (wss.allowed_origins.len == 0 and !wss.allow_missing_origin) {
                 return error.InvalidWssConfig;
             }
-            for (self.server.wss.allowed_origins, 0..) |origin, index| {
+            for (wss.allowed_origins, 0..) |origin, index| {
                 if (origin.len == 0) return error.InvalidWssConfig;
-                for (self.server.wss.allowed_origins[0..index]) |previous| {
+                for (wss.allowed_origins[0..index]) |previous| {
                     if (std.mem.eql(u8, previous, origin)) return error.InvalidWssConfig;
                 }
             }
         }
-        if (self.backend.direct.routes.len == 0 or self.backend.direct.max_receive_queue == 0 or self.backend.direct.idle_timeout_ms == 0 or self.backend.direct.alpn.len == 0 or self.backend.direct.alpn.len > 255) return error.InvalidBackendConfig;
-        // 目录容量装不下启动期路由：与 realm_capacity 同理，不能在 prepare 里悄悄放大。
-        if (self.backend.direct.route_capacity < self.backend.direct.routes.len) return error.InvalidBackendConfig;
-        // 客户端证书与私钥必须同时给出或同时省略。半配状态会让运维以为双向认证已经开了，
-        // 而实际上 picoquic 拿不到完整的一对，握手仍然是单向的——静默的安全降级。
-        if ((self.backend.direct.client_certificate_file == null) != (self.backend.direct.client_private_key_file == null)) {
-            return error.InvalidBackendConfig;
-        }
-        if (self.backend.direct.client_certificate_file) |path| {
-            if (path.len == 0) return error.InvalidBackendConfig;
-        }
-        if (self.backend.direct.client_private_key_file) |path| {
-            if (path.len == 0) return error.InvalidBackendConfig;
-        }
-        try self.validateRealms();
-        for (self.backend.direct.routes, 0..) |route, index| {
-            if (route.endpoints.len == 0) return error.InvalidBackendConfig;
-            for (route.endpoints) |endpoint| {
-                if (endpoint.host.len == 0 or endpoint.port == 0) return error.InvalidBackendConfig;
+        _ = parseCongestionControl(listeners.quic.congestion_control) catch return error.InvalidQuicConfig;
+    }
+
+    fn validateBackends(self: GatewayConfig) ConfigError!void {
+        for (self.backends.map.keys(), self.backends.map.values()) |name, service| {
+            if (name.len == 0 or service.endpoints.len == 0 or service.idle_timeout_ms == 0 or
+                service.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms or
+                service.alpn.len == 0 or service.alpn.len > 255) return error.InvalidBackendConfig;
+            _ = parseCongestionControl(service.congestion_control) catch return error.InvalidBackendConfig;
+            const tls = service.tls;
+            if (tls.verify_certificate and tls.root_certificate_file == null) return error.InvalidBackendConfig;
+            if ((tls.client_certificate_file == null) != (tls.client_private_key_file == null)) return error.InvalidBackendConfig;
+            inline for (.{ tls.root_certificate_file, tls.client_certificate_file, tls.client_private_key_file }) |path| {
+                if (path != null and path.?.len == 0) return error.InvalidBackendConfig;
             }
-            // 路由必须落在一个真的能被连上的隔离域里，否则它永远不会被命中，
-            // 而运维会以为服务已经接好了。
-            if (!self.realmDeclared(route.realm)) return error.InvalidRealmConfig;
-            // 同一 (realm, group, route_key) 注册两次时，注册表里后者会顶掉前者。
-            // 这是静默的错误路由，必须在启动时拒绝。
-            for (self.backend.direct.routes[0..index]) |previous| {
-                if (previous.realm == route.realm and previous.group == route.group and previous.route_key == route.route_key) {
-                    return error.InvalidRealmConfig;
-                }
+            for (service.endpoints) |ep| {
+                if (ep.host.len == 0 or ep.port == 0) return error.InvalidBackendConfig;
             }
         }
-        if (self.cluster.node_id == 0 or self.cluster.advertise_host.len == 0 or self.cluster.advertise_port == 0 or self.cluster.forward_port == 0 or self.cluster.return_path_capacity == 0 or self.cluster.handoff_queue_capacity == 0 or self.cluster.max_nodes == 0) return error.InvalidClusterConfig;
-        if (self.cluster.message_queue_capacity == 0) return error.InvalidClusterConfig;
+    }
+
+    fn validateCluster(cluster: Cluster, node_id: u16) ConfigError!void {
+        if (node_id == 0 or cluster.advertise_host.len == 0 or cluster.advertise_port == 0 or cluster.forward_port == 0 or cluster.return_path_capacity == 0 or cluster.handoff_queue_capacity == 0 or cluster.max_nodes == 0) return error.InvalidClusterConfig;
+        if (cluster.message_queue_capacity == 0) return error.InvalidClusterConfig;
         // 集群链路的三项证书要么全给、要么全不给：只给一半必然是配错了，
         // 而"少给一项就静默退化成不启用"会让运维以为跨节点投递在工作。
-        const peer_parts = [_]usize{ self.cluster.peer_cert_file.len, self.cluster.peer_key_file.len, self.cluster.peer_ca_file.len };
+        const peer_parts = [_]usize{ cluster.peer_cert_file.len, cluster.peer_key_file.len, cluster.peer_ca_file.len };
         var peer_given: usize = 0;
         for (peer_parts) |len| {
             if (len != 0) peer_given += 1;
         }
         if (peer_given != 0 and peer_given != peer_parts.len) return error.InvalidClusterConfig;
         if (peer_given == peer_parts.len) {
-            if (self.cluster.peer_port == 0) return error.InvalidClusterConfig;
+            if (cluster.peer_port == 0) return error.InvalidClusterConfig;
             // 三个集群端口必须互不相同：撞了的话后起的那个 bind 失败，
             // 而症状是"集群某个功能不工作"，极难定位到端口配置。
-            if (self.cluster.peer_port == self.cluster.advertise_port or
-                self.cluster.peer_port == self.cluster.forward_port) return error.InvalidClusterConfig;
+            if (cluster.peer_port == cluster.advertise_port or
+                cluster.peer_port == cluster.forward_port) return error.InvalidClusterConfig;
         }
-        if (self.cluster.node_id >= self.cluster.max_nodes or self.cluster.return_path_capacity > std.math.maxInt(u32)) return error.InvalidClusterConfig;
-        if (self.cluster.enabled and self.cluster.forward_port == self.cluster.advertise_port) return error.InvalidClusterConfig;
-        if (self.cluster.enabled and self.cluster.secret.len < 16) return error.InvalidClusterConfig;
-        if (!self.cluster.enabled and self.cluster.seeds.len != 0) return error.InvalidClusterConfig;
+        if (node_id >= cluster.max_nodes or cluster.return_path_capacity > std.math.maxInt(u32)) return error.InvalidClusterConfig;
+        if (cluster.enabled and cluster.forward_port == cluster.advertise_port) return error.InvalidClusterConfig;
+        if (cluster.enabled and cluster.secret.len < 16) return error.InvalidClusterConfig;
+        if (!cluster.enabled and cluster.seeds.len != 0) return error.InvalidClusterConfig;
         // 集群关闭时不会创建 forward 隧道，需要跨节点纠错的入口模式无法生效。
         // 静默忽略会让运维以为回程已启用，必须在启动时拒绝这种组合。
-        if (!self.cluster.enabled and self.cluster.deployment_mode.requiresCrossNodeForward()) {
+        if (!cluster.enabled and cluster.deployment_mode.requiresCrossNodeForward()) {
             return error.InvalidClusterConfig;
         }
-        if (self.cluster.secret.len != 0 and self.cluster.secret.len < 16) return error.InvalidClusterConfig;
-        if (self.cluster.previous_secret.len != 0 and self.cluster.previous_secret.len < 16) return error.InvalidClusterConfig;
-        _ = std.Io.net.IpAddress.parseIp4(self.cluster.advertise_host, self.cluster.advertise_port) catch return error.InvalidClusterConfig;
-        for (self.cluster.seeds, 0..) |seed, index| {
-            if (seed.node_id == 0 or seed.node_id == self.cluster.node_id or seed.node_id >= self.cluster.max_nodes or seed.port == 0) return error.InvalidClusterConfig;
+        if (cluster.secret.len != 0 and cluster.secret.len < 16) return error.InvalidClusterConfig;
+        if (cluster.previous_secret.len != 0 and cluster.previous_secret.len < 16) return error.InvalidClusterConfig;
+        _ = std.Io.net.IpAddress.parseIp4(cluster.advertise_host, cluster.advertise_port) catch return error.InvalidClusterConfig;
+        for (cluster.seeds, 0..) |seed, index| {
+            if (seed.node_id == 0 or seed.node_id == node_id or seed.node_id >= cluster.max_nodes or seed.port == 0) return error.InvalidClusterConfig;
             _ = std.Io.net.IpAddress.parseIp4(seed.host, seed.port) catch return error.InvalidClusterConfig;
-            for (self.cluster.seeds[0..index]) |previous| {
+            for (cluster.seeds[0..index]) |previous| {
                 if (previous.node_id == seed.node_id) return error.InvalidClusterConfig;
             }
         }
-        _ = parseCongestionControl(self.server.quic.congestion_control) catch return error.InvalidQuicConfig;
-        _ = parseCongestionControl(self.backend.direct.congestion_control) catch return error.InvalidBackendConfig;
-        if (self.auth.required and self.auth.group == null) return error.InvalidAuthConfig;
     }
 
-    /// 隔离域登记表自身的约束。
     fn validateRealms(self: GatewayConfig) ConfigError!void {
-        // 容量装不下启动期条目就是配置错，不能靠 prepare 里的 @max 悄悄放大——
-        // 那会让运维以为自己配的上限生效了。
-        if (self.realm_capacity < self.realms.len) return error.InvalidRealmConfig;
-        for (self.realms, 0..) |realm, index| {
-            if (realm.server_name.len == 0) return error.InvalidRealmConfig;
-            // 同一个域名登记两次：resolve 只会命中第一条，第二条静默失效。
-            // 主机名大小写无关，所以比较也必须无关，否则大小写不同的重复能混过去。
-            for (self.realms[0..index]) |previous| {
-                if (std.ascii.eqlIgnoreCase(previous.server_name, realm.server_name)) return error.InvalidRealmConfig;
+        if (self.realms.len == 0) return error.InvalidRealmConfig;
+        var names: usize = 0;
+        var routes: usize = 0;
+        for (self.realms, 0..) |realm, i| {
+            if (realm.default) {
+                if (self.realms.len != 1 or realm.id != 0 or realm.server_names.len != 0) return error.InvalidRealmConfig;
+            } else if (realm.server_names.len == 0) return error.InvalidRealmConfig;
+            for (self.realms[0..i]) |previous| {
+                if (realm.id == previous.id) return error.InvalidRealmConfig;
             }
+            for (realm.server_names, 0..) |name, j| {
+                if (name.len == 0) return error.InvalidRealmConfig;
+                for (realm.server_names[0..j]) |other| if (std.ascii.eqlIgnoreCase(other, name)) return error.InvalidRealmConfig;
+                for (self.realms[0..i]) |previous| {
+                    for (previous.server_names) |other| if (std.ascii.eqlIgnoreCase(other, name)) return error.InvalidRealmConfig;
+                }
+            }
+            for (realm.routes, 0..) |route, j| {
+                if (!self.backends.map.contains(route.backend)) return error.InvalidBackendConfig;
+                for (realm.routes[0..j]) |previous| {
+                    if (route.group == previous.group and route.route_key == previous.route_key) return error.InvalidRealmConfig;
+                }
+            }
+            _ = try realm.policy();
+            names += @max(1, realm.server_names.len);
+            routes += realm.routes.len;
         }
-    }
-
-    /// 这个 realm 编号是否真的有域名指向它。
-    ///
-    /// 登记表为空时只承认 0：那是单域部署，所有连接都落进 default_realm。
-    fn realmDeclared(self: GatewayConfig, id: u16) bool {
-        if (self.realms.len == 0) return id == 0;
-        for (self.realms) |realm| {
-            if (realm.id == id) return true;
-        }
-        return false;
+        if (names > self.runtime.realm_capacity or routes > self.runtime.route_capacity) return error.InvalidRealmConfig;
     }
 };
 
-/// 配置文件原始字节与解析树的共同所有者；两者由同一 allocator 分配。
-pub const LoadedConfig = struct {
-    bytes: []u8,
-    parsed: std.json.Parsed(GatewayConfig),
+pub const LoadedConfig = std.json.Parsed(GatewayConfig);
 
-    /// 释放解析树及原始文件缓冲；allocator 必须与 load 使用的实例相同。
-    pub fn deinit(self: *LoadedConfig, allocator: std.mem.Allocator) void {
-        self.parsed.deinit();
-        allocator.free(self.bytes);
-    }
-};
-
-/// 从当前工作目录读取至多 1 MiB 的 JSON，严格解析并完成业务校验。
+/// 解析树拥有字符串，可以在校验完成后立即释放 JSON 输入缓冲。
 pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !LoadedConfig {
-    // 从当前工作目录读取 path 指向的文件，限制文件大小为 1MB
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
-    errdefer allocator.free(bytes);
-    // 将 json 字符串解析为 GatewayConfig 结构体
-    // 这里使用 var parsed 而不是 const parsed，主要是因为后面的 parsed.deinit 需要取得可变指针
-    var parsed = try std.json.parseFromSlice(GatewayConfig, allocator, bytes, .{
-        // json 中不允许出现 GatewayConfig 没有定义的字段
-        .ignore_unknown_fields = false,
-        // 字符串、数组等数据始终复制到解析器管理等内存中，不直接引用原始的 bytes。
-        // 因此 parsed.value 中的字符串不会依赖原始文件缓冲区的生命周期
-        .allocate = .alloc_always,
-    });
+    defer allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(GatewayConfig, allocator, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
-    // 执行业务校验，检查线程数是否有效，端口是否为 0 等。
     try parsed.value.validate();
-    return .{ .bytes = bytes, .parsed = parsed };
+    return parsed;
 }
 
 /// 把配置字符串映射为支持的拥塞控制标识；未知名称返回 InvalidCongestionControl。
@@ -459,69 +369,36 @@ pub fn parseCongestionControl(value: []const u8) !enum { bbr, cubic, reno, fast 
     return error.InvalidCongestionControl;
 }
 
-/// 一份最小可用的单域配置，供各校验用例改一处再断言。
 fn testConfig() GatewayConfig {
     return .{
-        .runtime = .{ .threads = 1 },
-        .server = .{
-            .listen_host = "0.0.0.0",
-            .listen_port = 8443,
-            .certificate_file = "cert.pem",
-            .private_key_file = "key.pem",
-            .quic = .{
-                .max_connections = 10_000,
-                .idle_timeout_ms = 30_000,
-                .alpn = "lyune/2",
-                .congestion_control = "bbr",
-            },
-        },
-        .backend = .{ .direct = .{
-            .routes = &.{.{ .group = 1, .endpoints = &.{.{ .host = "127.0.0.1", .port = 8443 }} }},
-            .verify_certificate = false,
-            .root_certificate_file = null,
-            .max_receive_queue = 1024,
-            .idle_timeout_ms = 30_000,
-            .alpn = "lyune/2",
-            .congestion_control = "bbr",
-        } },
-        .worker = .{ .backend_poll_interval_ms = 10 },
-        .cluster = .{
-            .node_id = 1,
-            .advertise_host = "127.0.0.1",
-            .advertise_port = 8443,
-            .handoff_queue_capacity = 1024,
-        },
+        .listeners = .{ .tls = .{ .certificate_file = "c", .private_key_file = "k" }, .quic = .{} },
+        .backends = .{ .map = .empty },
+        .realms = &.{.{ .id = 0, .default = true, .auth = .disabled, .routes = &.{} }},
     };
 }
-
 test "GatewayConfig rejects invalid values" {
     var config = testConfig();
     try config.validate();
-    config.runtime.threads = 0;
+    config.runtime.workers = 0;
     try std.testing.expectError(error.InvalidThreadCount, config.validate());
 
-    config.runtime.threads = 1;
-    config.server.quic.idle_timeout_ms = std.math.maxInt(u64);
+    config.runtime.workers = 1;
+    config.listeners.quic.idle_timeout_ms = std.math.maxInt(u64);
     try std.testing.expectError(error.InvalidQuicConfig, config.validate());
-    config.server.quic.idle_timeout_ms = 30_000;
+    config.listeners.quic.idle_timeout_ms = 30_000;
     // 不可靠通路：0 是"关闭"，合法；配大了每一个 datagram 都会被拒发，
     // 那是一次静默的全量失效，所以上界必须在启动期拦住。
-    config.server.quic.max_datagram_frame_size = 0;
+    config.listeners.quic.max_datagram_frame_size = 0;
     try config.validate();
-    config.server.quic.max_datagram_frame_size = 8;
+    config.listeners.quic.max_datagram_frame_size = 8;
     try std.testing.expectError(error.InvalidQuicConfig, config.validate());
-    config.server.quic.max_datagram_frame_size = 65000;
+    config.listeners.quic.max_datagram_frame_size = 65000;
     try std.testing.expectError(error.InvalidQuicConfig, config.validate());
-    config.server.quic.max_datagram_frame_size = 1200;
+    config.listeners.quic.max_datagram_frame_size = 1200;
     try config.validate();
-    config.auth = .{ .required = true, .group = null };
-    try std.testing.expectError(error.InvalidAuthConfig, config.validate());
-    config.auth = .{ .required = true, .group = 2 };
-    try config.validate();
-
-    config.cluster.node_id = config.cluster.max_nodes;
+    config.runtime.node_id = config.cluster.max_nodes;
     try std.testing.expectError(error.InvalidClusterConfig, config.validate());
-    config.cluster.node_id = 1;
+    config.runtime.node_id = 1;
     config.cluster.return_path_capacity = 0;
     try std.testing.expectError(error.InvalidClusterConfig, config.validate());
     config.cluster.return_path_capacity = 4096;
@@ -547,111 +424,19 @@ test "GatewayConfig rejects invalid values" {
     try std.testing.expectError(error.InvalidClusterConfig, config.validate());
 }
 
-test "realm registration and route scoping are validated at startup" {
-    var config = testConfig();
-
-    // 登记表为空 = 单域部署：路由只能属于 realm 0。
-    try config.validate();
-    config.backend.direct.routes = &.{
-        .{ .realm = 1, .group = 1, .endpoints = &.{.{ .host = "127.0.0.1", .port = 8443 }} },
-    };
-    try std.testing.expectError(error.InvalidRealmConfig, config.validate());
-
-    // 登记了 realm 1 之后同一份路由成立。
-    config.realms = &.{.{ .server_name = "a.gw.example.com", .id = 1 }};
-    try config.validate();
-
-    // 指向未登记 realm 的路由永远不会被命中，属于配置错误而不是"暂时没接"。
-    config.backend.direct.routes = &.{
-        .{ .realm = 2, .group = 1, .endpoints = &.{.{ .host = "127.0.0.1", .port = 8443 }} },
-    };
-    try std.testing.expectError(error.InvalidRealmConfig, config.validate());
-
-    // 同一 (realm, group, route_key) 注册两次：注册表里后者会顶掉前者，必须拒绝。
-    config.backend.direct.routes = &.{
-        .{ .realm = 1, .group = 1, .route_key = 0, .endpoints = &.{.{ .host = "127.0.0.1", .port = 8443 }} },
-        .{ .realm = 1, .group = 1, .route_key = 0, .endpoints = &.{.{ .host = "127.0.0.2", .port = 8443 }} },
-    };
-    try std.testing.expectError(error.InvalidRealmConfig, config.validate());
-
-    // 换 realm 就不再冲突——这正是隔离要的效果。
-    config.realms = &.{
-        .{ .server_name = "a.gw.example.com", .id = 1 },
-        .{ .server_name = "b.gw.example.com", .id = 2 },
-    };
-    config.backend.direct.routes = &.{
-        .{ .realm = 1, .group = 1, .route_key = 0, .endpoints = &.{.{ .host = "127.0.0.1", .port = 8443 }} },
-        .{ .realm = 2, .group = 1, .route_key = 0, .endpoints = &.{.{ .host = "127.0.0.2", .port = 8443 }} },
-    };
-    try config.validate();
-
-    // 域名重复（大小写无关）：resolve 只会命中第一条，第二条静默失效。
-    config.realms = &.{
-        .{ .server_name = "a.gw.example.com", .id = 1 },
-        .{ .server_name = "A.GW.Example.com", .id = 2 },
-    };
-    try std.testing.expectError(error.InvalidRealmConfig, config.validate());
-
-    config.realms = &.{.{ .server_name = "", .id = 1 }};
-    try std.testing.expectError(error.InvalidRealmConfig, config.validate());
-
-    // 容量装不下启动期条目：必须在启动时拒绝，而不是在 prepare 里悄悄放大。
-    // 放大会让运维以为自己配的上限生效了，等到第 N 个接入方登记失败时无从解释。
-    config.realms = &.{
-        .{ .server_name = "a.gw.example.com", .id = 1 },
-        .{ .server_name = "b.gw.example.com", .id = 2 },
-    };
-    config.realm_capacity = 1;
-    try std.testing.expectError(error.InvalidRealmConfig, config.validate());
-    // 留出余量才是正常形态：余量就是运行期还能追加多少个接入方（§12.5）。
-    config.realm_capacity = 8;
-    try config.validate();
-}
-
-test "sparse realm ids remain valid independently of registration capacity" {
-    for ([_]u16{ 1023, 1024, std.math.maxInt(u16) }) |id| {
-        var config = testConfig();
-        config.realm_capacity = 1;
-        config.realms = &.{.{ .server_name = "sparse.gw.example.com", .id = id }};
-        config.backend.direct.routes = &.{.{
-            .realm = id,
-            .group = 1,
-            .endpoints = &.{.{ .host = "127.0.0.1", .port = 8443 }},
-        }};
-        // 登记容量约束条目数量，不能用来限制编号数值。
-        try config.validate();
-    }
-}
-
-test "backend mTLS must be configured as a complete pair" {
-    // 半配是静默的安全降级：运维以为双向认证开了，而 picoquic 拿不到完整的一对，
-    // 握手仍然是单向的，任何能连上后端端口的东西照旧能冒充网关（§10.1）。
-    var config = testConfig();
-    config.backend.direct.client_certificate_file = "gw.crt";
-    try std.testing.expectError(error.InvalidBackendConfig, config.validate());
-
-    config.backend.direct.client_private_key_file = "gw.key";
-    try config.validate();
-
-    // 空路径同样是配错——它会让 picoquic 拿到一个空文件名。
-    config.backend.direct.client_certificate_file = "";
-    try std.testing.expectError(error.InvalidBackendConfig, config.validate());
-}
-
 test "WSS is opt-in and rejects unsafe or ineffective limits" {
     var config = testConfig();
-    // 默认关闭，旧配置不需要新增字段。
     try config.validate();
 
-    config.server.wss.enabled = true;
+    config.listeners.wss = .{};
     try std.testing.expectError(error.InvalidWssConfig, config.validate());
-    config.server.wss.allowed_origins = &.{"https://chat.example.com"};
+    config.listeners.wss.?.allowed_origins = &.{"https://chat.example.com"};
     try config.validate();
 
-    config.server.wss.max_queued_bytes = 64 * 1024;
+    config.listeners.wss.?.max_queued_bytes = 64 * 1024;
     try std.testing.expectError(error.InvalidWssConfig, config.validate());
-    config.server.wss.max_queued_bytes = 256 * 1024;
-    config.server.wss.tls_bio_capacity = 1024;
+    config.listeners.wss.?.max_queued_bytes = 256 * 1024;
+    config.listeners.wss.?.tls_bio_capacity = 1024;
     try std.testing.expectError(error.InvalidWssConfig, config.validate());
 }
 
@@ -673,20 +458,80 @@ test "deployment mode capabilities stay in sync with their semantics" {
     }
 }
 
-test "GatewayConfig requires every field" {
-    const incomplete =
-        \\{
-        \\  "runtime": {"threads": 1},
-        \\  "server": {
-        \\    "listen_host": "0.0.0.0",
-        \\    "listen_port": 8443,
-        \\    "certificate_file": "cert.pem",
-        \\    "private_key_file": "key.pem"
-        \\  }
-        \\}
-    ;
-    try std.testing.expectError(
-        error.MissingField,
-        std.json.parseFromSlice(GatewayConfig, std.testing.allocator, incomplete, .{}),
-    );
+test "auth modes require exactly their declared control routes" {
+    const Route = GatewayConfig.Route;
+    const auth: Route = .{ .group = 7, .route_key = 9, .backend = "r", .handles = &.{.auth} };
+    var realm: GatewayConfig.Realm = .{ .id = 65535, .server_names = &.{"chat"}, .auth = .required, .routes = &.{} };
+    try std.testing.expectError(error.InvalidAuthConfig, realm.policy());
+    realm.auth = .optional;
+    try std.testing.expectError(error.InvalidAuthConfig, realm.policy());
+    realm.routes = &.{auth};
+    try std.testing.expectEqual(@as(u8, 7), (try realm.policy()).route.?.group);
+    try std.testing.expect(!(try realm.policy()).required);
+    realm.auth = .disabled;
+    try std.testing.expectError(error.InvalidAuthConfig, realm.policy());
+    realm.auth = .required;
+    realm.routes = &.{ auth, auth };
+    try std.testing.expectError(error.InvalidAuthConfig, realm.policy());
+    var both = auth;
+    both.handles = &.{ .lifecycle, .auth };
+    realm.routes = &.{both};
+    const policy = try realm.policy();
+    try std.testing.expect(policy.required);
+    try std.testing.expectEqual(policy.route, policy.lifecycle_route);
+    both.handles = &.{ .lifecycle, .lifecycle };
+    realm.routes = &.{both};
+    try std.testing.expectError(error.InvalidAuthConfig, realm.policy());
+}
+
+test "aliases, default mode, route scopes and backend references are validated" {
+    var cfg = testConfig();
+    var a: GatewayConfig.Realm = .{ .id = 65535, .server_names = &.{ "a", "chat" }, .auth = .disabled, .routes = &.{} };
+    var b = a;
+    b.id = 1;
+    b.server_names = &.{"CHAT"};
+    cfg.realms = &.{ a, b };
+    try std.testing.expectError(error.InvalidRealmConfig, cfg.validate());
+    b.server_names = &.{"b"};
+    cfg.realms = &.{ a, b };
+    try cfg.validate();
+    cfg.runtime.realm_capacity = 2;
+    try std.testing.expectError(error.InvalidRealmConfig, cfg.validate());
+    cfg.runtime.realm_capacity = 3;
+    b.id = a.id;
+    cfg.realms = &.{ a, b };
+    try std.testing.expectError(error.InvalidRealmConfig, cfg.validate());
+    a.default = true;
+    cfg.realms = &.{a};
+    try std.testing.expectError(error.InvalidRealmConfig, cfg.validate());
+    a.default = false;
+    const route: GatewayConfig.Route = .{ .group = 1, .route_key = 0, .backend = "r" };
+    a.routes = &.{route};
+    cfg.realms = &.{a};
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+    try cfg.backends.map.put(std.testing.allocator, "r", .{ .transport = .quic, .endpoints = &.{.{ .host = "localhost", .port = 1 }}, .tls = .{ .verify_certificate = false } });
+    defer cfg.backends.map.deinit(std.testing.allocator);
+    try cfg.validate();
+    a.routes = &.{ route, route };
+    cfg.realms = &.{a};
+    try std.testing.expectError(error.InvalidRealmConfig, cfg.validate());
+}
+
+test "backend TLS requires a trust root and paired client credentials" {
+    var cfg = testConfig();
+    try cfg.backends.map.put(std.testing.allocator, "r", .{ .transport = .quic, .endpoints = &.{.{ .host = "localhost", .port = 1 }} });
+    defer cfg.backends.map.deinit(std.testing.allocator);
+    const tls = &cfg.backends.map.getPtr("r").?.tls;
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+    tls.root_certificate_file = "ca";
+    tls.client_certificate_file = "c";
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+    tls.client_private_key_file = "k";
+    try cfg.validate();
+    tls.client_private_key_file = "";
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+}
+
+test "legacy root fields are rejected by the JSON parser" {
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(GatewayConfig, std.testing.allocator, "{\"server\":{}}", .{}));
 }

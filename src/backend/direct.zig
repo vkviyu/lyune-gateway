@@ -108,6 +108,7 @@ const backoff_max_us: u64 = 30 * std.time.us_per_s;
 /// 约 2.1 MiB + 1 fd + 1 定时器 + 1 picoquic 上下文。
 const BackendConn = struct {
     transport: *DirectTransport,
+    client: ?*reactor.client.AsyncClient = null,
     /// 连接 id，用于合成跨连接唯一的 stream 句柄
     id: u16,
     /// 这条 endpoint 连接的当前代际。
@@ -265,12 +266,7 @@ const BackendConn = struct {
     fn startConnect(self: *BackendConn) TransportError!void {
         const transport = self.transport;
 
-        // 1. 取共享客户端（首次调用时才真正建 socket / picoquic 上下文 / 定时器）。
-        //
-        //    TLS 参数取自 `DirectConfig`，而它在 RuntimeConfig 里是一份模板、每条路由
-        //    只替换 endpoints，因此全 Worker 一致。若哪天真要按路由配不同证书，
-        //    `acquireClient` 会报 ClientConfigMismatch 而不是静默沿用第一份配置。
-        _ = transport.pool.acquireClient(.{
+        self.client = transport.pool.acquireClient(.{
             .base = .{
                 .alpn = transport.config.alpn,
                 .root_cert_file = transport.config.root_cert_file,
@@ -341,7 +337,7 @@ const BackendConn = struct {
         };
         // add_to_stream 只入 picoquic 队列；不主动驱动共享客户端的话，空闲连接上的
         // 应用数据会一直等到最远 10 秒后的 QUIC timer 才真正发出。
-        self.transport.pool.flushClient();
+        if (self.client) |client| client.flush();
         return DirectTransport.makeHandle(self.id, self.generation, stream_id);
     }
 
@@ -368,7 +364,7 @@ const BackendConn = struct {
         const address = switch (result) {
             .address => |addr| addr,
             .err => |err| {
-                self.fireCallbacks(switch (err) {
+                self.markFailed(switch (err) {
                     error.OutOfMemory => TransportError.OutOfMemory,
                     error.Timeout => TransportError.Timeout,
                     else => TransportError.ConnectionFailed,
@@ -377,22 +373,7 @@ const BackendConn = struct {
             },
         };
 
-        const client = self.transport.pool.acquireClient(.{
-            .base = .{
-                .alpn = self.transport.config.alpn,
-                .root_cert_file = self.transport.config.root_cert_file,
-                .verify_cert = self.transport.config.verify_cert,
-                .idle_timeout_ms = self.transport.config.idle_timeout_ms,
-                .congestion_algorithm = self.transport.config.congestion_algorithm,
-            },
-            .cert_file = self.transport.config.cert_file,
-            .key_file = self.transport.config.key_file,
-            .bind_port = 0,
-        }) catch {
-            self.markFailed(TransportError.ConnectionFailed);
-            return;
-        };
-
+        const client = self.client.?;
         const cnx_handle = client.connectAddress(address, self.host, null) catch {
             self.markFailed(TransportError.ConnectionFailed);
             return;
@@ -843,7 +824,7 @@ pub const DirectTransport = struct {
         quic_conn.discardStream(handleStreamId(handle));
         // discard_stream 只把控制帧排入 picoquic；主动驱动共享客户端，避免取消信号
         // 最迟等到 QUIC timer 才发出。
-        self.pool.flushClient();
+        if (conn.client) |client| client.flush();
     }
 
     /// 这条 QUIC 流是后端开的还是网关开的。
@@ -1383,7 +1364,7 @@ test "DirectTransport integration test (Real Server)" {
                 );
                 try std.testing.expectEqual(protocol.frame.DestKind.service, frame.header.dest_kind);
                 try std.testing.expectEqual(@as(u8, 0x01), frame.header.group);
-                try std.testing.expect(std.mem.indexOf(u8, body, "Echo: Hello from Zig Client!") != null);
+                try std.testing.expectEqualStrings("echo: Hello from Zig Client!", body);
                 received_any = true;
                 break;
             }

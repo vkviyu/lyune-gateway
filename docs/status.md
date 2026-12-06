@@ -53,12 +53,14 @@
 - 会话、组播成员边、inflight、后端接收槽位、应用消息队列的 realm 公平准入；
 - 配额计数完整覆盖 `RealmId` 的 0–65535，稀疏高编号与热加载新增 realm 同样参与统计；每份计数表 256 KiB，当前六份配额合计每 Worker 1.5 MiB；
 - 后端和 peer link 客户端证书能力；
-- SIGHUP 重读配置，只接受新增 realm 和路由；
+- SIGHUP 重读配置，支持追加具名 backend、realm、SNI 别名和路由，已有绑定或策略变更需要重启；
 - 新路由的 Worker-local DirectTransport 惰性创建。
 
 ## 2. 已验证范围
 
-当前审计基线代码回归结果（Zig 0.16.0，2026-10-08）：
+2026-12-06 在 Mac 上验证了按 realm 选择认证路由、独立 Reactor/SQLite、SIGHUP 增量发布及双 Worker 下的 React 群聊。[本次验收记录](validation.md#按-realm-认证与-im-回归)
+
+历史审计基线代码回归结果（Zig 0.16.0，2026-10-08）：
 
 - `zig fmt --check build.zig build.zig.zon build/boringssl src`：通过；
 - `zig build test --summary all`：287 pass、1 skip，共 288 个测试；

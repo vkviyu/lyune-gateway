@@ -21,7 +21,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - SWIM membership、anti-entropy、Lifeguard、HMAC 双密钥和真实 UDP runner；
 - CID v1、跨 Worker 原始包交接、跨节点 forward tunnel；
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
-- SIGHUP 增量热加载（仅允许新增 realm 与路由）和 drain 生命周期。
+- SIGHUP 增量热加载（允许新增后端、realm、SNI 别名及路由）和 drain 生命周期。
 
 当前基线仍有明确缺口，主要是端到端主动背压、认证响应缓冲上限、UDP 有界发送队列、热加载提交原子性、生产安全配置强制、指标导出，以及 Linux 多进程/netem/soak 验证。这些是已知风险，不代表已经批准的下一轮实现计划；应先经过源码审计和证据排序。完整清单见 [当前实现状态](docs/status.md)，当前门禁见 [源码逐行审计](docs/code_audit.md)，演进顺序见 [Roadmap](docs/roadmap.md)。
 
@@ -100,20 +100,16 @@ zig build run -- server --config config/gateway.json
 
 配置覆盖 Worker 数量、客户端 QUIC、后端直连、认证、realm、热加载容量和集群参数。JSON 使用严格解析，未知字段与非法组合会在启动时拒绝。
 
-单 realm 配置可以省略 route 上的 `realm`，此时默认值为 `0`；因此默认 `backend.direct.routes` 中没有显式 `realm` 是有意行为。配置非空 `realms` 列表后，每条后端 route 必须用 `realm` 指向已经声明的域，注册表实际键始终是 `ScopedRoute(realm, group, route_key)`。
+在 `backends` 中声明具名服务及其副本、TLS 参数，在 `realms[].routes` 中通过 `backend` 引用服务。每个 realm 独立选择 `auth` 模式，并在本域路由上标记 `handles: ["auth"]` 或 `["lifecycle"]`。单域示例和跨域复用规则见[网关配置](docs/configuration.md)。
 
-仓库中的 `server.crt`、`server.key` 和默认 `gateway.json` 仅用于本地开发。默认配置使用 UDP 8443 接入 Raw QUIC、把后端路由指向本机 Reactor 的 UDP 9443，并关闭 WSS、后端证书验证、客户端认证和集群能力；真实 IM 验证配置才额外启用 TCP 8444 的 WSS。默认配置不是生产安全模板。
+仓库中的 `server.crt`、`server.key` 和默认 `gateway.json` 仅用于本地开发。默认配置使用 UDP 8443 接入 Raw QUIC、把后端路由指向本机 Reactor 的 UDP 9443，并关闭 WSS、后端证书验证、强制准入和集群能力；真实 IM 验证配置才额外启用 TCP 8444 的 WSS。默认配置不是生产安全模板。
 
 Mac 真实 IM 验证使用独立配置，不修改默认配置：
 
 ```bash
-go -C ../lyune-reactor/reactor run . \
-  --listen 127.0.0.1:9443 \
-  --cert ../../lyune-gateway/server.crt \
-  --key ../../lyune-gateway/server.key \
-  --db /private/tmp/lyune-im-mac-stage.sqlite
+go -C ../lyune-reactor/reactor run . --config config/reactor.json
 zig build run -- server --config config/validation-im-macos.json
-go -C validation/client-agent run . --listen 127.0.0.1:8787
+go -C validation/client-agent run . --config config/client-agent.json
 npm --prefix validation/web-client install
 npm --prefix validation/web-client run dev
 ```

@@ -17,10 +17,10 @@ pub fn serve(io: std.Io, allocator: std.mem.Allocator, config_path: []const u8) 
         std.log.err("Failed to load configuration '{s}': {}", .{ config_path, err });
         return err;
     };
-    defer loaded.deinit(allocator);
+    defer loaded.deinit();
 
-    var runtime = try config.prepare(allocator, loaded.parsed.value);
-    defer runtime.deinit(allocator);
+    var runtime = try config.prepare(allocator, loaded.value, config_path);
+    defer runtime.deinit();
 
     // 路径要往下传：热加载靠重读同一个文件实现（见 app/reload.zig）。
     try bootstrap.run(io, allocator, &runtime, config_path);

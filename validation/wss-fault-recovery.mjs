@@ -26,8 +26,17 @@ if (!fs.existsSync(gatewayBinary)) throw new Error(`missing Gateway binary: ${ga
 if (!fs.existsSync(reactorBinary)) throw new Error(`missing Reactor binary: ${reactorBinary}; run ./run-im-demo.sh once or set LYUNE_REACTOR_BINARY`)
 
 const baseConfig = JSON.parse(fs.readFileSync(path.join(gatewayRoot, 'config/validation-im-macos.json'), 'utf8'))
-baseConfig.runtime.threads = 1
+baseConfig.runtime.workers = 1
+for (const key of ['certificate_file', 'private_key_file']) {
+  baseConfig.listeners.tls[key] = path.resolve(gatewayRoot, 'config', baseConfig.listeners.tls[key])
+}
 fs.writeFileSync(configPath, JSON.stringify(baseConfig, null, 2))
+
+const reactorConfig = runPrefix + '-reactor.json'
+fs.writeFileSync(reactorConfig, JSON.stringify({
+  ...baseConfig.listeners.tls, listen: '127.0.0.1:9443', database_path: databasePath,
+  echo_delay: '0s', presence_lease: '45s',
+}))
 
 const children = new Set()
 let reactorLog = ''
@@ -44,12 +53,7 @@ function capture(child, sink) {
 }
 
 function startReactor() {
-  return capture(spawn(reactorBinary, [
-    '--listen', '127.0.0.1:9443',
-    '--cert', path.join(gatewayRoot, 'server.crt'),
-    '--key', path.join(gatewayRoot, 'server.key'),
-    '--db', databasePath,
-  ], { cwd: reactorRoot, stdio: ['ignore', 'pipe', 'pipe'] }), (text) => { reactorLog += text })
+  return capture(spawn(reactorBinary, ['--config', reactorConfig], { cwd: reactorRoot, stdio: ['ignore', 'pipe', 'pipe'] }), (text) => { reactorLog += text })
 }
 
 function startGateway() {
@@ -206,7 +210,7 @@ try {
   await stop(gateway).catch(() => undefined)
   await stop(reactor).catch(() => undefined)
   for (const child of children) child.kill('SIGKILL')
-  for (const file of [configPath, databasePath, `${databasePath}-wal`, `${databasePath}-shm`]) {
+  for (const file of [configPath, reactorConfig, databasePath, `${databasePath}-wal`, `${databasePath}-shm`]) {
     try { fs.rmSync(file) } catch {}
   }
 }

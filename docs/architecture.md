@@ -72,7 +72,7 @@ Worker 0   Worker 1  ... Worker N  Worker 0 Worker 1 ... Worker N
 - Linux classic reuseport BPF 按服务端 CID 在内核态选择 socket；Initial 和未知 CID 回退内核默认哈希
 - TCP accept 后连接终身留在接住它的 Worker；认证后的 dest_id 不能用来迁移 TLS 状态
 - 每个 Worker 的 `ConnectionManager`、picoquic 上下文、WSS 队列和后端池完全本地化
-- 线程数由 `config/gateway.json` 的 `runtime.threads` 显式指定，范围为 1-256
+- 线程数由 `config/gateway.json` 的 `runtime.workers` 显式指定，范围为 1-256
 
 ### 3.2 客户端接入与 QUIC 驱动结构
 
@@ -227,9 +227,9 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 ### 5.5 演化规则
 
-- 新增一个业务场景：在目标 realm 下配置 RouteId 及其副本列表，装配时注册一个新的 `ScopedRoute` 实例，不改任何传输代码；
+- 新增一个业务场景：在目标 realm 下配置 RouteId 和具名 backend 引用，装配时注册一个新的 `ScopedRoute` 实例，不改任何传输代码；
 - 新增一种传输方式：加一个实现类型，不改路由逻辑；
-- 当前热加载只允许新增 realm 和 route；修改既有 RouteId 的绑定、参数或 endpoint 会整次拒绝。
+- 当前热加载允许新增 backend、realm、SNI 别名和 route；修改既有 RouteId 的绑定、参数或 endpoint 会整次拒绝。
   将来若扩展为完整动态配置，仍应通过注册表与 Transport 实例边界实现，不把部署策略写入帧协议。
 
 ## 6. 连接管理策略
@@ -298,7 +298,7 @@ realm 配额和队列仍独立。所有共享者的 TLS client identity 必须�
 
 ### 7.1 新增后端服务
 
-在对应配置的目标 realm 下新增一条路由（RouteId + 该服务的 endpoints 副本列表），装配时会在每个 Worker 的注册表中为这个 `ScopedRoute` 建立独立 Transport 实例；热加载路由则由实际命中的 Worker 惰性创建。
+在对应配置的目标 realm 下新增一条路由（RouteId 和对应的 backend 名称），装配时会在每个 Worker 的注册表中为这个 `ScopedRoute` 建立独立 Transport 实例；热加载路由则由实际命中的 Worker 惰性创建。
 
 **网关代码无需修改。**
 
