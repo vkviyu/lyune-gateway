@@ -12,8 +12,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	agentconfig "github.com/vkviyu/lyune-gateway/validation/client-agent/internal/config"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/client"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/client"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 type Server struct {
@@ -59,7 +59,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/im/logout", s.handleIMLogout)
 	mux.HandleFunc("/api/im/violate-server-stream", s.handleIMViolateServerStream)
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "alpn": wire.ALPN})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "alpn": protocol.ALPN})
 	})
 	return localCORS(mux, s.config.AllowedOrigins)
 }

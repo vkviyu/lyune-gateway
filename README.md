@@ -107,7 +107,7 @@ zig build run -- server --config config/gateway.json
 Mac 真实 IM 验证使用独立配置，不修改默认配置：
 
 ```bash
-go -C ../lyune-reactor/reactor run . --config config/reactor.json
+go -C validation/reactor/examples/im-sqlite run . --config config/reactor.json
 zig build run -- server --config config/validation-im-macos.json
 go -C validation/client-agent run . --config config/client-agent.json
 npm --prefix validation/web-client install
@@ -127,6 +127,8 @@ Mac 上也可以从本项目根目录一键启动全部四个进程：
 `server.crt` 是只覆盖 `localhost` 与 `127.0.0.1` 的自签名开发证书。首次使用浏览器 WSS 前，需要在 macOS“钥匙串访问”中导入它并仅对本地开发设为信任，然后重新打开页面；浏览器不能通过 JavaScript 绕过证书校验。Raw QUIC 对照不依赖浏览器的证书信任。
 
 ## 原生客户端 SDK
+
+Go 客户端和后端共用 `validation/sdk/protocol`。服务端可在 `validation/reactor` 注册自己的认证、路由和生命周期处理器。仓库内的 IM 示例提供独立的 SQLite 实现。[Go SDK 与 Reactor](docs/go_sdk.md)
 
 桌面和移动宿主可通过 C ABI 调用 `src/client/` 的 Zig 客户端核心。现有 Node-API addon 已接入 Electron 主进程，支持 Raw QUIC、WSS、认证、服务请求与实时推送。构建、主进程调用示例及独立 SQLite 群聊验收见[原生客户端 SDK](docs/client_sdk.md)。
 

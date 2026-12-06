@@ -18,6 +18,18 @@ trap 'cleanup $?' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+wait_for_log() {
+  local pid=$1 file=$2 marker=$3
+  for ((attempt=0; attempt<150; attempt++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    if grep -Fq "$marker" "$file"; then return 0; fi
+    sleep 0.1
+  done
+  echo "Missing readiness marker '$marker' in $file" >&2
+  tail -n 30 "$file" >&2
+  return 1
+}
+
 export SDK_RAW_PORT=${SDK_RAW_PORT:-18443}
 wss_port=${SDK_WSS_PORT:-18444}
 backend_port=${SDK_REACTOR_PORT:-19443}
@@ -78,21 +90,19 @@ JS
 
 reactor=${SDK_REACTOR_BIN:-"$work/reactor"}
 if [[ -z "${SDK_REACTOR_BIN:-}" ]]; then
-  go -C "${REACTOR_DIR:-$root/../lyune-reactor/reactor}" build -o "$reactor" .
+  go -C "${REACTOR_DIR:-$root/validation/reactor/examples/im-sqlite}" build -o "$reactor" .
 fi
 if [[ -z "${SDK_GATEWAY_BIN:-}" ]]; then zig build -Doptimize=ReleaseSafe; fi
 gateway=${SDK_GATEWAY_BIN:-"$root/zig-out/bin/lyune_gateway"}
 node bindings/node/build.mjs
 "$reactor" --config "$work/im-reactor.json" > "$work/reactor.log" 2>&1 &
 pids+=("$!")
+wait_for_log "$!" "$work/reactor.log" "QUIC server listening"
 "$gateway" server --config "$work/gateway.json" > "$work/gateway.log" 2>&1 &
 default_gateway_pid=$!
 pids+=("$default_gateway_pid")
-for ((attempt=0; attempt<100; attempt++)); do
-  for pid in "${pids[@]}"; do kill -0 "$pid"; done
-  if nc -z 127.0.0.1 "$wss_port" 2>/dev/null; then break; fi
-  sleep 0.1
-done
+wait_for_log "$default_gateway_pid" "$work/gateway.log" "[WSS] listener started"
+wait_for_log "$default_gateway_pid" "$work/gateway.log" "[BACKEND] transport ready"
 
 node validation/client-sdk-im.cjs
 if [[ -n "${ELECTRON_BIN:-}" ]]; then
@@ -105,6 +115,7 @@ wait "$default_gateway_pid"
 pids=("${pids[0]}")
 "$reactor" --config "$work/second-reactor.json" > "$work/second-reactor.log" 2>&1 &
 pids+=("$!")
+wait_for_log "$!" "$work/second-reactor.log" "QUIC server listening"
 "$gateway" server --config "$work/named.json" > "$work/named.log" 2>&1 &
 named_pid=$!
 pids+=("$named_pid")

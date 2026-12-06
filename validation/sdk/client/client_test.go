@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 func TestClientProtocolExchangesAndPushes(t *testing.T) {
@@ -52,7 +52,7 @@ func TestClientProtocolExchangesAndPushes(t *testing.T) {
 		t.Fatalf("unexpected AuthGrant: %+v", grant)
 	}
 	status := cli.Status()
-	if !status.Connected || status.DestID != 42 || status.AdmissionTTL != 1800 || status.ALPN != wire.ALPN {
+	if !status.Connected || status.DestID != 42 || status.AdmissionTTL != 1800 || status.ALPN != protocol.ALPN {
 		t.Fatalf("unexpected Status after auth: %+v", status)
 	}
 
@@ -100,46 +100,46 @@ func serveProtocolPeer(ctx context.Context, listener *quic.Listener) error {
 	}
 	defer conn.CloseWithError(0, "done")
 
-	if err := handleOneStream(ctx, conn, func(req *wire.Frame) ([]*wire.Frame, error) {
-		if req.Header.DestKind != wire.DestGateway || req.Header.RouteKey != wire.ControlAuthRequest || string(req.Body) != "opaque-credentials" {
+	if err := handleOneStream(ctx, conn, func(req *protocol.Frame) ([]*protocol.Frame, error) {
+		if req.Header.DestKind != protocol.DestGateway || req.Header.RouteKey != protocol.ControlAuthRequest || string(req.Body) != "opaque-credentials" {
 			return nil, errors.New("unexpected auth frame")
 		}
 		grant := make([]byte, 12+len("opaque-session-ticket"))
 		binary.BigEndian.PutUint64(grant[0:8], 42)
 		binary.BigEndian.PutUint32(grant[8:12], 1800)
 		copy(grant[12:], "opaque-session-ticket")
-		resp, err := wire.NewOpen(wire.DestGateway, 0, wire.ControlAuthSuccess, wire.ResponseRequired, wire.FlagEOF, grant)
-		return []*wire.Frame{resp}, err
+		resp, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlAuthSuccess, protocol.ResponseRequired, protocol.FlagEOF, grant)
+		return []*protocol.Frame{resp}, err
 	}); err != nil {
 		return err
 	}
 
-	if err := handleOneStream(ctx, conn, func(req *wire.Frame) ([]*wire.Frame, error) {
-		if req.Header.DestKind != wire.DestService || req.Header.Group != 1 || req.Header.RouteKey != 2 || string(req.Body) != "streamed-service-request" {
+	if err := handleOneStream(ctx, conn, func(req *protocol.Frame) ([]*protocol.Frame, error) {
+		if req.Header.DestKind != protocol.DestService || req.Header.Group != 1 || req.Header.RouteKey != 2 || string(req.Body) != "streamed-service-request" {
 			return nil, errors.New("unexpected service request")
 		}
-		head, err := wire.NewOpen(wire.DestService, 1, 2, wire.ResponseRequired, 0, []byte("raw-service-part1"))
+		head, err := protocol.NewOpen(protocol.DestService, 1, 2, protocol.ResponseRequired, 0, []byte("raw-service-part1"))
 		if err != nil {
 			return nil, err
 		}
-		tail, err := wire.NewData(wire.FlagEOF, []byte("|part2"))
+		tail, err := protocol.NewData(protocol.FlagEOF, []byte("|part2"))
 		if err != nil {
 			return nil, err
 		}
-		return []*wire.Frame{head, tail}, nil
+		return []*protocol.Frame{head, tail}, nil
 	}); err != nil {
 		return err
 	}
 
-	if err := handleOneStream(ctx, conn, func(_ *wire.Frame) ([]*wire.Frame, error) {
-		resp, err := wire.NewOpen(wire.DestGateway, 0, wire.ControlGatewayError, wire.ResponseRequired, wire.FlagEOF, []byte("route not found"))
-		return []*wire.Frame{resp}, err
+	if err := handleOneStream(ctx, conn, func(_ *protocol.Frame) ([]*protocol.Frame, error) {
+		resp, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlGatewayError, protocol.ResponseRequired, protocol.FlagEOF, []byte("route not found"))
+		return []*protocol.Frame{resp}, err
 	}); err != nil {
 		return err
 	}
 
-	if err := handleOneStream(ctx, conn, func(req *wire.Frame) ([]*wire.Frame, error) {
-		if req.Header.Response != wire.ResponseNone || string(req.Body) != "fire-and-forget" {
+	if err := handleOneStream(ctx, conn, func(req *protocol.Frame) ([]*protocol.Frame, error) {
+		if req.Header.Response != protocol.ResponseNone || string(req.Body) != "fire-and-forget" {
 			return nil, errors.New("unexpected no-response frame")
 		}
 		return nil, nil
@@ -147,12 +147,12 @@ func serveProtocolPeer(ctx context.Context, listener *quic.Listener) error {
 		return err
 	}
 
-	if err := handleOneStream(ctx, conn, func(req *wire.Frame) ([]*wire.Frame, error) {
-		if req.Header.DestKind != wire.DestGateway || req.Header.RouteKey != wire.ControlPing {
+	if err := handleOneStream(ctx, conn, func(req *protocol.Frame) ([]*protocol.Frame, error) {
+		if req.Header.DestKind != protocol.DestGateway || req.Header.RouteKey != protocol.ControlPing {
 			return nil, errors.New("unexpected ping frame")
 		}
-		resp, err := wire.NewOpen(wire.DestGateway, 0, wire.ControlPong, wire.ResponseRequired, wire.FlagEOF, req.Body)
-		return []*wire.Frame{resp}, err
+		resp, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlPong, protocol.ResponseRequired, protocol.FlagEOF, req.Body)
+		return []*protocol.Frame{resp}, err
 	}); err != nil {
 		return err
 	}
@@ -166,11 +166,11 @@ func serveProtocolPeer(ctx context.Context, listener *quic.Listener) error {
 	binary.BigEndian.PutUint64(body[2:10], 42)
 	binary.BigEndian.PutUint64(body[10:18], 99)
 	copy(body[18:], "opaque-push-bytes")
-	pushFrame, err := wire.NewOpen(wire.DestPeer, 0, 0, wire.ResponseNone, wire.FlagEOF, body)
+	pushFrame, err := protocol.NewOpen(protocol.DestPeer, 0, 0, protocol.ResponseNone, protocol.FlagEOF, body)
 	if err != nil {
 		return err
 	}
-	if err := wire.WriteFrame(pushStream, pushFrame); err != nil {
+	if err := protocol.WriteFrame(pushStream, pushFrame); err != nil {
 		return err
 	}
 	if err := pushStream.Close(); err != nil {
@@ -183,12 +183,12 @@ func serveProtocolPeer(ctx context.Context, listener *quic.Listener) error {
 	return nil
 }
 
-func handleOneStream(ctx context.Context, conn *quic.Conn, fn func(*wire.Frame) ([]*wire.Frame, error)) error {
+func handleOneStream(ctx context.Context, conn *quic.Conn, fn func(*protocol.Frame) ([]*protocol.Frame, error)) error {
 	stream, err := conn.AcceptStream(ctx)
 	if err != nil {
 		return err
 	}
-	req, err := wire.ReadFrame(stream)
+	req, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return err
 	}
@@ -197,7 +197,7 @@ func handleOneStream(ctx context.Context, conn *quic.Conn, fn func(*wire.Frame) 
 		return err
 	}
 	for _, f := range frames {
-		if err := wire.WriteFrame(stream, f); err != nil {
+		if err := protocol.WriteFrame(stream, f); err != nil {
 			return err
 		}
 	}
@@ -234,7 +234,7 @@ func startLoopbackQUICServer(t *testing.T) (*quic.Listener, string, *x509.CertPo
 
 	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
-		NextProtos:   []string{wire.ALPN},
+		NextProtos:   []string{protocol.ALPN},
 		MinVersion:   tls.VersionTLS13,
 	}, &quic.Config{EnableDatagrams: true})
 	if err != nil {

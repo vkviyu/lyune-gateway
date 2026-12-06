@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 const (
@@ -72,14 +72,7 @@ type Push struct {
 }
 
 // AuthGrant 表示网关准入认证成功（ControlAuthSuccess）后返回的结果。
-type AuthGrant struct {
-	// DestID 是网关为当前客户端身份绑定的路由标识（用于接收后续 .peer 定向推送）。
-	DestID uint64
-	// TTLSeconds 是本次准入租约在网关侧的有效时长（秒）。
-	TTLSeconds uint32
-	// Opaque 是后端认证服务原样透传给客户端的业务会话数据（如业务登录态 token、用户资料等）。
-	Opaque []byte
-}
+type AuthGrant = protocol.AuthGrant
 
 // Status 描述 Client 当前的连接与网关准入快照。
 type Status struct {
@@ -135,7 +128,7 @@ type Client struct {
 	closedErr string
 }
 
-// DialConn 按 cfg 建立一条协商了 wire.ALPN、TLS 1.3 且启用 QUIC Datagram 与保活的底层 *quic.Conn。
+// DialConn 按 cfg 建立一条协商了 protocol.ALPN、TLS 1.3 且启用 QUIC Datagram 与保活的底层 *quic.Conn。
 // 绝大多数场景应优先使用高级封装 Dial；仅当调用方需要自行管理裸连接时才直接调用本函数。
 func DialConn(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
 	timeout := cfg.Timeout
@@ -152,7 +145,7 @@ func DialConn(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
 	conn, err := quic.DialAddr(dialCtx, cfg.Address, &tls.Config{
 		ServerName:         cfg.ServerName,
 		RootCAs:            cfg.RootCAs,
-		NextProtos:         []string{wire.ALPN},
+		NextProtos:         []string{protocol.ALPN},
 		MinVersion:         tls.VersionTLS13,
 		InsecureSkipVerify: cfg.InsecureSkipVerify,
 	}, &quic.Config{
@@ -209,11 +202,11 @@ func (c *Client) ActiveConn() (*quic.Conn, error) {
 
 // Authenticate 在新的双向流上向网关发送 ControlAuthRequest（0x10）完成连接准入认证。
 //
-// credentials 为直接透传给后端认证服务的原始凭据字节（单帧上限 wire.MaxBodySize）。
+// credentials 为直接透传给后端认证服务的原始凭据字节（单帧上限 protocol.MaxBodySize）。
 // 认证成功时自动更新 Client.Status() 中的 DestID 与 AdmissionTTL，并返回包含后端透传数据的 AuthGrant；
 // 若认证被拒绝或网关报错（如未配置认证服务，返回 *GatewayError），返回相应错误。
 func (c *Client) Authenticate(ctx context.Context, credentials []byte) (AuthGrant, error) {
-	request, err := wire.NewOpen(wire.DestGateway, 0, wire.ControlAuthRequest, wire.ResponseRequired, wire.FlagEOF, credentials)
+	request, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlAuthRequest, protocol.ResponseRequired, protocol.FlagEOF, credentials)
 	if err != nil {
 		return AuthGrant{}, err
 	}
@@ -221,20 +214,20 @@ func (c *Client) Authenticate(ctx context.Context, credentials []byte) (AuthGran
 	if err != nil {
 		return AuthGrant{}, err
 	}
-	if response.Header.Type != wire.FrameOpen || response.Header.DestKind != wire.DestGateway {
+	if response.Header.Type != protocol.FrameOpen || response.Header.DestKind != protocol.DestGateway {
 		return AuthGrant{}, errors.New("gateway returned an invalid authentication response")
 	}
 	switch response.Header.RouteKey {
-	case wire.ControlAuthFailure:
+	case protocol.ControlAuthFailure:
 		return AuthGrant{}, fmt.Errorf("authentication rejected: %s", response.Body)
-	case wire.ControlGatewayError:
+	case protocol.ControlGatewayError:
 		return AuthGrant{}, &GatewayError{Reason: string(response.Body)}
-	case wire.ControlAuthSuccess:
+	case protocol.ControlAuthSuccess:
 	default:
 		return AuthGrant{}, fmt.Errorf("unexpected authentication control type 0x%02x", response.Header.RouteKey)
 	}
 
-	destID, ttl, opaque, err := wire.ParseAuthGrant(response.Body)
+	destID, ttl, opaque, err := protocol.ParseAuthGrant(response.Body)
 	if err != nil {
 		return AuthGrant{}, fmt.Errorf("parse auth grant: %w", err)
 	}
@@ -252,13 +245,13 @@ func (c *Client) Authenticate(ctx context.Context, credentials []byte) (AuthGran
 // Request 向指定后端服务路由 (group, routeKey) 发起一次需要响应的请求，并返回完整重组后的响应负载字节。
 //
 // 行为细节：
-//   - 请求体 body 作为单帧 OPEN+EOF 发送（最大 wire.MaxBodySize 字节）；如需分片上传超大请求，请使用 Conn().OpenStreamSync 配合 ExchangeStreamBody；
+//   - 请求体 body 作为单帧 OPEN+EOF 发送（最大 protocol.MaxBodySize 字节）；如需分片上传超大请求，请使用 Conn().OpenStreamSync 配合 ExchangeStreamBody；
 //   - 若 parent 未设置 Deadline，默认应用 DefaultExchangeTimeout；
 //   - 下行支持单帧（OPEN+EOF）及超过 64KB 的多帧流式响应（OPEN + N×DATA 直至 FlagEOF），自动按序拼接返回；
 //   - 若后端提前发送 STOP_SENDING 终止上行但同时发回了合法响应，仍会完整保留并返回该响应；
 //   - 若网关拒绝该路由/权限，返回 *GatewayError。
 func (c *Client) Request(parent context.Context, group, routeKey uint8, body []byte) ([]byte, error) {
-	request, err := wire.NewOpen(wire.DestService, group, routeKey, wire.ResponseRequired, wire.FlagEOF, body)
+	request, err := protocol.NewOpen(protocol.DestService, group, routeKey, protocol.ResponseRequired, protocol.FlagEOF, body)
 	if err != nil {
 		return nil, err
 	}
@@ -272,10 +265,10 @@ func (c *Client) Request(parent context.Context, group, routeKey uint8, body []b
 	if err != nil {
 		return nil, err
 	}
-	if header.DestKind == wire.DestGateway && header.RouteKey == wire.ControlGatewayError {
+	if header.DestKind == protocol.DestGateway && header.RouteKey == protocol.ControlGatewayError {
 		return nil, &GatewayError{Reason: string(responseBody)}
 	}
-	if header.DestKind != wire.DestService {
+	if header.DestKind != protocol.DestService {
 		return nil, errors.New("gateway returned an invalid service response")
 	}
 	return responseBody, nil
@@ -286,7 +279,7 @@ func (c *Client) Request(parent context.Context, group, routeKey uint8, body []b
 // 返回 nil 仅代表网关已完成准入校验并将请求转发至后端传输层（对端以空 FIN 确认），不代表后端业务逻辑处理完成；
 // 若网关因未认证、路由缺失或配额不足拒绝该请求，返回 *GatewayError。
 func (c *Client) SendNoResponse(parent context.Context, group, routeKey uint8, body []byte) error {
-	request, err := wire.NewOpen(wire.DestService, group, routeKey, wire.ResponseNone, wire.FlagEOF, body)
+	request, err := protocol.NewOpen(protocol.DestService, group, routeKey, protocol.ResponseNone, protocol.FlagEOF, body)
 	if err != nil {
 		return err
 	}
@@ -301,7 +294,7 @@ func (c *Client) SendNoResponse(parent context.Context, group, routeKey uint8, b
 
 // Ping 向网关发送一帧 ControlPing（0x02）控制帧并等待网关回显 ControlPong（0x03），用于应用层探活与 RTT 测量。
 func (c *Client) Ping(ctx context.Context, payload []byte) ([]byte, error) {
-	request, err := wire.NewOpen(wire.DestGateway, 0, wire.ControlPing, wire.ResponseRequired, wire.FlagEOF, payload)
+	request, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlPing, protocol.ResponseRequired, protocol.FlagEOF, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -309,18 +302,18 @@ func (c *Client) Ping(ctx context.Context, payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if response.Header.DestKind == wire.DestGateway && response.Header.RouteKey == wire.ControlGatewayError {
+	if response.Header.DestKind == protocol.DestGateway && response.Header.RouteKey == protocol.ControlGatewayError {
 		return nil, &GatewayError{Reason: string(response.Body)}
 	}
-	if response.Header.DestKind != wire.DestGateway || response.Header.RouteKey != wire.ControlPong {
+	if response.Header.DestKind != protocol.DestGateway || response.Header.RouteKey != protocol.ControlPong {
 		return nil, errors.New("gateway returned an invalid pong frame")
 	}
 	return response.Body, nil
 }
 
 // Exchange 在新打开的双向 QUIC 流上发送单帧 request，并读取对端返回的单帧（要求携带 FlagEOF）原始协议帧。
-// 适合发送自定义控制帧或需要直接检查响应 wire.Header 的底层调用。
-func (c *Client) Exchange(parent context.Context, request *wire.Frame) (*wire.Frame, error) {
+// 适合发送自定义控制帧或需要直接检查响应 protocol.Header 的底层调用。
+func (c *Client) Exchange(parent context.Context, request *protocol.Frame) (*protocol.Frame, error) {
 	ctx, cancel := c.withDefaultTimeout(parent, DefaultExchangeTimeout)
 	defer cancel()
 	stream, err := c.conn.OpenStreamSync(ctx)
@@ -416,14 +409,14 @@ func (c *Client) readPushStream(stream *quic.Stream) {
 // 注意：lyune/2 规定网关发起的双向推送流反向半边仅允许客户端以空 FIN 收尾，禁止回写任何应用层字节；
 // 若调用方自行通过 Conn().AcceptStream 接管推送流，应在调用本函数后直接调用 stream.Close()。
 func ReadPeerPush(r io.Reader) (Push, error) {
-	frame, err := wire.ReadFrame(r)
+	frame, err := protocol.ReadFrame(r)
 	if err != nil {
 		return Push{}, err
 	}
-	if frame.Header.Type != wire.FrameOpen || frame.Header.DestKind != wire.DestPeer || !frame.Header.Flags.IsEOF() {
+	if frame.Header.Type != protocol.FrameOpen || frame.Header.DestKind != protocol.DestPeer || !frame.Header.Flags.IsEOF() {
 		return Push{}, errors.New("expected one-shot .peer OPEN push frame")
 	}
-	targets, payload, err := wire.ParseTargetList(frame.Body)
+	targets, payload, err := protocol.ParseTargetList(frame.Body)
 	if err != nil {
 		return Push{}, fmt.Errorf("parse .peer target list: %w", err)
 	}

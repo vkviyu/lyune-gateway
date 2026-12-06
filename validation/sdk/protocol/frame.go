@@ -1,10 +1,10 @@
-// Package wire 实现 Lyune Gateway 应用层线格式协议（ALPN "lyune/2"）的无状态帧编解码。
+// Package protocol 实现 Lyune Gateway 应用层线格式协议（ALPN "lyune/2"）的无状态帧编解码。
 //
-// 本包仅依赖标准库 io，不绑定任何底层网络传输。一条 QUIC 双向流（或等价逻辑流）对应一次完整交换：
+// 本包仅依赖 Go 标准库，不绑定任何底层网络传输。一条 QUIC 双向流（或等价逻辑流）对应一次完整交换：
 //   - 首帧必须是 FrameOpen（8 字节帧头），声明目的地类型、响应模式及路由键；
 //   - 后续分片使用 FrameData（4 字节帧头），沿用首帧定型的目的地；
 //   - 携带 FlagEOF 的帧表示该发送方向的应用层结束标记。
-package wire
+package protocol
 
 import (
 	"encoding/binary"
@@ -15,7 +15,11 @@ import (
 
 const (
 	// ALPN 是客户端与 Lyune Gateway 建立 TLS 1.3 / QUIC 连接时协商的协议标识。
-	ALPN = "lyune/2"
+	ALPN                        = "lyune/2"
+	OpenHeaderSize              = 8
+	DataHeaderSize              = 4
+	ControlSessionOnline  uint8 = 0x33
+	ControlSessionOffline uint8 = 0x34
 
 	// MaxBodySize 是单个协议帧允许携带的最大负载字节数（65535 字节，受限于 uint16 长度字段）。
 	// 超过该长度的业务载荷应拆分为 1 个 FrameOpen 加若干个 FrameData 顺序发送。
@@ -24,8 +28,9 @@ const (
 	// FlagEOF 标记当前帧是本方向交换的最后一帧。
 	FlagEOF Flags = 1 << 0
 	// FlagReport 仅允许出现在 FrameOpen 上，用于请求网关回报投递诊断信息；在 FrameData 上置位属于协议违规。
-	FlagReport Flags = 1 << 1
-	knownFlags       = FlagEOF | FlagReport | Flags(1<<2)
+	FlagReport     Flags = 1 << 1
+	FlagUnreliable Flags = 1 << 2
+	knownFlags           = FlagEOF | FlagReport | FlagUnreliable
 
 	// FrameOpen 是一次流交换的首帧类型（8 字节定长头），负责声明路由目的地与响应模式。
 	FrameOpen FrameType = 0x00
@@ -172,7 +177,7 @@ func NewData(flags Flags, body []byte) (*Frame, error) {
 // 若在读取首字节前遇到流正常结束，返回 io.EOF；若在帧头或帧体中途截断，返回 io.ErrUnexpectedEOF。
 // 遇到未知枚举或保留位非 0 时立即返回对应协议错误，调用方不应在同一字节流上继续尝试重同步。
 func ReadFrame(r io.Reader) (*Frame, error) {
-	var prefix [4]byte
+	var prefix [DataHeaderSize]byte
 	if _, err := io.ReadFull(r, prefix[:]); err != nil {
 		return nil, err
 	}
@@ -188,8 +193,8 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 
 	switch header.Type {
 	case FrameOpen:
-		var suffix [4]byte
-		if _, err := io.ReadFull(r, suffix[:]); err != nil {
+		var suffix [OpenHeaderSize - DataHeaderSize]byte
+		if err := readRemainder(r, suffix[:]); err != nil {
 			return nil, err
 		}
 		header.DestKind = DestKind(suffix[0])
@@ -208,7 +213,7 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	}
 
 	body := make([]byte, int(header.BodyLen))
-	if _, err := io.ReadFull(r, body); err != nil {
+	if err := readRemainder(r, body); err != nil {
 		return nil, err
 	}
 	return &Frame{Header: header, Body: body}, nil
@@ -223,9 +228,9 @@ func MarshalFrame(frame *Frame) ([]byte, error) {
 		return nil, ErrReservedBits
 	}
 
-	headerSize := 4
+	headerSize := DataHeaderSize
 	if frame.Header.Type == FrameOpen {
-		headerSize = 8
+		headerSize = OpenHeaderSize
 		if err := validateDest(frame.Header.DestKind); err != nil {
 			return nil, err
 		}
@@ -287,32 +292,10 @@ func validateResponse(response ResponseMode) error {
 	}
 }
 
-// ParseAuthGrant 解析 ControlAuthSuccess（0x11）响应帧的 Body：
-// 前 8 字节为大端 uint64 的客户端准入标识 destID，紧随 4 字节为大端 uint32 的准入有效期秒数 ttlSeconds，
-// 剩余字节 opaque 为后端认证服务透传给客户端的不透明业务会话载荷（如业务 token、用户信息等）。
-func ParseAuthGrant(body []byte) (destID uint64, ttlSeconds uint32, opaque []byte, err error) {
-	if len(body) < 12 {
-		return 0, 0, nil, io.ErrUnexpectedEOF
+func readRemainder(r io.Reader, buf []byte) error {
+	_, err := io.ReadFull(r, buf)
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
 	}
-	return binary.BigEndian.Uint64(body[0:8]), binary.BigEndian.Uint32(body[8:12]), body[12:], nil
-}
-
-// ParseTargetList 解析 DestPeer（0x02）推送帧的 Body：
-// 前 2 字节为大端 uint16 的目标数量 N，随后是 N 个 8 字节大端 uint64 目标标识，
-// 紧接其后的 payload 为后端下发的原始业务推送字节。
-func ParseTargetList(body []byte) (targets []uint64, payload []byte, err error) {
-	if len(body) < 2 {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
-	count := int(binary.BigEndian.Uint16(body[0:2]))
-	prefix := 2 + count*8
-	if len(body) < prefix {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
-	targets = make([]uint64, count)
-	for index := range targets {
-		offset := 2 + index*8
-		targets[index] = binary.BigEndian.Uint64(body[offset : offset+8])
-	}
-	return targets, body[prefix:], nil
+	return err
 }

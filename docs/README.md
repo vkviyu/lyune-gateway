@@ -17,6 +17,7 @@
 9. [WSS 传输 binding](wss_transport.md)：TLS/Upgrade、逻辑流 envelope、队列边界和当前验证范围。
 10. [集群设计](cluster_design.md)：membership、CID、forward tunnel、peer link 与故障模型。
 11. [目录设计](directory_design.md)：源码目录、模块所有权和依赖方向。
+12. [Go SDK 与可嵌入 Reactor](go_sdk.md) 介绍 Go 客户端、后端处理器和 SQLite IM 示例的使用方式。
 
 ## 文档权威关系
 

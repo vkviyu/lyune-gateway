@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 type cancellationStream struct {
@@ -75,9 +75,9 @@ func newCancellationStream(t *testing.T) (*cancellationStream, net.Conn) {
 	return &cancellationStream{Conn: clientConn, sendCtx: ctx, cancelSend: cancel, closed: make(chan struct{})}, peer
 }
 
-func testOpen(t *testing.T, dest wire.DestKind, route uint8, body string) *wire.Frame {
+func testOpen(t *testing.T, dest protocol.DestKind, route uint8, body string) *protocol.Frame {
 	t.Helper()
-	frame, err := wire.NewOpen(dest, 1, route, wire.ResponseRequired, wire.FlagEOF, []byte(body))
+	frame, err := protocol.NewOpen(dest, 1, route, protocol.ResponseRequired, protocol.FlagEOF, []byte(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func testOpen(t *testing.T, dest wire.DestKind, route uint8, body string) *wire.
 
 func runSDKCancellationMode(t *testing.T, mode string, ctx context.Context, stream RequestStream) (string, error) {
 	t.Helper()
-	request := testOpen(t, wire.DestService, 2, "request")
+	request := testOpen(t, protocol.DestService, 2, "request")
 	switch mode {
 	case "oneshot":
 		frame, err := ExchangeOnStream(ctx, stream, request)
@@ -99,7 +99,7 @@ func runSDKCancellationMode(t *testing.T, mode string, ctx context.Context, stre
 		if err != nil {
 			return "", err
 		}
-		if header.DestKind == wire.DestGateway && header.RouteKey == wire.ControlGatewayError {
+		if header.DestKind == protocol.DestGateway && header.RouteKey == protocol.ControlGatewayError {
 			return "", &GatewayError{Reason: string(body)}
 		}
 		return string(body), nil
@@ -145,12 +145,12 @@ func TestSDKRemoteUploadCancellationPreservesResponse(t *testing.T) {
 							if mode == "none" && outcome == "response" {
 								return
 							}
-							dest, route, body := wire.DestService, uint8(2), "response after STOP"
+							dest, route, body := protocol.DestService, uint8(2), "response after STOP"
 							if outcome == "gateway-error" {
-								dest, route, body = wire.DestGateway, wire.ControlGatewayError, "route rejected"
+								dest, route, body = protocol.DestGateway, protocol.ControlGatewayError, "route rejected"
 							}
-							frame, _ := wire.NewOpen(dest, 1, route, wire.ResponseRequired, wire.FlagEOF, []byte(body))
-							_ = wire.WriteFrame(peer, frame)
+							frame, _ := protocol.NewOpen(dest, 1, route, protocol.ResponseRequired, protocol.FlagEOF, []byte(body))
+							_ = protocol.WriteFrame(peer, frame)
 						}()
 						if outcome == "gateway-error" && mode != "oneshot" {
 							wantErr = "route rejected"

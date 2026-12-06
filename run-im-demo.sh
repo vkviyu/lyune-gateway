@@ -3,8 +3,7 @@
 set -Eeuo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REACTOR_ROOT="$(cd "${SCRIPT_DIR}/../lyune-reactor" 2>/dev/null && pwd || true)"
-readonly REACTOR_APP="${REACTOR_ROOT}/reactor"
+readonly REACTOR_APP="${SCRIPT_DIR}/validation/reactor/examples/im-sqlite"
 readonly AGENT_APP="${SCRIPT_DIR}/validation/client-agent"
 readonly WEB_APP="${SCRIPT_DIR}/validation/web-client"
 readonly RUN_DIR="${LYUNE_IM_RUN_DIR:-/private/tmp/lyune-im-demo}"
@@ -77,8 +76,8 @@ done
 [[ "${WORKER_COUNT}" =~ ^[1-9][0-9]*$ ]] || fail "Worker 数量必须是 1–256 的整数"
 ((WORKER_COUNT <= 256)) || fail "Worker 数量必须是 1–256 的整数"
 
-[[ -n "${REACTOR_ROOT}" && -d "${REACTOR_APP}" ]] ||
-    fail "未找到相邻项目 ../lyune-reactor/reactor"
+[[ -d "${REACTOR_APP}" ]] ||
+    fail "未找到 IM 示例 ${REACTOR_APP}"
 [[ -f "${SCRIPT_DIR}/config/validation-im-macos.json" ]] ||
     fail "缺少 config/validation-im-macos.json"
 [[ -f "${SCRIPT_DIR}/server.crt" && -f "${SCRIPT_DIR}/server.key" ]] ||

@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/client"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/client"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 const (
@@ -407,9 +407,9 @@ func (s *imAppSession) readServerStream(stream *quic.Stream) {
 	s.writeOnNextPush = false
 	s.mu.Unlock()
 	if violateDirection {
-		invalid, buildErr := wire.NewOpen(wire.DestService, imGroup, imRoute, wire.ResponseRequired, wire.FlagEOF, []byte("client bytes on a Gateway-initiated stream"))
+		invalid, buildErr := protocol.NewOpen(protocol.DestService, imGroup, imRoute, protocol.ResponseRequired, protocol.FlagEOF, []byte("client bytes on a Gateway-initiated stream"))
 		if buildErr == nil {
-			_ = wire.WriteFrame(stream, invalid)
+			_ = protocol.WriteFrame(stream, invalid)
 		}
 		return
 	}

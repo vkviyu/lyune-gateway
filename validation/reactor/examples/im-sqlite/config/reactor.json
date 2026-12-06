@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1:9443",
+  "certificate_file": "../../../../server.crt",
+  "private_key_file": "../../../../server.key",
+  "database_path": "./lyune-im.sqlite",
+  "echo_delay": "0s",
+  "presence_lease": "45s"
+}

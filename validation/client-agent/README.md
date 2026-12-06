@@ -1,6 +1,6 @@
 # Lyune Validation Client Agent
 
-这是浏览器旁的轻量 Go 验证代理，用于 Mac 与 Linux 两阶段真实环境验证。浏览器不能直接打开自定义 ALPN `lyune/2` 的原生 QUIC，因此目录内将纯协议接入能力拆为公开可复用的 `sdk/wire` 与 `sdk/client`，由 `internal/agent` 在其之上暴露本地 HTTP API 与 Gateway 互操作；Gateway 与 Reactor 之间仍是另一段真实 QUIC。
+这是浏览器旁的轻量 Go 验证代理，用于 Mac 与 Linux 两阶段真实环境验证。浏览器不能直接打开自定义 ALPN `lyune/2` 的原生 QUIC，因此代理引用共享的 [Go SDK](../../docs/go_sdk.md) 中的 `sdk/protocol` 与 `sdk/client`，由 `internal/agent` 在其之上暴露本地 HTTP API 与 Gateway 互操作；Gateway 与 Reactor 之间仍是另一段真实 QUIC。
 
 两类入口同时保留：
 

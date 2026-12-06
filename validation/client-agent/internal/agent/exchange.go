@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/client"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/client"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 type ExchangeRequest struct {
@@ -162,7 +162,7 @@ func exchangeOnStream(ctx context.Context, stream client.RequestStream, request 
 			}
 			var frames []ObservedFrame
 			for {
-				frame, readErr := wire.ReadFrame(stream)
+				frame, readErr := protocol.ReadFrame(stream)
 				if readErr != nil {
 					if readErr == io.EOF {
 						readErr = nil
@@ -175,15 +175,15 @@ func exchangeOnStream(ctx context.Context, stream client.RequestStream, request 
 		}()
 	}
 
-	dest := wire.DestService
-	responseMode := wire.ResponseRequired
+	dest := protocol.DestService
+	responseMode := protocol.ResponseRequired
 	if request.ResponseMode == "none" {
-		responseMode = wire.ResponseNone
+		responseMode = protocol.ResponseNone
 	}
 	group := request.Group
 	routeKey := request.RouteKey
 	if request.Kind == "control" {
-		dest = wire.DestGateway
+		dest = protocol.DestGateway
 		group = 0
 	} else if request.Kind != "" && request.Kind != "service" {
 		stream.CancelRead(1)
@@ -193,23 +193,23 @@ func exchangeOnStream(ctx context.Context, stream client.RequestStream, request 
 
 upload:
 	for index, chunk := range request.Chunks {
-		flags := wire.Flags(0)
+		flags := protocol.Flags(0)
 		if index == len(request.Chunks)-1 {
-			flags |= wire.FlagEOF
+			flags |= protocol.FlagEOF
 		}
-		var frame *wire.Frame
+		var frame *protocol.Frame
 		var err error
 		if index == 0 {
-			frame, err = wire.NewOpen(dest, group, routeKey, responseMode, flags, []byte(chunk))
+			frame, err = protocol.NewOpen(dest, group, routeKey, responseMode, flags, []byte(chunk))
 		} else {
-			frame, err = wire.NewData(flags, []byte(chunk))
+			frame, err = protocol.NewData(flags, []byte(chunk))
 		}
 		if err != nil {
 			stream.CancelRead(1)
 			stream.CancelWrite(1)
 			return ExchangeResult{StreamID: result.StreamID, Error: fmt.Sprintf("build frame: %v", err)}
 		}
-		if err := wire.WriteFrame(stream, frame); err != nil {
+		if err := protocol.WriteFrame(stream, frame); err != nil {
 			if client.RemoteStreamError(err) {
 				break
 			}
@@ -266,13 +266,13 @@ upload:
 		result.ResponseFrames = read.frames
 		if read.err != nil {
 			result.Error = fmt.Sprintf("read response: %v", read.err)
-		} else if len(read.frames) == 0 && responseMode == wire.ResponseRequired {
+		} else if len(read.frames) == 0 && responseMode == protocol.ResponseRequired {
 			result.Error = "gateway returned an empty response stream"
-		} else if len(read.frames) != 0 && responseMode == wire.ResponseNone {
+		} else if len(read.frames) != 0 && responseMode == protocol.ResponseNone {
 			result.Error = "gateway returned application frames for a no-response exchange"
 		} else {
 			for _, frame := range read.frames {
-				if frame.Type == "OPEN" && frame.DestKind == uint8(wire.DestGateway) && frame.RouteKey == wire.ControlGatewayError {
+				if frame.Type == "OPEN" && frame.DestKind == uint8(protocol.DestGateway) && frame.RouteKey == protocol.ControlGatewayError {
 					result.Error = fmt.Sprintf("gateway error: %s", frame.Body)
 					break
 				}
@@ -291,9 +291,9 @@ upload:
 	return result
 }
 
-func observe(frame *wire.Frame, elapsed time.Duration) ObservedFrame {
+func observe(frame *protocol.Frame, elapsed time.Duration) ObservedFrame {
 	typeName := "DATA"
-	if frame.Header.Type == wire.FrameOpen {
+	if frame.Header.Type == protocol.FrameOpen {
 		typeName = "OPEN"
 	}
 	return ObservedFrame{

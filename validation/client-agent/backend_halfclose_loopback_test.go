@@ -22,7 +22,8 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/agent"
 	agentconfig "github.com/vkviyu/lyune-gateway/validation/client-agent/internal/config"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/backend"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 	"golang.org/x/net/websocket"
 )
 
@@ -44,13 +45,13 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 					client = wssHalfCloseClient(t, ctx, wssAddr)
 				}
 
-				open, err := wire.NewOpen(wire.DestService, 1, 0, wire.ResponseRequired, 0, []byte(scenario))
+				open, err := protocol.NewOpen(protocol.DestService, 1, 0, protocol.ResponseRequired, 0, []byte(scenario))
 				halfCloseCheck(t, err)
 				client.send(halfCloseBytes(t, open), false)
 				stream, err := backend.AcceptStream(ctx)
 				halfCloseCheck(t, err)
 				halfCloseCheck(t, stream.SetDeadline(deadline))
-				got, err := wire.ReadFrame(stream)
+				got, err := protocol.ReadFrame(stream)
 				halfCloseCheck(t, err)
 				if got.Header != open.Header || !bytes.Equal(got.Body, open.Body) {
 					t.Fatalf("backend got unexpected OPEN: %+v", got)
@@ -60,7 +61,7 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 				if stop {
 					stream.CancelRead(0x102) // Only gateway -> backend.
 				}
-				reply, err := wire.NewOpen(wire.DestService, 1, 0, wire.ResponseRequired, wire.FlagEOF, []byte("receipt:"+scenario))
+				reply, err := protocol.NewOpen(protocol.DestService, 1, 0, protocol.ResponseRequired, protocol.FlagEOF, []byte("receipt:"+scenario))
 				halfCloseCheck(t, err)
 				want := halfCloseBytes(t, reply)
 				_, err = stream.Write(want)
@@ -72,7 +73,7 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 				t.Log("exact business response and response FIN received with upload still open")
 				if !stop {
 					// Causally after the client observed response transport FIN.
-					tail, err := wire.NewData(wire.FlagEOF, []byte("upload after response FIN"))
+					tail, err := protocol.NewData(protocol.FlagEOF, []byte("upload after response FIN"))
 					halfCloseCheck(t, err)
 					wantTail := halfCloseBytes(t, tail)
 					client.send(wantTail, true)
@@ -81,6 +82,69 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 						t.Fatalf("backend upload through FIN = %q, %v; want %q and clean FIN", gotTail, err, wantTail)
 					}
 					t.Log("backend received exact post-response upload and clean request FIN")
+				}
+			})
+		}
+	}
+}
+
+// Run the SDK handler through the real Gateway. The client sends its final
+// upload chunk only after reading the backend's response FIN.
+func TestBackendHalfCloseSDK(t *testing.T) {
+	// Feed the Go codec's golden OPEN and DATA bytes directly through the Zig Gateway.
+	golden, err := os.ReadFile("../sdk/protocol/testdata/service-stream.bin")
+	halfCloseCheck(t, err)
+	openSize := protocol.OpenHeaderSize + len("head")
+	if len(golden) <= openSize {
+		t.Fatal("incomplete golden stream")
+	}
+
+	for _, transport := range []string{"RawQUIC", "WSS"} {
+		for _, stop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stop=%t", transport, stop), func(t *testing.T) {
+				conn, raw, wss := startHalfCloseGateway(t)
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				finished := make(chan struct{})
+				defer func() { cancel(); <-finished }()
+				result := make(chan error, 1)
+				go func() {
+					defer close(finished)
+					backend.ServeConn(ctx, conn, func(ctx context.Context, x *backend.Exchange) error {
+						if stop {
+							x.StopReading()
+						}
+						err := x.Respond([]byte("accepted"), true)
+						if err == nil && !stop {
+							var tail *protocol.Frame
+							tail, err = x.ReadData()
+							if err == nil && (!tail.Header.Flags.IsEOF() || string(tail.Body) != "tail") {
+								err = errors.New("wrong upload after response FIN")
+							}
+						}
+						result <- err
+						return err
+					})
+				}()
+				var client halfCloseClient
+				if transport == "RawQUIC" {
+					client = rawHalfCloseClient(t, ctx, raw)
+				} else {
+					client = wssHalfCloseClient(t, ctx, wss)
+				}
+				client.send(golden[:openSize], false)
+				want, err := protocol.NewOpen(protocol.DestService, 1, 0, protocol.ResponseNone, protocol.FlagEOF, []byte("accepted"))
+				halfCloseCheck(t, err)
+				if !bytes.Equal(client.response(stop), halfCloseBytes(t, want)) {
+					t.Fatal("incorrect SDK response")
+				}
+				if !stop {
+					client.send(golden[openSize:], true)
+				}
+				select {
+				case err := <-result:
+					halfCloseCheck(t, err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
 				}
 			})
 		}
@@ -112,17 +176,17 @@ func TestBackendHalfCloseValidationAgent(t *testing.T) {
 			halfCloseCheck(t, err)
 			deadline, _ := ctx.Deadline()
 			halfCloseCheck(t, stream.SetDeadline(deadline))
-			head, err := wire.ReadFrame(stream)
+			head, err := protocol.ReadFrame(stream)
 			halfCloseCheck(t, err)
-			if head.Header.Type != wire.FrameOpen || head.Header.Flags.IsEOF() || string(head.Body) != "agent-head" {
+			if head.Header.Type != protocol.FrameOpen || head.Header.Flags.IsEOF() || string(head.Body) != "agent-head" {
 				t.Fatalf("unexpected agent OPEN: %+v", head)
 			}
 			if stop {
 				stream.CancelRead(0x102)
 			}
-			reply, err := wire.NewOpen(wire.DestService, 1, 0, wire.ResponseRequired, wire.FlagEOF, []byte("agent-receipt"))
+			reply, err := protocol.NewOpen(protocol.DestService, 1, 0, protocol.ResponseRequired, protocol.FlagEOF, []byte("agent-receipt"))
 			halfCloseCheck(t, err)
-			halfCloseCheck(t, wire.WriteFrame(stream, reply))
+			halfCloseCheck(t, protocol.WriteFrame(stream, reply))
 			halfCloseCheck(t, stream.Close())
 			select {
 			case result := <-done:
@@ -141,7 +205,7 @@ func TestBackendHalfCloseValidationAgent(t *testing.T) {
 					if len(result.RequestFrames) != 2 || frame.ObservedMS >= result.RequestFrames[1].ObservedMS {
 						t.Fatalf("agent did not upload after observing business response: %+v", result)
 					}
-					tail, err := wire.NewData(wire.FlagEOF, []byte("agent-tail"))
+					tail, err := protocol.NewData(protocol.FlagEOF, []byte("agent-tail"))
 					halfCloseCheck(t, err)
 					got, err := io.ReadAll(stream)
 					halfCloseCheck(t, err)
@@ -154,10 +218,10 @@ func TestBackendHalfCloseValidationAgent(t *testing.T) {
 			}
 			// Prove the physical connection survives cancellation/half close.
 			ping := agent.RunExchange(ctx, conn, agent.ExchangeRequest{
-				Kind: "control", RouteKey: wire.ControlPing, Chunks: []string{"after-half-close"},
+				Kind: "control", RouteKey: protocol.ControlPing, Chunks: []string{"after-half-close"},
 				TimeoutMS: 1000, ResponseMode: "required",
 			})
-			if ping.Error != "" || len(ping.ResponseFrames) != 1 || ping.ResponseFrames[0].RouteKey != wire.ControlPong || ping.ResponseFrames[0].Body != "after-half-close" {
+			if ping.Error != "" || len(ping.ResponseFrames) != 1 || ping.ResponseFrames[0].RouteKey != protocol.ControlPong || ping.ResponseFrames[0].Body != "after-half-close" {
 				t.Fatalf("same-connection ping failed: %+v", ping)
 			}
 			t.Log("real agent exchange retained business response; same-connection ping passed")
@@ -172,10 +236,10 @@ func halfCloseCheck(t *testing.T, err error) {
 	}
 }
 
-func halfCloseBytes(t *testing.T, frame *wire.Frame) []byte {
+func halfCloseBytes(t *testing.T, frame *protocol.Frame) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	halfCloseCheck(t, wire.WriteFrame(&buf, frame))
+	halfCloseCheck(t, protocol.WriteFrame(&buf, frame))
 	return buf.Bytes()
 }
 
@@ -318,7 +382,7 @@ func startHalfCloseGateway(t *testing.T) (backend *quic.Conn, rawAddr, wssAddr s
 	}
 	pair, err := tls.LoadX509KeyPair(cert, key)
 	halfCloseCheck(t, err)
-	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{wire.ALPN}}, nil)
+	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{protocol.ALPN}}, nil)
 	halfCloseCheck(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -329,15 +393,15 @@ func startHalfCloseGateway(t *testing.T) (backend *quic.Conn, rawAddr, wssAddr s
 	defer tcp.Close()
 	rawAddr, wssAddr = udp.LocalAddr().String(), tcp.Addr().String()
 	config := fmt.Sprintf(`{
-		"runtime":{"threads":1},
-		"server":{"listen_host":"127.0.0.1","listen_port":%d,"certificate_file":%q,"private_key_file":%q,
-			"quic":{"max_connections":16,"idle_timeout_ms":60000,"alpn":"lyune/2","congestion_control":"bbr"},
-			"wss":{"enabled":true,"listen_host":"127.0.0.1","listen_port":%d,"allowed_origins":["http://127.0.0.1"]}},
-		"backend":{"direct":{"routes":[{"group":1,"route_key":0,"endpoints":[{"host":"127.0.0.1","port":%d}]}],
-			"verify_certificate":false,"root_certificate_file":null,"max_receive_queue":32,"idle_timeout_ms":60000,"alpn":"lyune/2","congestion_control":"bbr"}},
-		"worker":{"backend_poll_interval_ms":2},
-		"cluster":{"enabled":false,"node_id":1,"advertise_host":"127.0.0.1","advertise_port":7946,"handoff_queue_capacity":16}
-	}`, udp.LocalAddr().(*net.UDPAddr).Port, cert, key, tcp.Addr().(*net.TCPAddr).Port, listener.Addr().(*net.UDPAddr).Port)
+		"runtime":{"workers":1,"backend_receive_slots_per_worker":32},
+		"listeners":{
+			"tls":{"certificate_file":%q,"private_key_file":%q},
+			"quic":{"host":"127.0.0.1","port":%d},
+			"wss":{"host":"127.0.0.1","port":%d,"allowed_origins":["http://127.0.0.1"]}
+		},
+		"backends":{"test":{"transport":"quic","endpoints":[{"host":"127.0.0.1","port":%d}],"tls":{"verify_certificate":false}}},
+		"realms":[{"id":0,"default":true,"auth":"disabled","routes":[{"group":1,"route_key":0,"backend":"test"}]}]
+	}`, cert, key, udp.LocalAddr().(*net.UDPAddr).Port, tcp.Addr().(*net.TCPAddr).Port, listener.Addr().(*net.UDPAddr).Port)
 	configPath := filepath.Join(dir, "gateway.json")
 	halfCloseCheck(t, os.WriteFile(configPath, []byte(config), 0600))
 	log, err := os.Create(filepath.Join(dir, "gateway.log"))

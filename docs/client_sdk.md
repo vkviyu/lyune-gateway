@@ -32,7 +32,7 @@ C 头文件在 `zig-out/include`，动态库和 `lyune_client.node` 在 `zig-out
 
 构建脚本同时生成本机的 `bindings/node/compile_commands.json`，供 clangd 解析 `addon.c`。切换 Node 安装或调整 `NODE_INCLUDE_DIR` 后，重新运行 `node bindings/node/build.mjs` 即可刷新。
 
-在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL、sqlite3，以及相邻的 `lyune-reactor/reactor`。下面第二条命令使用本工作区的 Electron，启动真正的 Electron 主进程。两条都可以独立运行。
+在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL、sqlite3，以及仓库内的 `validation/reactor/examples/im-sqlite`。下面第二条命令使用本工作区的 Electron，启动真正的 Electron 主进程。两条都可以独立运行。
 
 ```bash
 ./validation/run-client-sdk-im.sh

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 // RequestStream 抽象一条支持独立读写半关闭与流级取消的双向 QUIC 流（*quic.Stream 自然满足该接口）。
@@ -48,10 +48,10 @@ func FinishUpload(stream RequestStream) error {
 //
 // 函数会同步 ctx 的截止时间到 stream，写入 request 并调用 FinishUpload 半关闭写方向，
 // 随后读取并返回携带 FlagEOF 的响应首帧；若对端返回未带 FlagEOF 的分片首帧，将主动 CancelRead 并返回错误。
-func ExchangeOnStream(ctx context.Context, stream RequestStream, request *wire.Frame) (*wire.Frame, error) {
+func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) (*protocol.Frame, error) {
 	deadline, _ := ctx.Deadline()
 	_ = stream.SetDeadline(deadline)
-	if err := wire.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
+	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
 		stream.CancelRead(1)
 		stream.CancelWrite(1)
 		return nil, fmt.Errorf("write request: %w", err)
@@ -60,7 +60,7 @@ func ExchangeOnStream(ctx context.Context, stream RequestStream, request *wire.F
 		stream.CancelRead(1)
 		return nil, fmt.Errorf("finish request: %w", err)
 	}
-	response, err := wire.ReadFrame(stream)
+	response, err := protocol.ReadFrame(stream)
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
@@ -76,26 +76,26 @@ func ExchangeOnStream(ctx context.Context, stream RequestStream, request *wire.F
 //
 // 返回首个 FrameOpen 的帧头（用于调用方判断目的地或网关控制码）与拼接后的完整负载字节。
 // 在写请求或半关闭期间遇到远端 STOP_SENDING 时，仍会继续读取对端已发出的业务响应。
-func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *wire.Frame) (wire.Header, []byte, error) {
+func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *protocol.Frame) (protocol.Header, []byte, error) {
 	deadline, _ := ctx.Deadline()
 	_ = stream.SetDeadline(deadline)
-	if err := wire.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
+	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
 		stream.CancelRead(1)
 		stream.CancelWrite(1)
-		return wire.Header{}, nil, fmt.Errorf("write request: %w", err)
+		return protocol.Header{}, nil, fmt.Errorf("write request: %w", err)
 	}
 	if err := FinishUpload(stream); err != nil {
 		stream.CancelRead(1)
-		return wire.Header{}, nil, fmt.Errorf("finish request: %w", err)
+		return protocol.Header{}, nil, fmt.Errorf("finish request: %w", err)
 	}
 
-	first, err := wire.ReadFrame(stream)
+	first, err := protocol.ReadFrame(stream)
 	if err != nil {
-		return wire.Header{}, nil, fmt.Errorf("read response: %w", err)
+		return protocol.Header{}, nil, fmt.Errorf("read response: %w", err)
 	}
-	if first.Header.Type != wire.FrameOpen {
+	if first.Header.Type != protocol.FrameOpen {
 		stream.CancelRead(1)
-		return wire.Header{}, nil, errors.New("response stream did not begin with OPEN")
+		return protocol.Header{}, nil, errors.New("response stream did not begin with OPEN")
 	}
 	if first.Header.Flags.IsEOF() {
 		return first.Header, first.Body, nil
@@ -103,14 +103,14 @@ func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *wire
 
 	assembled := append([]byte(nil), first.Body...)
 	for {
-		chunk, err := wire.ReadFrame(stream)
+		chunk, err := protocol.ReadFrame(stream)
 		if err != nil {
 			stream.CancelRead(1)
-			return wire.Header{}, nil, fmt.Errorf("read response continuation: %w", err)
+			return protocol.Header{}, nil, fmt.Errorf("read response continuation: %w", err)
 		}
-		if chunk.Header.Type != wire.FrameData {
+		if chunk.Header.Type != protocol.FrameData {
 			stream.CancelRead(1)
-			return wire.Header{}, nil, errors.New("unexpected non-DATA continuation frame")
+			return protocol.Header{}, nil, errors.New("unexpected non-DATA continuation frame")
 		}
 		assembled = append(assembled, chunk.Body...)
 		if chunk.Header.Flags.IsEOF() {
@@ -124,10 +124,10 @@ func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *wire
 // 若对端直接关闭返回方向（io.EOF），表示网关已接纳请求并返回 nil；
 // 若网关返回 ControlGatewayError（0xF0）拒绝帧，则解析并返回 *GatewayError；
 // 若意外收到普通应用帧则视为协议异常返回错误。
-func SendNoResponseOnStream(ctx context.Context, stream RequestStream, request *wire.Frame) error {
+func SendNoResponseOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) error {
 	deadline, _ := ctx.Deadline()
 	_ = stream.SetDeadline(deadline)
-	if err := wire.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
+	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
 		stream.CancelRead(1)
 		stream.CancelWrite(1)
 		return fmt.Errorf("write no-response request: %w", err)
@@ -136,14 +136,14 @@ func SendNoResponseOnStream(ctx context.Context, stream RequestStream, request *
 		stream.CancelRead(1)
 		return fmt.Errorf("finish no-response request: %w", err)
 	}
-	response, err := wire.ReadFrame(stream)
+	response, err := protocol.ReadFrame(stream)
 	if errors.Is(err, io.EOF) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("finish no-response exchange: %w", err)
 	}
-	if response.Header.DestKind == wire.DestGateway && response.Header.RouteKey == wire.ControlGatewayError {
+	if response.Header.DestKind == protocol.DestGateway && response.Header.RouteKey == protocol.ControlGatewayError {
 		return &GatewayError{Reason: string(response.Body)}
 	}
 	return errors.New("no-response exchange unexpectedly returned an application frame")

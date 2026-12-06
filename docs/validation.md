@@ -57,7 +57,7 @@ lyune-reactor :9443
 - `validation/wss-presence.mjs`：同账号双 WSS 连接聚合、单连接退出、跨续租周期和最终离线；
 - `validation/wss-long-stream.mjs`：120 秒活跃流、60 秒静默 sibling、75 秒迟到 DATA 与后续连接复用；
 - `validation/wss-fault-recovery.mjs`：自管临时数据库与进程，反复停止 Reactor、强杀 Gateway，并核验恢复时间和 `conn_token` incarnation；
-- `../lyune-reactor/reactor`：Go/quic-go + SQLite 后端，负责密码校验、session、群成员授权、消息持久化与推送目标计算；
+- `validation/reactor/examples/im-sqlite`：Go/quic-go + SQLite 后端，负责密码校验、session、群成员授权、消息持久化与推送目标计算；
 - `config/validation-im-macos.json`：阶段一真实 IM 主配置；
 - `config/validation-macos.json`、`config/validation-pressure-macos.json`：协议诊断与 M7 专用配置。
 
@@ -91,7 +91,7 @@ Mac 多 Worker/reuseport 增量门禁使用 `./run-im-demo.sh --workers 2`。脚
 
 ```bash
 # 1. Go 后端，监听 127.0.0.1:9443
-go -C ../lyune-reactor/reactor run . --config config/reactor.json
+go -C validation/reactor/examples/im-sqlite run . --config config/reactor.json
 
 # 2. Zig 网关，监听 127.0.0.1:8443/UDP 与 :8444/TCP，并连接 Reactor :9443
 zig build run -- server --config config/validation-im-macos.json
@@ -435,3 +435,22 @@ CI 不是当前阻断项。当前优先完成源码逐行审计和文档/实现�
 | IM 回归 | 三用户混合群聊、离线后从 SQLite 补历史及恢复实时推送、同账号双连接在线计数 2 → 1 → 续租 → 0 均通过。另用独立进程重复停止/恢复 Reactor 三次、重启 Gateway 两次，恢复登录成功。 |
 
 本次一键脚本使用 `LYUNE_IM_RUN_DIR` 和 `LYUNE_IM_DATABASE` 指向独立路径；日常演示库保留。混合负载命令为 `go -C validation/client-agent run ./cmd/im-mixed-load`。重跑页面和现有 IM 门禁时，先执行 `./run-im-demo.sh --workers 2 --no-open`，再在另一终端运行 `node validation/wss-mixed-im.mjs`、`node validation/wss-reconnect-im.mjs` 和 `node validation/wss-presence.mjs`。故障恢复脚本需要先停止演示环境以释放端口。
+
+## Go SDK 和仓库内 Reactor 的 Mac 复验（2026-12-06）
+
+本次使用独立的临时数据库。运行入口、应用处理器的职责和模块依赖见 [Go SDK 与 Reactor](go_sdk.md)。
+
+| 检查 | 本次结果 |
+| --- | --- |
+| Go 模块 | 关闭 Go workspace 后，SDK、Reactor、client-agent、IM 示例均独立构建。Reactor 的包依赖不包含 SQLite。 |
+| 用户认证与 realm | 连续两次冷启动中，Node 和 Electron 主进程均通过认证、拒绝错误密码、Raw/WSS 双向群聊。验收脚本先用未注册账号探测认证路由就绪，再执行注册。realm 7 和 65535 的独立数据库允许同名账号使用不同密码，跨域密码被拒，realm 8 的禁用认证策略通过。 |
+| 双 Worker IM | 两个 WSS 用户和一个 Raw 用户实时互推，三条消息均可从历史取回。断线重连补回消息后，实时推送恢复。在线连接数从 2 降到 1，跨过 16 秒续租后最终归零。 |
+| 负载与进程恢复 | 8 用户共发送 32 条持久消息、64 条 typing、32 次查询，每个用户收到全部消息和 typing 推送。通过 3 次 Reactor 停止再启动和 2 次 Gateway 重启。 |
+| 流收尾 | 真实 Zig 网关下 Raw 与 WSS 均通过后端提前响应 FIN 后继续读取上传，以及单独停止上传。`TestBackendReleasesCompletedUploads` 在同一连接连续完成 120 次请求，覆盖应用 EOF 与传输 FIN 分开到达时的流名额回收。 |
+
+从项目根目录复现带竞态检测的 Go 和半关闭集成测试，先构建网关再执行以下命令。真实多 realm 和原生客户端验收使用 `validation/run-client-sdk-im.sh`，设置 `ELECTRON_BIN` 可同时复验 Electron 主进程。
+
+```sh
+zig build -Doptimize=ReleaseSafe
+LYUNE_GATEWAY_BIN="$PWD/zig-out/bin/lyune_gateway" go -C validation test -race -count=1 -tags=integration ./sdk/... ./reactor/... ./reactor/examples/im-sqlite/... ./client-agent/...
+```

@@ -2,6 +2,7 @@
 // 注册临时测试账号并在目标 Reactor 数据库中保留群和消息。
 const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
+const { setTimeout: delay } = require('node:timers/promises')
 const dgram = require('node:dgram')
 const path = require('node:path')
 
@@ -24,6 +25,24 @@ async function main() {
     assert.equal(result.routeKey, 0x11)
     assert.ok(result.destId > 0n)
     return { ...JSON.parse(result.body), destId: result.destId }
+  }
+  // This read-only login distinguishes the IM handler's denial from the Gateway's
+  // startup rejection while the dedicated authentication route is handshaking.
+  async function waitForAuthRoute(client) {
+    const deadline = Date.now() + 10000
+    while (true) {
+      try {
+        await auth(client, 'probe_' + suffix, 'login')
+      } catch (e) {
+        if (!(e instanceof GatewayError) || e.event.routeKey !== 0x12) throw e
+        const reason = e.event.body.toString()
+        if (reason === 'invalid username or password') return
+        if (reason !== 'authentication service unavailable' || Date.now() >= deadline) throw e
+        await delay(50)
+        continue
+      }
+      throw new Error('Unexpected admission for an unregistered probe user')
+    }
   }
   function command(c, session, type, fields = {}) {
     return c.request(1, 2, json({ token: session.token, type, ...fields }), { noResponse: type === 'typing' })
@@ -78,6 +97,7 @@ async function main() {
     clients.push(raw)
     const wss = await Client.connectWss(wssOptions)
     clients.push(wss)
+    await waitForAuthRoute(raw)
     const name = 'sdk_raw_' + suffix
     const [a, b] = await Promise.all([auth(raw, name, 'register'), auth(wss, 'sdk_wss_' + suffix, 'register')])
     assert.notEqual(a.destId, b.destId)
@@ -87,7 +107,8 @@ async function main() {
     login.close()
     const bad = await Client.connectRaw(rawOptions)
     clients.push(bad)
-    await assert.rejects(auth(bad, name, 'login', randomUUID()), e => e instanceof GatewayError && e.event.routeKey === 0x12)
+    await assert.rejects(auth(bad, name, 'login', randomUUID()), e =>
+      e instanceof GatewayError && e.event.routeKey === 0x12 && e.event.body.toString() === 'invalid username or password')
     bad.close()
     const controller = new AbortController()
     const abandoned = raw.request(1, 2, json({ type: 'list_groups', token: a.token }), { signal: controller.signal })

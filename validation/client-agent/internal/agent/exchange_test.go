@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/client-agent/sdk/wire"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 type probeStream struct {
@@ -63,11 +63,11 @@ func newProbeStream(t *testing.T) (*probeStream, net.Conn) {
 func TestStopInterruptsUploadDelay(t *testing.T) {
 	stream, peer := newProbeStream(t)
 	var response bytes.Buffer
-	reply, err := wire.NewOpen(wire.DestService, 1, 2, wire.ResponseRequired, wire.FlagEOF, []byte("early response"))
+	reply, err := protocol.NewOpen(protocol.DestService, 1, 2, protocol.ResponseRequired, protocol.FlagEOF, []byte("early response"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = wire.WriteFrame(&response, reply)
+	_ = protocol.WriteFrame(&response, reply)
 	go func() {
 		stream.cancelSend(&quic.StreamError{Remote: true, ErrorCode: 9})
 		<-stream.closed
@@ -102,8 +102,8 @@ func TestGenericStopPreservesResponseModeValidation(t *testing.T) {
 				<-stream.closed
 				defer peer.Close()
 				if tc.body != "" {
-					frame, _ := wire.NewOpen(wire.DestService, 1, 2, wire.ResponseRequired, wire.FlagEOF, []byte(tc.body))
-					_ = wire.WriteFrame(peer, frame)
+					frame, _ := protocol.NewOpen(protocol.DestService, 1, 2, protocol.ResponseRequired, protocol.FlagEOF, []byte(tc.body))
+					_ = protocol.WriteFrame(peer, frame)
 				}
 			}()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)

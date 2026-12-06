@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { WssValidationClient } from './wss-smoke.mjs'
 
 const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const reactorRoot = path.resolve(gatewayRoot, '../lyune-reactor/reactor')
+const reactorRoot = path.resolve(gatewayRoot, 'validation/reactor/examples/im-sqlite')
 const gatewayBinary = path.join(gatewayRoot, 'zig-out/bin/lyune_gateway')
 const reactorBinary = process.env.LYUNE_REACTOR_BINARY || '/private/tmp/lyune-im-demo/lyune-reactor'
 const suffix = crypto.randomBytes(5).toString('hex')
