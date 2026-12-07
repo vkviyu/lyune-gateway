@@ -1,9 +1,10 @@
-// Package protocol 实现 Lyune Gateway 应用层线格式协议（ALPN "lyune/2"）的无状态帧编解码。
+// Package protocol encodes and decodes Lyune Gateway's "lyune/2" wire format using only
+// the Go standard library.
 //
-// 本包仅依赖 Go 标准库，不绑定任何底层网络传输。一条 QUIC 双向流（或等价逻辑流）对应一次完整交换：
-//   - 首帧必须是 FrameOpen（8 字节帧头），声明目的地类型、响应模式及路由键；
-//   - 后续分片使用 FrameData（4 字节帧头），沿用首帧定型的目的地；
-//   - 携带 FlagEOF 的帧表示该发送方向的应用层结束标记。
+// Each bidirectional QUIC stream or equivalent logical stream carries one exchange. The
+// opening OPEN frame has an eight-byte header containing the destination, response mode
+// and route. Subsequent DATA frames use four-byte headers and inherit the destination.
+// FlagEOF marks the last application frame in one direction.
 package protocol
 
 import (
@@ -14,89 +15,104 @@ import (
 )
 
 const (
-	// ALPN 是客户端与 Lyune Gateway 建立 TLS 1.3 / QUIC 连接时协商的协议标识。
+	// ALPN is the protocol identifier negotiated during the QUIC TLS handshake.
 	ALPN                        = "lyune/2"
 	OpenHeaderSize              = 8
 	DataHeaderSize              = 4
 	ControlSessionOnline  uint8 = 0x33
 	ControlSessionOffline uint8 = 0x34
 
-	// MaxBodySize 是单个协议帧允许携带的最大负载字节数（65535 字节，受限于 uint16 长度字段）。
-	// 超过该长度的业务载荷应拆分为 1 个 FrameOpen 加若干个 FrameData 顺序发送。
+	// MaxBodySize is the largest frame body representable by the 16-bit length
+	// field. Split larger payloads across an OPEN frame and subsequent DATA frames.
 	MaxBodySize = 1<<16 - 1
 
-	// FlagEOF 标记当前帧是本方向交换的最后一帧。
+	// FlagEOF marks the final application frame in the current direction.
 	FlagEOF Flags = 1 << 0
-	// FlagReport 仅允许出现在 FrameOpen 上，用于请求网关回报投递诊断信息；在 FrameData 上置位属于协议违规。
+	// FlagReport requests delivery diagnostics from the gateway. It is valid only
+	// on OPEN frames.
 	FlagReport     Flags = 1 << 1
 	FlagUnreliable Flags = 1 << 2
 	knownFlags           = FlagEOF | FlagReport | FlagUnreliable
 
-	// FrameOpen 是一次流交换的首帧类型（8 字节定长头），负责声明路由目的地与响应模式。
+	// FrameOpen starts an exchange with an eight-byte header that specifies the
+	// destination and response mode.
 	FrameOpen FrameType = 0x00
-	// FrameData 是同一次流交换的后续数据帧类型（4 字节定长头），仅携带标志位与负载长度。
+	// FrameData continues an exchange. After the frame type, its four-byte header
+	// contains only flags and the body length.
 	FrameData FrameType = 0x01
 
-	// DestGateway 表示帧的目标是网关控制面自身；此时 Header.RouteKey 解释为 Control* 控制码。
+	// DestGateway addresses the gateway control plane. Header.RouteKey carries the
+	// control code.
 	DestGateway DestKind = 0x00
-	// DestService 表示帧的目标是后端业务服务；由 (Group, RouteKey) 在网关路由表中寻址。
+	// DestService addresses a backend service by group and route key within the
+	// connection's realm.
 	DestService DestKind = 0x01
-	// DestPeer 表示服务端经网关向指定客户端集合主动推送（客户端无权发起该目的地）。
+	// DestPeer sends a backend-initiated push through the gateway to the listed
+	// client destination IDs. Only backends can initiate these pushes.
 	DestPeer DestKind = 0x02
-	// DestMulticast 表示服务端经网关向组播组投递（客户端无权直接发起该目的地）。
+	// DestMulticast sends a backend-initiated message to multicast groups through
+	// the gateway. Only backends can initiate these deliveries.
 	DestMulticast DestKind = 0x03
 
-	// ResponseRequired 声明发起方需要接收一个或多个响应帧（末帧带 FlagEOF）。
+	// ResponseRequired requests one or more response frames ending with FlagEOF.
 	ResponseRequired ResponseMode = 0x00
-	// ResponseNone 声明发起方不需要应用层响应负载；网关完成准入与转发后仅以空 FIN 正常结束返回方向，
-	// 若发生路由缺失、未认证或配额拒绝等网关侧失败，仍会返回 ControlGatewayError 控制帧。
+	// ResponseNone requests an empty FIN once the gateway accepts the exchange for
+	// forwarding. The gateway can still return ControlGatewayError for a missing
+	// route, missing admission or an exhausted quota.
 	ResponseNone ResponseMode = 0x01
 
-	// ControlHeartbeat 是客户端发往网关的心跳请求控制码（DestGateway）。
+	// ControlHeartbeat requests a heartbeat acknowledgment from the gateway.
 	ControlHeartbeat uint8 = 0x00
-	// ControlHeartbeatAck 是网关对心跳请求的控制响应码（DestGateway）。
+	// ControlHeartbeatAck acknowledges a client's heartbeat.
 	ControlHeartbeatAck uint8 = 0x01
-	// ControlPing 是用于连接探活与往返延迟测量的 Ping 控制码（DestGateway），网关原样回显 Body。
+	// ControlPing asks the gateway to echo the body for a liveness or round-trip
+	// check.
 	ControlPing uint8 = 0x02
-	// ControlPong 是网关对 ControlPing 的响应控制码（DestGateway）。
+	// ControlPong returns the payload of a ControlPing.
 	ControlPong uint8 = 0x03
 
-	// ControlAuthRequest 是客户端发起连接准入认证的控制码（DestGateway），Body 为业务自定义的认证凭据字节。
+	// ControlAuthRequest requests admission to the gateway. The client supplies
+	// application-defined credentials in the body.
 	ControlAuthRequest uint8 = 0x10
-	// ControlAuthSuccess 是网关准入认证通过的响应控制码，Body 可由 ParseAuthGrant 解析。
+	// ControlAuthSuccess grants admission. ParseAuthGrant decodes its body.
 	ControlAuthSuccess uint8 = 0x11
-	// ControlAuthFailure 是网关拒绝准入认证的响应控制码，Body 为可读拒绝原因。
+	// ControlAuthFailure denies admission and carries a human-readable reason.
 	ControlAuthFailure uint8 = 0x12
 
-	// ControlKickOff 是网关通知客户端被踢下线的控制码，Body 携带下线原因。
+	// ControlKickOff requests a forced disconnect. A backend identifies connections
+	// by token. The gateway uses the same code to notify the affected client.
 	ControlKickOff uint8 = 0x20
-	// ControlDisconnect 是客户端主动通知网关优雅断开连接的控制码（需配合 ResponseNone）。
+	// ControlDisconnect notifies the gateway that the client is disconnecting
+	// gracefully. Send it with ResponseNone.
 	ControlDisconnect uint8 = 0x21
-	// ControlForceClose 是网关在异常状态下强制关闭连接前下发的控制码。
+	// ControlForceClose signals that the gateway is closing the connection after an
+	// error.
 	ControlForceClose uint8 = 0x22
-	// ControlRedirect 是集群亲和重定向控制码，指示客户端改连目标网关节点并重新认证。
+	// ControlRedirect directs the client to reconnect to another gateway node and
+	// authenticate there for cluster affinity.
 	ControlRedirect uint8 = 0x23
 
-	// ControlGatewayError 是网关返回的流级业务/路由拒绝控制码（如未认证、路由不存在、配额满、后端不可用），
-	// Body 携带具体错误描述，仅终止当前流而不关闭整条底层连接。
+	// ControlGatewayError rejects an exchange and carries the reason in the body.
+	// Reasons include missing admission, an unknown route, an exhausted quota or an
+	// unavailable backend. The rejection applies to the current stream.
 	ControlGatewayError uint8 = 0xF0
 )
 
 type (
-	// FrameType 表示协议帧类型（FrameOpen 或 FrameData）。
+	// FrameType identifies an OPEN or DATA frame.
 	FrameType uint8
 
-	// DestKind 表示 FrameOpen 声明的投递目的地类别。
+	// DestKind identifies the destination declared by an OPEN frame.
 	DestKind uint8
 
-	// Flags 表示协议帧头中的按位标志集合。
+	// Flags holds the flag bits in a frame header.
 	Flags uint8
 
-	// ResponseMode 表示交换发起方期望的对端响应模式。
+	// ResponseMode specifies the response expected by the initiator.
 	ResponseMode uint8
 
-	// Header 表示解码后的协议帧头。
-	// 当 Type 为 FrameData 时，仅 Type、Flags、BodyLen 三个字段出现在线格式中，其余字段为零值。
+	// Header holds the decoded frame header. A DATA header carries only Type, Flags
+	// and BodyLen on the wire. Its remaining fields have their zero values.
 	Header struct {
 		Type     FrameType    `json:"type"`
 		Flags    Flags        `json:"flags"`
@@ -107,38 +123,37 @@ type (
 		RouteKey uint8        `json:"route_key"`
 	}
 
-	// Frame 表示一帧完整的 lyune/2 协议消息（帧头 + 原始负载字节）。
+	// Frame holds one lyune/2 header and its raw body bytes.
 	Frame struct {
 		Header Header `json:"header"`
 		Body   []byte `json:"-"`
 	}
 )
 
-// IsEOF 判断当前帧是否携带应用层流结束标志 FlagEOF。
+// IsEOF reports whether FlagEOF is set.
 func (f Flags) IsEOF() bool { return f&FlagEOF != 0 }
 
 var (
-	// ErrUnknownFrameType 表示遇到未定义的帧类型字节。
+	// ErrUnknownFrameType indicates an unrecognized frame type.
 	ErrUnknownFrameType = errors.New("unknown frame type")
-	// ErrUnknownDestKind 表示 FrameOpen 中包含未定义的目的地枚举值。
+	// ErrUnknownDestKind indicates an unrecognized destination in an OPEN frame.
 	ErrUnknownDestKind = errors.New("unknown destination kind")
-	// ErrUnknownResponse 表示 FrameOpen 中包含未定义的响应模式枚举值。
+	// ErrUnknownResponse indicates an unrecognized response mode in an OPEN frame.
 	ErrUnknownResponse = errors.New("unknown response mode")
-	// ErrReservedBits 表示帧头保留位非 0，或在 FrameData 上非法设置了仅限首帧使用的标志位。
+	// ErrReservedBits indicates a reserved flag bit or an OPEN-only flag on a DATA
+	// frame.
 	ErrReservedBits = errors.New("reserved bits are set")
-	// ErrBodyTooLarge 表示单帧 Body 长度超过 MaxBodySize（65535 字节）。
+	// ErrBodyTooLarge indicates that a frame body exceeds MaxBodySize.
 	ErrBodyTooLarge = errors.New("frame body exceeds uint16")
 )
 
-// NewOpen 校验参数并构造一帧携带路由元数据的首帧（FrameOpen）。
+// NewOpen constructs the opening frame of an exchange. It validates dest, response and
+// the body length. Clients can address DestService or DestGateway.
 //
-// 参数说明：
-//   - dest: 目的地类别（客户端主动发起通常为 DestGateway 或 DestService）；
-//   - group: 服务分组号（dest 为 DestGateway 时传 0）；
-//   - routeKey: 组内路由号，或 dest 为 DestGateway 时的 Control* 控制码；
-//   - response: 期望响应模式（ResponseRequired 或 ResponseNone）；
-//   - flags: 帧标志（单帧一次性请求直接传 FlagEOF；多帧流首帧传 0）；
-//   - body: 首帧负载字节，长度不得超过 MaxBodySize。
+// For a service, group and routeKey select the route. For a gateway control, set group
+// to zero and routeKey to the control code. Set response to ResponseRequired or
+// ResponseNone. Set FlagEOF for a single-frame message and leave it clear when DATA
+// frames follow. The body can contain up to MaxBodySize bytes.
 func NewOpen(dest DestKind, group, routeKey uint8, response ResponseMode, flags Flags, body []byte) (*Frame, error) {
 	if len(body) > MaxBodySize {
 		return nil, ErrBodyTooLarge
@@ -163,8 +178,8 @@ func NewOpen(dest DestKind, group, routeKey uint8, response ResponseMode, flags 
 	}, nil
 }
 
-// NewData 构造同一次交换的后续数据分片帧（FrameData）。
-// 最后一个分片应当在 flags 中包含 FlagEOF；body 长度不得超过 MaxBodySize。
+// NewData constructs a continuation frame with up to MaxBodySize bytes of body data.
+// Set FlagEOF on the final chunk.
 func NewData(flags Flags, body []byte) (*Frame, error) {
 	if len(body) > MaxBodySize {
 		return nil, ErrBodyTooLarge
@@ -172,10 +187,10 @@ func NewData(flags Flags, body []byte) (*Frame, error) {
 	return &Frame{Header: Header{Type: FrameData, Flags: flags, BodyLen: uint16(len(body))}, Body: body}, nil
 }
 
-// ReadFrame 从字节流 r 中阻塞读取并严格校验一帧完整的 lyune/2 帧。
-//
-// 若在读取首字节前遇到流正常结束，返回 io.EOF；若在帧头或帧体中途截断，返回 io.ErrUnexpectedEOF。
-// 遇到未知枚举或保留位非 0 时立即返回对应协议错误，调用方不应在同一字节流上继续尝试重同步。
+// ReadFrame reads and validates one complete lyune/2 frame. It returns io.EOF at a
+// frame boundary and io.ErrUnexpectedEOF for a truncated header or body. An unknown
+// enum value or invalid flag ends decoding. Callers should stop reading frames from
+// that stream after a protocol error.
 func ReadFrame(r io.Reader) (*Frame, error) {
 	var prefix [DataHeaderSize]byte
 	if _, err := io.ReadFull(r, prefix[:]); err != nil {
@@ -219,7 +234,8 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	return &Frame{Header: header, Body: body}, nil
 }
 
-// MarshalFrame 校验 frame 的合法性并将其序列化为单块连续的线格式字节切片。
+// MarshalFrame validates the frame and encodes its header and body in one contiguous
+// byte slice.
 func MarshalFrame(frame *Frame) ([]byte, error) {
 	if len(frame.Body) > MaxBodySize {
 		return nil, ErrBodyTooLarge
@@ -255,7 +271,7 @@ func MarshalFrame(frame *Frame) ([]byte, error) {
 	return encoded, nil
 }
 
-// WriteFrame 校验并将 frame 完整写入 w；内部自动处理部分写入（short write）直到全部字节落入底层流。
+// WriteFrame validates the frame and writes it in full, retrying short writes.
 func WriteFrame(w io.Writer, frame *Frame) error {
 	encoded, err := MarshalFrame(frame)
 	if err != nil {

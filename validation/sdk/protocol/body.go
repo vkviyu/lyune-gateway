@@ -13,11 +13,12 @@ const (
 )
 
 type AuthGrant struct {
-	// DestID 是网关为当前客户端身份绑定的路由标识（用于接收后续 .peer 定向推送）。
+	// DestID identifies the admitted client for routing subsequent .peer pushes.
 	DestID uint64
-	// TTLSeconds 是本次准入租约在网关侧的有效时长（秒）。
+	// TTLSeconds is the lifetime of the gateway admission lease in seconds.
 	TTLSeconds uint32
-	// Opaque 是后端认证服务原样透传给客户端的业务会话数据（如业务登录态 token、用户资料等）。
+	// Opaque carries application data from the authentication backend to the
+	// client, such as a session token or user profile.
 	Opaque []byte
 }
 
@@ -97,9 +98,9 @@ func BuildTargetList(targets []uint64, payload []byte) ([]byte, error) {
 	return body, nil
 }
 
-// ParseAuthGrant 解析 ControlAuthSuccess（0x11）响应帧的 Body：
-// 前 8 字节为大端 uint64 的客户端准入标识 destID，紧随 4 字节为大端 uint32 的准入有效期秒数 ttlSeconds，
-// 剩余字节 opaque 为后端认证服务透传给客户端的不透明业务会话载荷（如业务 token、用户信息等）。
+// ParseAuthGrant decodes a ControlAuthSuccess body. The prefix contains a big-endian
+// uint64 destination ID followed by a big-endian uint32 lease duration in seconds. The
+// remaining bytes hold opaque application data.
 func ParseAuthGrant(body []byte) (destID uint64, ttlSeconds uint32, opaque []byte, err error) {
 	if len(body) < AuthGrantSize {
 		return 0, 0, nil, io.ErrUnexpectedEOF
@@ -107,9 +108,9 @@ func ParseAuthGrant(body []byte) (destID uint64, ttlSeconds uint32, opaque []byt
 	return binary.BigEndian.Uint64(body[0:8]), binary.BigEndian.Uint32(body[8:12]), body[AuthGrantSize:], nil
 }
 
-// ParseTargetList 解析 DestPeer（0x02）推送帧的 Body：
-// 前 2 字节为大端 uint16 的目标数量 N，随后是 N 个 8 字节大端 uint64 目标标识，
-// 紧接其后的 payload 为后端下发的原始业务推送字节。
+// ParseTargetList decodes the body of a .peer push. A big-endian uint16 count precedes
+// that many big-endian uint64 destination IDs. The returned payload is the slice of
+// body following the IDs.
 func ParseTargetList(body []byte) (targets []uint64, payload []byte, err error) {
 	if len(body) < 2 {
 		return nil, nil, io.ErrUnexpectedEOF
