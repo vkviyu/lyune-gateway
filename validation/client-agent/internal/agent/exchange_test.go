@@ -120,3 +120,23 @@ func TestGenericStopPreservesResponseModeValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedReaderCannotTurnTimeoutIntoResetAcknowledgement(t *testing.T) {
+	stream, _ := newProbeStream(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	result := exchangeOnStream(ctx, stream, ExchangeRequest{Chunks: []string{"first", "last"}, ResetInputAfter: 1, ReadDelayMS: 500}, time.Now())
+	if result.Termination != "" || !strings.Contains(result.Error, "not acknowledged") {
+		t.Fatalf("false reset acknowledgement: %+v", result)
+	}
+}
+
+func TestInvalidUploadReleasesDelayedReader(t *testing.T) {
+	stream, _ := newProbeStream(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result := exchangeOnStream(ctx, stream, ExchangeRequest{Chunks: []string{strings.Repeat("x", 65536)}, ReadDelayMS: 30000}, time.Now())
+	if ctx.Err() != nil || !strings.Contains(result.Error, "build frame") || !stream.readCancel {
+		t.Fatalf("unfinished upload %+v", result)
+	}
+}

@@ -10,8 +10,7 @@ const builtin = @import("builtin");
 const backend = @import("../backend/mod.zig");
 const control = @import("../control/mod.zig");
 const foundation = @import("../foundation/mod.zig");
-const io = @import("../io/mod.zig");
-const quic = @import("../quic/mod.zig");
+const listeners = @import("listeners.zig");
 const worker_rt = @import("../worker/mod.zig");
 const wss = @import("../wss/mod.zig");
 const reload = @import("reload.zig");
@@ -47,12 +46,7 @@ const WorkerStartContext = struct {
     allocator: std.mem.Allocator,
     thread_id: u8,
     config: *const RuntimeConfig,
-    /// 本 Worker 独占的 reuseport socket。
-    socket_fd: std.posix.socket_t,
-    /// 本 Worker 独占的集群监听 socket；null 表示未启用集群链路。
-    peer_socket_fd: ?std.posix.socket_t,
-    /// 本 Worker 独占的 WSS TCP reuseport socket；null 表示关闭 WSS 或单 Worker 自建。
-    wss_socket_fd: ?std.posix.socket_t,
+    sockets: *listeners.Set,
     gate: *WorkerStartGate,
     coordinator: *control.Coordinator,
 };
@@ -122,37 +116,15 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
     });
 
     if (config.threads <= 1) {
-        return runSingleWorker(allocator, 0, config, null, null, null, &coordinator);
+        return runSingleWorker(allocator, 0, config, .{}, &coordinator);
     }
 
-    const sockets = try createReusePortSockets(allocator, config.server_quic, config.threads);
-    var sockets_owned = true;
-    defer {
-        if (sockets_owned) closeSockets(sockets);
-        allocator.free(sockets);
-    }
-
-    // 集群监听器的 socket 组：与客户端那组同样按 worker_id 一一对应，端口不同。
-    // 两组分开 attach 分类器，内核各自按 CID 分流，互不影响。
-    const peer_sockets: ?[]std.posix.socket_t = if (config.peer_quic) |peer_config|
-        try createReusePortSockets(allocator, peer_config, config.threads)
-    else
-        null;
-    defer if (peer_sockets) |group| {
-        if (sockets_owned) closeSockets(group);
-        allocator.free(group);
-    };
-
-    // TCP 不需要 QUIC CID 分类器：accept 完成后，一条连接终身留在接住它的 Worker。
-    // 仍然为每个 Worker 建一个 SO_REUSEPORT listener，避免所有浏览器流量先挤到单线程。
-    const wss_sockets: ?[]std.posix.socket_t = if (config.wss) |wss_config|
-        try createReusePortTcpSockets(allocator, wss_config.bind_address, wss_config.bind_port, config.threads)
-    else
-        null;
-    defer if (wss_sockets) |group| {
-        if (sockets_owned) closeSockets(group);
-        allocator.free(group);
-    };
+    const groups = try listeners.Groups.init(allocator, config.threads, .{
+        .client = foundation.net.initIp4(address, config.server_quic.bind_port),
+        .peer = if (config.peer_quic) |peer| foundation.net.initIp4(peer.bind_address, peer.bind_port) else null,
+        .wss = if (config.wss) |tls| foundation.net.initIp4(tls.bind_address, tls.bind_port) else null,
+    });
+    defer groups.deinit();
 
     const threads = try allocator.alloc(std.Thread, config.threads);
     defer allocator.free(threads);
@@ -166,9 +138,7 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
             .allocator = allocator,
             .thread_id = @intCast(i),
             .config = config,
-            .socket_fd = sockets[i],
-            .peer_socket_fd = if (peer_sockets) |group| group[i] else null,
-            .wss_socket_fd = if (wss_sockets) |group| group[i] else null,
+            .sockets = &groups.workers[i],
             .gate = &gate,
             .coordinator = &coordinator,
         };
@@ -180,119 +150,8 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
         spawned += 1;
     }
 
-    sockets_owned = false;
     gate.release(true);
     for (threads) |thread| thread.join();
-}
-
-/// 创建一组 SO_REUSEPORT UDP socket，并把 reuseport 分类器 attach 到该组。
-/// socket 下标即 worker_id，与 CID 中编码的 worker_id 严格对应；任一步失败都回滚已建 socket。
-fn createReusePortSockets(allocator: std.mem.Allocator, config: quic.config.QUICConfig, count: usize) ![]std.posix.socket_t {
-    const sockets = try allocator.alloc(std.posix.socket_t, count);
-    var initialized: usize = 0;
-    errdefer {
-        closeSockets(sockets[0..initialized]);
-        allocator.free(sockets);
-    }
-
-    const local_addr = foundation.net.initIp4(config.bind_address, config.bind_port);
-    var storage = foundation.net.toSockAddrStorage(local_addr);
-    const reuse: c_int = 1;
-
-    for (sockets) |*fd| {
-        const socket_fd = try createDatagramSocket();
-        fd.* = socket_fd;
-        initialized += 1;
-
-        // 组内所有 socket 复用同一地址端口，由内核 + BPF 决定包投递给谁。
-        try std.posix.setsockopt(socket_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&reuse));
-        if (std.c.bind(socket_fd, @ptrCast(&storage), foundation.net.sockAddrLen(local_addr)) != 0) return error.BindFailed;
-    }
-
-    // 全部绑定完成后 attach 一次即可，内核会应用到整组。
-    try io.reuseport.attach(sockets[0], @intCast(count));
-    return sockets;
-}
-
-/// 创建一组已绑定但尚未 listen 的 TCP SO_REUSEPORT socket。
-///
-/// 每个 Worker 启动自己的 accept completion。TCP 建连由内核按四元组分配，之后 fd 已
-/// 属于那个 Worker，不存在 QUIC 无连接 UDP 包需要的 CID/BPF 二次分类。
-fn createReusePortTcpSockets(
-    allocator: std.mem.Allocator,
-    bind_address: [4]u8,
-    bind_port: u16,
-    count: usize,
-) ![]std.posix.socket_t {
-    const sockets = try allocator.alloc(std.posix.socket_t, count);
-    var initialized: usize = 0;
-    errdefer {
-        closeSockets(sockets[0..initialized]);
-        allocator.free(sockets);
-    }
-
-    const local_addr = foundation.net.initIp4(bind_address, bind_port);
-    var storage = foundation.net.toSockAddrStorage(local_addr);
-    const enabled: c_int = 1;
-    for (sockets) |*fd| {
-        const socket_fd = try createStreamSocket();
-        fd.* = socket_fd;
-        initialized += 1;
-        try std.posix.setsockopt(socket_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&enabled));
-        try std.posix.setsockopt(socket_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&enabled));
-        if (std.c.bind(socket_fd, @ptrCast(&storage), foundation.net.sockAddrLen(local_addr)) != 0) return error.BindFailed;
-    }
-    return sockets;
-}
-
-/// 创建一个非阻塞、CLOEXEC 的 UDP socket。
-/// Linux 支持 SOCK_NONBLOCK|SOCK_CLOEXEC 直接创建；macOS/Darwin 不支持这些 flag，
-/// 需要事后用 fcntl 分两步设置，因此这里做平台分流。
-fn createDatagramSocket() !std.posix.socket_t {
-    const socket_type = std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
-    const native_type = if (builtin.os.tag.isDarwin()) std.posix.SOCK.DGRAM else socket_type;
-    const socket_fd = std.c.socket(std.posix.AF.INET, native_type, 0);
-    if (socket_fd < 0) return error.SocketCreateFailed;
-    errdefer _ = std.c.close(socket_fd);
-
-    if (builtin.os.tag.isDarwin()) {
-        if (std.c.fcntl(socket_fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC)) < 0) {
-            return error.SetCloseOnExecFailed;
-        }
-        const flags = std.c.fcntl(socket_fd, std.posix.F.GETFL, @as(usize, 0));
-        if (flags < 0) return error.GetSocketFlagsFailed;
-        const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
-        if (std.c.fcntl(socket_fd, std.posix.F.SETFL, flags | nonblocking) < 0) {
-            return error.SetNonblockingFailed;
-        }
-    }
-    return socket_fd;
-}
-
-/// 创建非阻塞、CLOEXEC TCP socket；Darwin 与 Linux 的 flag 差异同 UDP 版本。
-fn createStreamSocket() !std.posix.socket_t {
-    const socket_type = std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
-    const native_type = if (builtin.os.tag.isDarwin()) std.posix.SOCK.STREAM else socket_type;
-    const socket_fd = std.c.socket(std.posix.AF.INET, native_type, 0);
-    if (socket_fd < 0) return error.SocketCreateFailed;
-    errdefer _ = std.c.close(socket_fd);
-
-    if (builtin.os.tag.isDarwin()) {
-        if (std.c.fcntl(socket_fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC)) < 0) {
-            return error.SetCloseOnExecFailed;
-        }
-        const flags = std.c.fcntl(socket_fd, std.posix.F.GETFL, @as(usize, 0));
-        if (flags < 0) return error.GetSocketFlagsFailed;
-        const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
-        if (std.c.fcntl(socket_fd, std.posix.F.SETFL, flags | nonblocking) < 0) {
-            return error.SetNonblockingFailed;
-        }
-    }
-    return socket_fd;
-}
-
-fn closeSockets(sockets: []const std.posix.socket_t) void {
-    for (sockets) |fd| _ = std.c.close(fd);
 }
 
 /// Worker 线程入口：先等闸门放行，再运行 Worker 主循环。
@@ -304,9 +163,7 @@ fn runGatedWorker(context: *const WorkerStartContext) void {
         context.allocator,
         context.thread_id,
         context.config,
-        context.socket_fd,
-        context.peer_socket_fd,
-        context.wss_socket_fd,
+        context.sockets.take(),
         context.coordinator,
     ) catch |err| {
         std.log.err("Gateway worker {} stopped: {}; terminating to preserve reuseport socket indexes", .{ context.thread_id, err });
@@ -319,35 +176,28 @@ fn runSingleWorker(
     allocator: std.mem.Allocator,
     thread_id: u8,
     config: *const RuntimeConfig,
-    socket_fd: ?std.posix.socket_t,
-    peer_socket_fd: ?std.posix.socket_t,
-    wss_socket_fd: ?std.posix.socket_t,
+    sockets: listeners.Set,
     coordinator: *control.Coordinator,
 ) !void {
     // WSS socket 在 listener 真正构造前仍由本函数持有。Worker/后端任一步初始化失败都
     // 必须归还它；Listener.init 成功后才转移所有权。
-    var wss_socket_owned = wss_socket_fd != null;
-    defer {
-        if (wss_socket_owned) {
-            if (wss_socket_fd) |fd| _ = std.c.close(fd);
-        }
-    }
+    var pending_wss = sockets.wss;
+    defer if (pending_wss) |fd| {
+        _ = std.c.close(fd);
+    };
 
-    const registry = backend.TransportRegistry.init(allocator);
-    var worker = try worker_rt.GatewayWorker.init(
-        allocator,
-        config.server_quic,
-        thread_id,
-        registry,
-        &config.realms,
-        config.backend_poll_interval_ms,
-        socket_fd,
-        if (config.peer_quic) |peer_config|
-            .{ .config = peer_config, .socket_fd = peer_socket_fd }
+    var worker = try worker_rt.GatewayWorker.init(allocator, .{
+        .config = config.server_quic,
+        .worker_id = thread_id,
+        .realms = &config.realms,
+        .backend_poll_interval_ms = config.backend_poll_interval_ms,
+        .socket_fd = sockets.client,
+        .peer_listener = if (config.peer_quic) |peer_config|
+            .{ .config = peer_config, .socket_fd = sockets.peer }
         else
             null,
-        coordinator,
-    );
+        .coordinator = coordinator,
+    });
     defer worker.deinit();
 
     const dns_resolver = try foundation.resolver.Cares.init(allocator, worker.event_loop);
@@ -361,40 +211,21 @@ fn runSingleWorker(
     // transports 的 defer 注册得更晚，因此先执行。
     var backend_pool = try backend.BackendPool.init(allocator, worker.event_loop, config.backend_pool);
     defer backend_pool.deinit();
-    // Worker 只用它做一件事：drain 之前问一句"池里有东西吗"，省掉空闲时 O(路由数)
-    // 的无效轮询。挂载放在这里而不是 init 参数，是因为池要用 worker.event_loop。
-    worker.attachBackendPool(&backend_pool);
 
-    // 直连实例的所有权在工厂里，而不是本函数的栈上——栈上的定长数组一旦装配完就没法
-    // 再加，而运行期新增的路由需要有地方放（见 backend/factory.zig）。
-    //
-    // 它必须早于 backend_pool 销毁：每个 transport 在 deinit 里会把连接从池的索引上
-    // 摘掉、把接收槽位还回来。下面两个 defer 的 LIFO 顺序正好保证了这一点。
     var direct_factory = try backend.DirectFactory.init(
         allocator,
-        worker.event_loop,
         dns_resolver.asResolver(),
         &backend_pool,
         config.routes.slots.len,
     );
     defer direct_factory.deinit();
-    worker.attachBackendRoutes(&config.routes, &direct_factory);
-
-    // 启动期声明的路由预建，行为与从前一致（第一次请求不必等 DNS 解析与握手）。
-    // 运行期热加载进来的那些走惰性创建，见 GatewayWorker.findTransport。
-    //
-    // 每个 ScopedRoute（realm + 路由键）对应一个独立实例（同一 realm 下相同路由键的所有
-    // 客户端都命中同一实例）；实例内部维护本服务全部后端副本的连接，而连接底下的传输
-    // 设施来自上面那个共享池。
-    for (config.routes.entries()) |entry| {
-        const instance = try direct_factory.create(entry);
-        try worker.registerTransport(.direct, entry.route, backend.BackendTransport.init(backend.DirectTransport, instance));
-    }
+    // Router uses the same installation path here and after a catalog reload.
+    try worker.attachDirect(&config.routes, &direct_factory);
 
     // 放在所有后端设施之后构造，使下面的 defer 最先执行：WSS 会话下线可能发布
     // session_offline，届时 DirectTransport 与 BackendPool 必须仍然存活。
-    var wss_listener: wss.listener.Listener = undefined;
-    var wss_listener_initialized = false;
+    var wss_listener: ?wss.listener.Listener = null;
+    defer if (wss_listener) |*listener| listener.deinitAfterLoopStopped();
     if (config.wss) |wss_config| {
         wss_listener = try wss.listener.Listener.init(
             allocator,
@@ -413,12 +244,10 @@ fn runSingleWorker(
                 .handshake_timeout_ms = wss_config.handshake_timeout_ms,
             },
             worker.sessionHandler(),
-            wss_socket_fd,
+            pending_wss,
         );
-        wss_socket_owned = false;
-        wss_listener_initialized = true;
-        worker.attachSessionAcceptor(wss_listener.asAcceptor());
+        pending_wss = null;
+        worker.attachSessionAcceptor(wss_listener.?.asAcceptor());
     }
-    defer if (wss_listener_initialized) wss_listener.deinitAfterLoopStopped();
     try worker.run();
 }

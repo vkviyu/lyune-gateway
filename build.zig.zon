@@ -47,6 +47,11 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "build/macos.zig",
+        "build/native.zig",
+        "build/sources.zig",
+        "build/boringssl/build.zig",
+        "build/boringssl/build.zig.zon",
         "src",
         // For example...
         //"LICENSE",

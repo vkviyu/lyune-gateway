@@ -1,9 +1,9 @@
 //! foundation —— 基础设施组件层
 //!
-//! 本层不依赖任何业务/协议代码，向上提供最通用的能力：配置、错误处理、
-//! 网络地址、时间、异步 DNS 解析。所有其它组件都可依赖 foundation，
-//! 但 foundation 不反向依赖它们，保证依赖始终自上而下、无环。
+//! Shared facilities and realm policy. Route identifiers are value types from
+//! protocol. No dependency on a transport, driver or worker is permitted here.
 
+pub const FixedIndex = @import("fixed_index.zig").FixedIndex;
 pub const config = @import("config.zig");
 pub const err = @import("errors.zig");
 pub const net = @import("net.zig");

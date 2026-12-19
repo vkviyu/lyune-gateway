@@ -14,10 +14,18 @@ Electron renderer → preload / IPC → Electron main
 
 ## 从哪里开始读
 
-1. [session.zig](../src/client/session.zig) 管理双向流编号和在途请求。客户端从 0 开始每次加 4，服务端推送使用另一组编号。收到 FIN 后用共享的 `FrameScanner` 校验 OPEN、DATA 和 EOF，从认证结果或推送中取出业务负载。
-2. [client.zig](../src/client/client.zig) 把同一个可靠交换接到两种传输。Raw 直接写 QUIC stream，WSS 复用网关的 [envelope.zig](../src/wss/envelope.zig) 产生 binary message。WSS 宿主把来包送回核心。网关拒绝、对端 RESET、空 FIN 接纳和普通响应各有独立事件。
-3. [raw.zig](../src/client/raw.zig) 复用网关已有的 [AsyncClient](../src/reactor/client.zig)，每个 SDK 客户端拥有独立的 UDP socket 和 libxev loop。TLS 校验使用调用方提供的 CA 和服务名，握手成功才允许发请求。
-4. [lyune_client.h](../src/client/lyune_client.h) 是语言绑定入口。[addon.c](../bindings/node/addon.c) 只转换句柄、字节、整数和事件。[client.mjs](../bindings/node/client.mjs) 把事件接到 Promise 和 EventEmitter，并接入宿主的 DNS、定时器和 WebSocket。
+从 [src/client/mod.zig](../src/client/mod.zig) 进入核心。[src/client_sdk.zig](../src/client_sdk.zig) 是原生库的构建入口。[lyune_client.h](../src/client/lyune_client.h) 定义 C ABI，宿主无需导入网关运行时。
+
+| 层次 | 代码与所有权 |
+| --- | --- |
+| 客户端对象 | [client.zig](../src/client/client.zig) 组合一个会话和一个选定的传输，统一处理发请求、取消、轮询与销毁 |
+| 交换 | [session.zig](../src/client/session.zig) 分配双向流编号，管理在途请求及推送。收到 FIN 后用共用帧解析器检查完整消息。最多同时跟踪 64 条流，每个交换最多累积 256 KiB |
+| 宿主事件 | [events.zig](../src/client/events.zig) 用环形队列持有最多 128 个事件和 8 MiB 负载。队列满时返回 `EventQueueFull`，已借出的队首负载在 `pop` 或销毁前保持有效 |
+| Raw QUIC | [raw.zig](../src/client/raw.zig) 借用会话，持有 [AsyncClient](../src/reactor/client.zig) 和 libxev 循环。TLS 使用调用方提供的 CA 和服务名 |
+| WSS | [wss.zig](../src/client/wss.zig) 与网关共用 [envelope.zig](../src/wss/envelope.zig)。宿主负责 WebSocket 握手、收发和证书校验 |
+| 语言绑定 | [abi.zig](../src/client/abi.zig) 转换类型并检查枚举取值。[addon.c](../bindings/node/addon.c) 从头文件导出事件常量。[client.mjs](../bindings/node/client.mjs) 将事件分发到等待中的 Promise 和订阅者 |
+
+C ABI 版本保持为 1。原生会话的 64 条流限制、网关每连接的上行交换额度和 QUIC 传输层 stream credit 分别计数。
 
 ## 构建和复验
 

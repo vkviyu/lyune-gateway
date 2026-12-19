@@ -1,28 +1,8 @@
-//! 在途请求表
-//!
-//! 网关把客户端请求转给后端之后，必须记住"后端这条流的响应该写回哪个客户端流"。
-//! 本模块拥有这份映射，以及已委托给认证服务、等待回包的认证请求。
-//!
-//! ## 为什么独立成模块
-//!
-//! 这两张表是两条无界内存增长的防线，而它们的回收路径有三条：
-//!   1. 正常路径——请求和响应两个方向都结束时删除；
-//!   2. 连接关闭——客户端走了，属于它的条目必须全清，否则回程会拿到野指针；
-//!   3. 超时兜底——后端不回包、只回一半、或 fin 丢失时，条目只能靠时间回收。
-//!
-//! 任何一条漏掉都不会立刻报错，而是慢慢涨到 OOM 或在生产上偶发野指针。
-//! 把状态与三条回收路径放在同一个模块里，这些不变量才能被单独测试，
-//! 而不是只能靠"整个 Worker 跑起来"间接验证。
-//!
-//! ## 为什么 realm 存在条目里
-//!
-//! 两张表都是每 Worker 定容的共享池，因此都要按 realm 讲公平（设计文档 §12.4）。
-//! 而配额的归还要求"知道这一格是谁的"，三条回收路径里有两条跑的时候连接可能已经
-//! 从管理器里摘掉了（关闭清理本身就发生在摘除之前，过期兜底更是与连接无关），
-//! 反查必然拿不到 realm。所以 realm 随条目一起存，回收时从条目上取。
-//!
-//! 与之配套：两张表的**删除只有一个出口**（`dropRoute` / `dropAuth`），配额递减贴在
-//! 那里。三条回收路径都经由它，就不存在"某条路径忘了还"的可能。
+//! Each worker tracks service responses and delegated authentication separately.
+//! An exchange is complete only after both directions finish. Session close,
+//! timeout and backend failure use the same bounded extraction methods.
+//! takeRoute and dropAuth return realm quota while detaching the entry. Callers
+//! own detached auth buffers and handle transport effects in responses.zig.
 
 const std = @import("std");
 
@@ -62,7 +42,7 @@ pub const request_timeout_us: u64 = 60 * std.time.us_per_s;
 ///
 /// 用固定数组分批而不是维护反向索引：回收只发生在连接关闭与周期性过期两处，
 /// 都是低频路径，用一次全表扫描换热路径零分配是值得的。
-const purge_batch: usize = 64;
+pub const purge_batch: usize = 64;
 
 /// 需要把后端响应写回的客户端流。
 pub const ClientResponse = struct {
@@ -95,9 +75,9 @@ pub const Route = struct {
     last_active_at: u64,
 };
 
-/// 超时或断连摘出的普通请求。key 仍需保留：Worker 用它找到 transport，并按后端流句柄
+/// 发生超时、断连或后端故障时摘出的普通请求。key 仍需保留：Worker 用它找到 transport，并按后端流句柄
 /// 精确淘汰无响应的连接；Route 则决定是否以及向哪个客户端回错。
-pub const ExpiredRoute = struct {
+pub const DetachedRoute = struct {
     key: StreamKey,
     route: Route,
 };
@@ -117,7 +97,7 @@ pub const PendingAuth = struct {
     response_suppressed: bool = false,
 };
 
-pub const ExpiredAuth = struct {
+pub const DetachedAuth = struct {
     key: StreamKey,
     pending: PendingAuth,
 };
@@ -128,27 +108,19 @@ pub const ExpiredAuth = struct {
 /// ——两者的处置完全不同（扩容 vs 找接入方）。
 pub const Admit = enum { ok, table_full, realm_over_share };
 
-/// 在途条目的回收条件。
+/// 批量摘除的选择条件。两半方向不必同时完成，只有仍需客户端的路由才随会话关闭。
 pub const Filter = union(enum) {
-    /// 回收属于某个客户端连接的全部条目。
     session: SessionHandle,
-    /// 回收活动/创建时刻早于该 deadline 的条目。
+    failed: struct { transport: usize, selector: backend.StreamSelector },
+    expired_at: u64,
     older_than: u64,
 
-    fn matchesAuth(self: Filter, session: SessionHandle, timestamp: u64) bool {
+    fn matches(self: Filter, key: StreamKey, owner: ?SessionHandle, timestamp: u64) bool {
         return switch (self) {
-            .session => |target| session.eql(target),
+            .session => |target| if (owner) |session| session.eql(target) else false,
+            .failed => |failure| key.transport == failure.transport and failure.selector.matches(key.stream),
+            .expired_at => |now| now -| timestamp >= request_timeout_us,
             .older_than => |deadline| timestamp < deadline,
-        };
-    }
-
-    fn matchesRoute(self: Filter, route: Route) bool {
-        return switch (self) {
-            .session => |target| switch (route.target) {
-                .client => |client| client.session.eql(target),
-                .discard => false,
-            },
-            .older_than => |deadline| route.last_active_at < deadline,
         };
     }
 };
@@ -353,63 +325,19 @@ pub const Tables = struct {
         return false;
     }
 
-    // ========================================================================
-    // 后端故障回收
-    // ========================================================================
-
-    /// 摘出一次后端故障影响的普通回程映射，所有权转移到 out。
-    ///
-    /// 固定批量接口让 Worker 可以一边回错客户端一边继续扫描，故障路径零分配。
-    pub fn takeFailedRoutes(
-        self: *Tables,
-        transport_id: usize,
-        selector: backend.StreamSelector,
-        out: []Route,
-    ) usize {
-        var keys: [purge_batch]StreamKey = undefined;
-        const limit = @min(keys.len, out.len);
-        if (limit == 0) return 0;
-
-        var count: usize = 0;
-        var it = self.routes.iterator();
-        while (it.next()) |entry| {
-            const key = entry.key_ptr.*;
-            if (key.transport != transport_id or !selector.matches(key.stream)) continue;
-            keys[count] = key;
-            count += 1;
-            if (count == limit) break;
+    /// RESET 可能晚于请求 FIN。即使 parser 已销毁，仍有回程的交换也不能被误重置。
+    pub fn ownsClientStream(self: *const Tables, session: SessionHandle, stream_id: u64) bool {
+        var routes = self.routes.valueIterator();
+        while (routes.next()) |route| {
+            const owner = route.owner orelse continue;
+            if (owner.session.eql(session) and owner.stream_id == stream_id) return true;
         }
-        for (keys[0..count], 0..) |key, index| out[index] = self.takeRoute(key).?;
-        return count;
-    }
-
-    /// 摘出一次后端故障影响的认证等待，buffer 所有权转移到 out。
-    pub fn takeFailedAuths(
-        self: *Tables,
-        transport_id: usize,
-        selector: backend.StreamSelector,
-        out: []PendingAuth,
-    ) usize {
-        var keys: [purge_batch]StreamKey = undefined;
-        const limit = @min(keys.len, out.len);
-        if (limit == 0) return 0;
-
-        var count: usize = 0;
-        var it = self.auths.iterator();
-        while (it.next()) |entry| {
-            const key = entry.key_ptr.*;
-            if (key.transport != transport_id or !selector.matches(key.stream)) continue;
-            keys[count] = key;
-            count += 1;
-            if (count == limit) break;
+        var auths = self.auths.valueIterator();
+        while (auths.next()) |pending| {
+            if (pending.client_session.eql(session) and pending.client_stream_id == stream_id) return true;
         }
-        for (keys[0..count], 0..) |key, index| out[index] = self.dropAuth(key).?;
-        return count;
+        return false;
     }
-
-    // ========================================================================
-    // 有界且可见的超时回收
-    // ========================================================================
 
     fn noteExpiry(self: *Tables, timestamp: u64) void {
         const deadline = timestamp +| request_timeout_us;
@@ -422,47 +350,6 @@ pub const Tables = struct {
     /// “应当扫描并重算”，不保证一定能摘到条目。
     pub fn expirationDue(self: *const Tables, now: u64) bool {
         return if (self.next_expiry_at) |deadline| now >= deadline else false;
-    }
-
-    /// 摘出空闲达到 request_timeout_us 的普通请求。调用方拥有返回的 Route，并负责向
-    /// client 目标回明确错误；discard 目标只需回收。
-    pub fn takeExpiredRoutes(self: *Tables, now: u64, out: []ExpiredRoute) usize {
-        var keys: [purge_batch]StreamKey = undefined;
-        const limit = @min(keys.len, out.len);
-        if (limit == 0) return 0;
-
-        var count: usize = 0;
-        var it = self.routes.iterator();
-        while (it.next()) |entry| {
-            if (now -| entry.value_ptr.last_active_at < request_timeout_us) continue;
-            keys[count] = entry.key_ptr.*;
-            count += 1;
-            if (count == limit) break;
-        }
-        for (keys[0..count], 0..) |key, index| {
-            out[index] = .{ .key = key, .route = self.takeRoute(key).? };
-        }
-        return count;
-    }
-
-    /// 摘出达到绝对认证 deadline 的等待项；buffer 所有权随条目转移给调用方。
-    pub fn takeExpiredAuths(self: *Tables, now: u64, out: []ExpiredAuth) usize {
-        var keys: [purge_batch]StreamKey = undefined;
-        const limit = @min(keys.len, out.len);
-        if (limit == 0) return 0;
-
-        var count: usize = 0;
-        var it = self.auths.iterator();
-        while (it.next()) |entry| {
-            if (now -| entry.value_ptr.created_at < request_timeout_us) continue;
-            keys[count] = entry.key_ptr.*;
-            count += 1;
-            if (count == limit) break;
-        }
-        for (keys[0..count], 0..) |key, index| {
-            out[index] = .{ .key = key, .pending = self.dropAuth(key).? };
-        }
-        return count;
     }
 
     /// 一次到期扫描完成后重新计算最早 deadline。刷新/提前删除只会让旧提示偏早，
@@ -479,28 +366,43 @@ pub const Tables = struct {
     // 回收
     // ========================================================================
 
-    /// 摘出断连时需要取消的客户端请求，最多填满 out。调用方可重复调用直到返回 0。
-    /// 已完整提交的 discard 请求和无 owner 的 lifecycle 请求继续等待后端收尾。
-    pub fn takeSessionRoutes(self: *Tables, session: SessionHandle, out: []ExpiredRoute) usize {
+    /// 先在输出槽中记录键，再删除。迭代期间不改哈希表，也不分配临时键数组。
+    /// 已完整提交的 discard 以及没有 owner 的 lifecycle 消息独立于客户端会话。
+    pub fn takeRoutes(self: *Tables, filter: Filter, out: []DetachedRoute) usize {
         if (out.len == 0) return 0;
         var count: usize = 0;
         var it = self.routes.iterator();
         while (it.next()) |entry| {
             const route = entry.value_ptr;
-            const owner = route.owner orelse continue;
-            if (!owner.session.eql(session)) continue;
-            if (route.target == .discard and route.request_done) continue;
+            if (filter == .session and route.target == .discard and route.request_done) continue;
+            const session = if (route.owner) |owner| owner.session else null;
+            if (!filter.matches(entry.key_ptr.*, session, route.last_active_at)) continue;
             out[count].key = entry.key_ptr.*;
             count += 1;
             if (count == out.len) break;
         }
-        // 扫描结束后再删除，避免迭代期间修改哈希表。
         for (out[0..count]) |*item| item.route = self.takeRoute(item.key).?;
         return count;
     }
 
+    /// 与 takeRoutes 相同，认证响应缓冲的所有权随条目移交给调用方。
+    pub fn takeAuths(self: *Tables, filter: Filter, out: []DetachedAuth) usize {
+        if (out.len == 0) return 0;
+        var count: usize = 0;
+        var it = self.auths.iterator();
+        while (it.next()) |entry| {
+            const pending = entry.value_ptr;
+            if (!filter.matches(entry.key_ptr.*, pending.client_session, pending.created_at)) continue;
+            out[count].key = entry.key_ptr.*;
+            count += 1;
+            if (count == out.len) break;
+        }
+        for (out[0..count]) |*item| item.pending = self.dropAuth(item.key).?;
+        return count;
+    }
+
     /// routes 的唯一删除出口；配额递减贴在这里，三条回收路径都经由它。
-    fn takeRoute(self: *Tables, key: StreamKey) ?Route {
+    pub fn takeRoute(self: *Tables, key: StreamKey) ?Route {
         const removed = self.routes.fetchRemove(key) orelse return null;
         self.route_quota.release(removed.value.realm);
         return removed.value;
@@ -517,39 +419,15 @@ pub const Tables = struct {
         return removed.value;
     }
 
-    /// 按给定条件回收两张表里的条目。
-    pub fn purge(self: *Tables, filter: Filter) void {
-        var keys: [purge_batch]StreamKey = undefined;
-
+    /// 静默释放，不发送客户端或后端事件。
+    fn purge(self: *Tables, filter: Filter) void {
+        var routes: [purge_batch]DetachedRoute = undefined;
+        while (self.takeRoutes(filter, &routes) == routes.len) {}
+        var auths: [purge_batch]DetachedAuth = undefined;
         while (true) {
-            var count: usize = 0;
-            var it = self.routes.iterator();
-            while (it.next()) |entry| {
-                if (!filter.matchesRoute(entry.value_ptr.*)) continue;
-                keys[count] = entry.key_ptr.*;
-                count += 1;
-                if (count == keys.len) break;
-            }
-            for (keys[0..count]) |key| self.dropRoute(key);
-            if (count < keys.len) break;
-        }
-
-        while (true) {
-            var count: usize = 0;
-            var it = self.auths.iterator();
-            while (it.next()) |entry| {
-                if (!filter.matchesAuth(entry.value_ptr.client_session, entry.value_ptr.created_at)) continue;
-                keys[count] = entry.key_ptr.*;
-                count += 1;
-                if (count == keys.len) break;
-            }
-            for (keys[0..count]) |key| {
-                if (self.dropAuth(key)) |removed| {
-                    var buffer = removed.buffer;
-                    buffer.deinit(self.allocator);
-                }
-            }
-            if (count < keys.len) break;
+            const count = self.takeAuths(filter, &auths);
+            for (auths[0..count]) |*item| item.pending.buffer.deinit(self.allocator);
+            if (count < auths.len) break;
         }
     }
 };
@@ -660,13 +538,13 @@ test "half closed routes expire from the genuine transition despite duplicate FI
         try tables.openRoute(key, route);
         if (request_first) tables.finishRequest(key, 200) else tables.finishResponse(key, 200);
         if (request_first) tables.finishRequest(key, 900) else tables.finishResponse(key, 900);
-        var out: [1]ExpiredRoute = undefined;
-        try std.testing.expectEqual(@as(usize, 0), tables.takeExpiredRoutes(100 + request_timeout_us, &out));
+        var out: [1]DetachedRoute = undefined;
+        try std.testing.expectEqual(@as(usize, 0), tables.takeRoutes(.{ .expired_at = 100 + request_timeout_us }, &out));
         tables.refreshExpiryDeadline();
         try std.testing.expect(!tables.expirationDue(200 + request_timeout_us - 1));
         try std.testing.expect(tables.expirationDue(200 + request_timeout_us));
-        try std.testing.expectEqual(@as(usize, 0), tables.takeExpiredRoutes(200 + request_timeout_us - 1, &out));
-        try std.testing.expectEqual(@as(usize, 1), tables.takeExpiredRoutes(200 + request_timeout_us, &out));
+        try std.testing.expectEqual(@as(usize, 0), tables.takeRoutes(.{ .expired_at = 200 + request_timeout_us - 1 }, &out));
+        try std.testing.expectEqual(@as(usize, 1), tables.takeRoutes(.{ .expired_at = 200 + request_timeout_us }, &out));
         try std.testing.expectEqual(key, out[0].key);
         try std.testing.expectEqual(request_first, out[0].route.request_done);
         try std.testing.expectEqual(!request_first, out[0].route.response_done);
@@ -717,11 +595,11 @@ test "session extraction filters discard requests by ownership and submission" {
             .last_active_at = 100,
         });
     }
-    var out: [1]ExpiredRoute = undefined;
-    try std.testing.expectEqual(@as(usize, 0), tables.takeSessionRoutes(session, out[0..0]));
+    var out: [1]DetachedRoute = undefined;
+    try std.testing.expectEqual(@as(usize, 0), tables.takeRoutes(.{ .session = session }, out[0..0]));
     var seen = [_]bool{false} ** cases.len;
     var total: usize = 0;
-    while (tables.takeSessionRoutes(session, &out) != 0) {
+    while (tables.takeRoutes(.{ .session = session }, &out) != 0) {
         const i: usize = @intCast(out[0].key.stream);
         try std.testing.expect(cases[i].cancel);
         try std.testing.expect(!seen[i]);
@@ -754,10 +632,10 @@ test "session extraction keeps suppressed submitted requests and batches active 
         try tables.openRoute(streamKey(@intCast(i + 1)), route);
         try std.testing.expect(tables.suppressClientResponse(session, @intCast(i + 1)));
     }
-    var out: [purge_batch + 1]ExpiredRoute = undefined;
+    var out: [purge_batch + 1]DetachedRoute = undefined;
     var taken: usize = 0;
     while (true) {
-        const count = tables.takeSessionRoutes(session, &out);
+        const count = tables.takeRoutes(.{ .session = session }, &out);
         if (count == 0) break;
         try std.testing.expectEqual(@min(out.len, total - taken), count);
         for (out[0..count]) |item| {
@@ -842,13 +720,15 @@ test "backend failure takes only streams in its transport and selector" {
         .mask = @as(u64, std.math.maxInt(u16)) << 48,
         .value = conn_1,
     };
-    var routes: [4]Route = undefined;
-    try std.testing.expectEqual(@as(usize, 1), tables.takeFailedRoutes(transport_a, selector, &routes));
-    try std.testing.expectEqual(@as(u64, 4), routeClient(routes[0]).stream_id);
+    var routes: [4]DetachedRoute = undefined;
+    try std.testing.expectEqual(@as(usize, 1), tables.takeRoutes(.{ .failed = .{ .transport = transport_a, .selector = selector } }, &routes));
+    try std.testing.expectEqual(streamKey(conn_1 | 4), routes[0].key);
+    try std.testing.expectEqual(@as(u64, 4), routeClient(routes[0].route).stream_id);
 
-    var auths: [4]PendingAuth = undefined;
-    try std.testing.expectEqual(@as(usize, 1), tables.takeFailedAuths(transport_a, selector, &auths));
-    auths[0].buffer.deinit(std.testing.allocator);
+    var auths: [4]DetachedAuth = undefined;
+    try std.testing.expectEqual(@as(usize, 1), tables.takeAuths(.{ .failed = .{ .transport = transport_a, .selector = selector } }, &auths));
+    try std.testing.expectEqual(streamKey(conn_1 | 12), auths[0].key);
+    auths[0].pending.buffer.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(u32, 2), tables.routeCount());
     try std.testing.expect(tables.lookupRoute(.{ .transport = transport_a, .stream = conn_2 | 8 }) != null);
@@ -961,9 +841,9 @@ test "backend failure returns discard routes without a client handle" {
         .last_active_at = 10,
     });
 
-    var failed: [1]Route = undefined;
-    try std.testing.expectEqual(@as(usize, 1), tables.takeFailedRoutes(test_transport, .{}, &failed));
-    try std.testing.expect(failed[0].target == .discard);
+    var failed: [1]DetachedRoute = undefined;
+    try std.testing.expectEqual(@as(usize, 1), tables.takeRoutes(.{ .failed = .{ .transport = test_transport, .selector = .{} } }, &failed));
+    try std.testing.expect(failed[0].route.target == .discard);
     try std.testing.expectEqual(@as(u32, 0), tables.routeCount());
     try std.testing.expectEqual(@as(usize, 0), tables.route_quota.total);
 }
@@ -1043,17 +923,17 @@ test "expiration follows the earliest real deadline and returns owned entries" {
     try std.testing.expect(!tables.expirationDue(100 + request_timeout_us - 1));
     try std.testing.expect(tables.expirationDue(100 + request_timeout_us));
 
-    var routes: [2]ExpiredRoute = undefined;
-    var auths: [2]ExpiredAuth = undefined;
-    try std.testing.expectEqual(@as(usize, 1), tables.takeExpiredRoutes(100 + request_timeout_us, &routes));
+    var routes: [2]DetachedRoute = undefined;
+    var auths: [2]DetachedAuth = undefined;
+    try std.testing.expectEqual(@as(usize, 1), tables.takeRoutes(.{ .expired_at = 100 + request_timeout_us }, &routes));
     try std.testing.expectEqual(streamKey(1), routes[0].key);
     try std.testing.expectEqual(@as(u64, 0), routeClient(routes[0].route).stream_id);
-    try std.testing.expectEqual(@as(usize, 0), tables.takeExpiredAuths(100 + request_timeout_us, &auths));
+    try std.testing.expectEqual(@as(usize, 0), tables.takeAuths(.{ .expired_at = 100 + request_timeout_us }, &auths));
     tables.refreshExpiryDeadline();
 
     try std.testing.expect(!tables.expirationDue(200 + request_timeout_us - 1));
     try std.testing.expect(tables.expirationDue(200 + request_timeout_us));
-    try std.testing.expectEqual(@as(usize, 1), tables.takeExpiredAuths(200 + request_timeout_us, &auths));
+    try std.testing.expectEqual(@as(usize, 1), tables.takeAuths(.{ .expired_at = 200 + request_timeout_us }, &auths));
     try std.testing.expectEqual(streamKey(2), auths[0].key);
     auths[0].pending.buffer.deinit(std.testing.allocator);
     tables.refreshExpiryDeadline();
@@ -1070,8 +950,8 @@ test "route activity can move a stale earliest deadline later" {
 
     // 旧提示允许偏早：扫描摘不到条目后重算到刷新后的 deadline。
     try std.testing.expect(tables.expirationDue(100 + request_timeout_us));
-    var routes: [1]ExpiredRoute = undefined;
-    try std.testing.expectEqual(@as(usize, 0), tables.takeExpiredRoutes(100 + request_timeout_us, &routes));
+    var routes: [1]DetachedRoute = undefined;
+    try std.testing.expectEqual(@as(usize, 0), tables.takeRoutes(.{ .expired_at = 100 + request_timeout_us }, &routes));
     tables.refreshExpiryDeadline();
     try std.testing.expect(!tables.expirationDue(900 + request_timeout_us - 1));
     try std.testing.expect(tables.expirationDue(900 + request_timeout_us));

@@ -151,6 +151,20 @@ function decodeFrame(bytes) {
   return frames[0];
 }
 
+export class GatewayError extends Error {}
+export class GatewayReset extends Error {}
+
+function completeExchange(pending, bytes) {
+  if (pending.noResponse && !bytes.length) return null;
+  if (pending.rawResponse) return bytes;
+  const frame = decodeFrame(bytes);
+  if (frame.dest === 0 && frame.route === 0xf0)
+    throw new GatewayError(textDecoder.decode(frame.body));
+  if (pending.noResponse)
+    throw new Error("response_mode=none returned application bytes");
+  return frame;
+}
+
 export class WssValidationClient {
   constructor() {
     this.socket = null;
@@ -472,7 +486,7 @@ export class WssValidationClient {
         this.pending.delete(streamID);
         if (pending.upload.finished) this.uploads.delete(streamID);
         pending.reject(
-          new Error(
+          new GatewayReset(
             `stream ${streamID} canceled by Gateway RESET (${bytes.readUInt32BE(12)})`,
           ),
         );
@@ -495,17 +509,10 @@ export class WssValidationClient {
     clearTimeout(pending.timer);
     this.pending.delete(streamID);
     if (pending.upload.finished) this.uploads.delete(streamID);
-    const response = concat(pending.chunks);
-    if (pending.noResponse) {
-      if (response.length === 0) pending.resolve(null);
-      else
-        pending.reject(
-          new Error("response_mode=none returned application bytes"),
-        );
-    } else if (pending.rawResponse) {
-      pending.resolve(response);
-    } else {
-      pending.resolve(decodeFrame(response));
+    try {
+      pending.resolve(completeExchange(pending, concat(pending.chunks)));
+    } catch (error) {
+      pending.reject(error);
     }
   }
 

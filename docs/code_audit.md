@@ -4,13 +4,13 @@
 >
 > 状态：进行中。功能演进、远程 Linux 验证和版本发布暂停。
 
-本文记录 Lyune Gateway 当前阶段的源码审计范围、顺序、证据和结论。目标不是立即增加功能或进行大规模重构，而是让项目所有者能够逐行理解现有实现，确认架构边界、状态所有权和失败语义，再决定下一轮演进方向。
+本文记录 Lyune Gateway 的审计顺序、证据和结论。2026-12-19 按项目所有者要求进行了组件化重构。当前阅读入口见 [目录设计](directory_design.md) 和 [执行流](execution_flow.md)。重构和自动化回归完成后，项目所有者仍需逐项确认状态所有权、失败语义和后续演进方向。
 
 ## 1. 当前冻结规则
 
-- 工具链固定 Zig 0.16.0；0.17 迁移已撤回，先提交现有审计修复，再继续逐行审计。决定见 [工具链评估记录](zig_0_17_migration.md)；
+- 工具链固定 Zig 0.16.0；0.17 迁移已撤回，继续逐行审计。决定见 [工具链评估记录](zig_0_17_migration.md)；
 - 不新增协议能力、传输 binding、业务功能或部署模式；
-- 不因为“看起来更优雅”而顺手重构；先记录问题、影响和证据；
+- 重构围绕依赖方向、资源所有权和失败收尾展开，行为修复记录证据与测试；
 - 暂不开始远程 Linux 阶段，也不把 Mac 结果外推为跨平台或生产结论；
 - 不创建 tag、release、镜像或兼容性承诺；
 - 审计中发现确定的正确性或安全缺陷时先记录。只有缺陷阻断审计、破坏当前验证基线，或得到明确决定时才修改代码；
@@ -37,12 +37,13 @@
 | 2 | `src/protocol/` | 线格式、不变量、错误码、响应模式和控制消息 | 待审计 |
 | 3 | `src/session/` | `TransportSession` 契约、handle 生命周期、vtable 边界 | 待审计 |
 | 4 | `src/quic/`、`src/wss/` | 两种 binding 的适配、逻辑流映射、队列和取消语义 | 待审计 |
-| 5 | `src/worker/connection.zig`、`ingress.zig`、`auth.zig` | 连接上下文、realm、认证和客户端输入 | 待审计 |
-| 6 | `src/worker/inflight.zig`、`egress.zig`、`lifecycle.zig` | Exchange、响应回程、push、presence 和回收 | 待审计 |
+| 5 | `worker.zig`、`data_plane.zig`、`bindings.zig`、`connection.zig`、`ingress/`、`auth.zig` | 连接上下文、realm、认证和客户端输入 | 待审计 |
+| 6 | `inflight.zig`、`responses.zig`、`egress.zig`、`delivery/`、`lifecycle.zig` | Exchange、响应回程、push、presence 和回收 | 待审计 |
 | 7 | `src/backend/` | `ScopedRoute`、DirectTransport、连接池、接收槽位和故障隔离 | 待审计 |
 | 8 | `src/io/`、`src/control/`、集群相关 Worker 模块 | CID、handoff、SWIM、forward tunnel、peer link | 待审计 |
 | 9 | reload、drain、shutdown 与故障路径 | 部分初始化、重复关闭、超时和进程退出不变量 | 待审计 |
-| 10 | `config/`、`validation/`、`docs/` | 测试资产是否真正覆盖文档中的结论 | 文档/配置初审完成 |
+| 10 | `src/client/`、`bindings/node/`、`validation/sdk/`、`validation/reactor/` | C ABI、事件寿命、流读写状态、取消及库与示例的边界 | 待审计 |
+| 11 | `config/`、`validation/`、`docs/` | 测试资产是否真正覆盖文档中的结论 | 文档/配置初审完成 |
 
 顺序可以按实际阅读过程调整，但每项结论都应能追溯到具体代码、测试或真实运行记录。
 
@@ -102,3 +103,19 @@
 - 取舍：每份表 256 KiB，当前六份配额合计每 Worker 1.5 MiB；不增加编号映射、运行期扩容或新的同步状态。详见 [协议设计 §12.4](protocol_design.md#124-配额必须按-realm)。
 - 证据：`quota` 的稀疏编号与水位线回归，六份资源配额的高编号准入/回收断言，配置中的稀疏编号校验，以及 `app/reload.zig` 中实际重读 JSON、追加编号 65535 后在既有配额表中计数的回归。
 - 验证：本地 Debug 整套测试 287 pass、1 skip，共 288 个测试；ReleaseSafe 构建 9/9，格式与 diff 检查通过。该修复不代表完成多 realm 的网络端到端安全验收。
+
+### 2026-12-19 组件化重构中的回归记录
+
+下列行为有独立回归用例。复验命令和运行范围见 [Mac 组件回归](validation.md#组件化重构回归)。
+
+| 范围 | 发现和处理 | 复查入口 |
+| --- | --- | --- |
+| 监听器交接 | 端口冲突、启动取消和成功交接分别验证。主线程只回收尚未交给 Worker 的套接字，两个 Worker 共享端口且描述符互相独立 | [监听器组](../src/app/listeners.zig)、[套接字](../src/io/socket.zig) |
+| 会话身份 | 连接回调键为零或重复时拒绝登记。准入到期或身份替换时解除旧群关系与通道绑定，同一身份续期保留成员关系 | [连接测试](../src/worker/tests/connection.zig)、[生命周期](../src/worker/lifecycle.zig) |
+| 控制帧 | 高层控制请求编码与接入校验曾使用不同的响应模式。现在共享 `clientRequestMode`，回执明确使用 `none`。最大合法 Ping 由整帧缓冲回写 | [协议编码](../src/protocol/codec.zig)、[控制测试](../src/worker/tests/control.zig) |
+| 认证响应 | 旧实现只在 FIN 时检查长度。现在分片累积最多一个 OPEN，超出声明长度或 65,543 字节时终止对应后端流，归还等待项和配额。完整帧仍须等待 FIN | [认证处理](../src/worker/auth.zig)、[控制测试](../src/worker/tests/control.zig) |
+| 流残片 | 未形成 OPEN 的输入尚未占用交换额度。新增每连接最多 128 条残帧的独立限制，拒绝时保留其他流及已提交的回程 | [残帧容器](../src/worker/ingress/buffers.zig)、[服务测试](../src/worker/tests/service.zig) |
+| 令牌与组播 | 混合 Worker 的 kick 交接曾再次转发整批令牌。现在接收方只处理本地项。共享边池尚有空位时同一连接也最多加入 8 个网关组播组 | [投递控制](../src/worker/delivery/control.zig)、[推送测试](../src/worker/tests/push.zig)、[组索引](../src/worker/groups.zig) |
+| 后端副本 | 96 个副本同时失败曾超过故障数组容量。现在每副本独立记账，先排空已接收的数据再按代次处理故障。就绪回调按路由等待首个成功或最后一个失败 | [直连测试](../src/backend/direct.zig)、[就绪测试](../src/backend/readiness.zig) |
+| 成员视图 | 原轮换缓冲依赖读线程及时恢复。现在槽位中的序列号及所有载荷字都用原子操作，前后版本一致且为偶数才在本地构造地址。单槽一致性不保证整张表同一时刻的快照 | [成员表](../src/control/membership/table.zig) |
+| SWIM 合并 | 怀疑证据按 incarnation 隔离。更高版本的同类终态可覆盖旧值，同版本主动退出优先于超时判死。分页同步不重复请求已处理的区间 | [合并规则](../src/control/membership/events.zig)、[多页同步测试](../src/control/membership/swim_test.zig) |

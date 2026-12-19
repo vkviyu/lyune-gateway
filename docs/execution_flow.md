@@ -7,55 +7,44 @@
 ## 1. 一张总图
 
 ```text
-main -> app.serve -> app.bootstrap
-                       |
-                       +-> Coordinator / reload thread / socket groups
-                       +-> N x Worker thread
-                              |
-             +----------------+----------------+
-             |                                 |
- Raw QUIC: IoLoop -> ServerDriver         WSS: Listener
-             |                                 |
-             +----> session.Handler <----------+
-                           |
-                    GatewayWorker
-                  /       |        \
-         Connection   ingress    lifecycle
-          Manager        |          / auth
-                         v
-                 TransportRegistry
-                         |
-                  DirectTransport
-                         |
-                   BackendPool
-                         |
-                  Reactor backend
-                         |
-             response / push / control
-                         |
-               Worker drain -> egress
-                         |
-               TransportSession -> client
+main → app.serve → app.bootstrap.run
+  ├── Coordinator / reload / socket groups
+  └── runSingleWorker → GatewayWorker.run
+        ├── Raw QUIC → ServerDriver → bindings.handleNewConnection
+        ├── WSS → Listener → Connection → session.Handler
+        └── backendPollCallback → maintenance.tick / responses.poll
+
+bindings → DataPlane.acceptClientSession → ConnectionManager
+         → ingress.handleSessionData → dispatchFrame
+             ├── .gateway → auth / channels / local control
+             └── .service → service.open / append
+                            ↓
+               Router → BackendTransport → DirectTransport
+                            ↓
+                     Replica ↔ Go Reactor
+                            ↓
+               BackendPool → responses.drain
+                 ├── PendingAuth → auth.collectAuthResponse
+                 ├── Route → forwardResponse
+                 └── peer-initiated → egress.handlePush → delivery
+                            ↓
+                  TransportSession → client
 ```
 
-核心边界只有两条：
-
-- 客户端 binding 通过 `session.Handler` 向 Worker 报告事件，Worker 通过
-  `TransportSession` 回写，不直接依赖 WSS、TLS、socket 或 picoquic 实现；
-- Worker 通过 `BackendTransport` 访问后端，路由逻辑不依赖 DirectTransport 的连接细节。
+从 [GatewayWorker.run](../src/worker/worker.zig) 看每个回调的注册点，再进入 [bindings.zig](../src/worker/bindings.zig) 和 [data_plane.zig](../src/worker/data_plane.zig)。运行时管理驱动和事件循环，业务代码通过 `TransportSession` 回写客户端，通过 `BackendTransport` 访问后端。各模块对应的改动入口见 [目录设计](directory_design.md)。
 
 ## 2. 状态所有权
 
 | 状态 | 唯一所有者 | 共享方式 |
 | --- | --- | --- |
-| 客户端会话、exchange、dest/group 索引 | 所属 `GatewayWorker` | 不跨线程直接访问；用有界消息交接 |
-| WSS TLS/socket/输出队列 | 所属 Worker 线程上的 `wss.Listener` | `TransportSession` 是非拥有引用 |
+| 客户端会话、exchange、dest/group 索引 | 所属 Worker 的 `DataPlane` | 不跨线程直接访问；用有界消息交接 |
+| WSS TLS/socket/输出队列 | `Listener` 维护的单个 `Connection` | `TransportSession` 是非拥有引用 |
 | Raw QUIC Endpoint/连接状态 | 所属 Worker 的 `ServerDriver`/picoquic | callback key 只在接入边界翻译成 `SessionHandle` |
 | 后端路由实例 | 每 Worker 的 `DirectFactory` | 地址稳定，`TransportRegistry` 保存类型擦除引用 |
 | 后端 QUIC client/接收槽位 | 每 Worker 的 `BackendPool` | 同 Worker 的 DirectTransport 共享设施，不共享业务路由状态 |
 | 节点/Worker 生命周期、交接器 | 进程级 `Coordinator` | 原子状态或组件内部同步 |
 | realm/route 热加载目录 | 进程级定容表 | 单写者追加，release/acquire 发布 |
-| membership 状态 | 独立 SWIM runner 线程 | Worker 读取只读视图/周期快照 |
+| membership 状态 | 独立 SWIM runner 线程 | 单个槽位通过 `Table.lookup` 取一致副本，放置状态按周期更新 |
 
 `SessionHandle` 只在一个 Worker 内定位带 generation 的槽位；`ConnToken` 才是可跨
 Worker/节点携带的业务身份。底层指针、fd 和两种身份都不能互相替代。
@@ -69,20 +58,23 @@ Worker/节点携带的业务身份。底层指针、fd 和两种身份都不能�
    `app.config.prepare` 生成组件直接可用的 `RuntimeConfig`。
 3. `app.bootstrap.run` 屏蔽 SIGHUP，创建并启动 `Coordinator`，再启动专职 reload
    线程。SIGINT/SIGTERM 处理器只翻转 Coordinator 的原子停机标志。
-4. 单 Worker 直接进入 `runSingleWorker`；多 Worker 先一次性创建完整的 UDP/TCP
-   `SO_REUSEPORT` socket 组，再通过启动闸门同时放行线程。这样 socket index 始终等于
-   Worker ID，任一线程异常退出会终止进程，避免组重排破坏 CID 归属。
+4. 单 Worker 直接进入 `runSingleWorker`，由各驱动创建套接字。多 Worker 先通过
+   [listeners.Groups.init](../src/app/listeners.zig) 按 Worker ID 预绑定所有监听端口。
+   客户端 QUIC 与可选的节点 QUIC 入口各自挂载 CID 分类器，WSS 使用 TCP 的 `SO_REUSEPORT`。
+5. 全部线程创建成功后，主线程打开启动闸门。每个线程通过 `Set.take` 取走自己的一行。
+   绑定失败时直接回收已建套接字。若创建线程失败，闸门通知已启动的线程退出，主线程等待它们退出并关闭全部未交接的描述符。
+   运行期间任一 Worker 异常退出会终止进程，以免内核重排套接字索引后破坏 CID 归属。
 
 ### 3.2 单个 Worker 的构造顺序
 
 `runSingleWorker` 按依赖方向构造：
 
 ```text
-GatewayWorker
+GatewayWorker.init(Options) + DataPlane.init
   -> c-ares Resolver
   -> BackendPool
   -> DirectFactory
-  -> startup DirectTransport instances + Registry
+  -> GatewayWorker.attachDirect -> Router.attachDirect
   -> optional WSS Listener
   -> GatewayWorker.run()
 ```
@@ -99,7 +91,7 @@ Worker 的 driver、event loop 和 ConnectionManager。
 2. 向 Coordinator 报告 Worker 已运行；
 3. 给客户端 Raw QUIC driver、可选 peer driver 注册连接/流/取消回调；
 4. 启动 Raw QUIC driver、抽象 `session.Acceptor`（当前为 WSS）和 peer driver；
-5. 预解析已登记后端路由，启动统一维护 timer；
+5. `Router.start` 异步解析并连接已登记路由，启动统一维护计时器。此时客户端监听已开启，首个可用副本可能仍在握手。
 6. 阻塞运行本 Worker 独占的 `xev.Loop`。
 
 ## 4. 客户端连接建立
@@ -112,9 +104,9 @@ UDP packet
  -> reactor.ServerDriver.routeInbound
  -> local Endpoint / local Worker handoff / cross-node forward
  -> picoquic handshake complete
- -> GatewayWorker.handleNewConnection
+ -> bindings.handleNewConnection
  -> quic.session.init(cnx)
- -> GatewayWorker.acceptClientSession
+ -> DataPlane.acceptClientSession
 ```
 
 `quic.session` 是 picoquic 到 `TransportSession.VTable` 的唯一客户端适配器。原生 cnx
@@ -127,13 +119,13 @@ UDP packet
 TCP accept
  -> BoringSSL handshake / SNI
  -> HTTP WebSocket Upgrade / Origin + Host-SNI validation
- -> WSS Connection creates TransportSession
- -> session.Handler.accept
- -> GatewayWorker.acceptClientSession
+ -> wss.transport creates TransportSession
+ -> session.Handler.accept -> bindings.acceptTransportSession
+ -> DataPlane.acceptClientSession
 ```
 
 WebSocket 二进制消息先由 RFC 6455 parser 重组，再由 WSS envelope 还原成 logical stream
-事件。WSS Listener 拥有 TCP、TLS 和有界输出队列；Worker 只借用会话能力。Listener
+事件。单个 WSS Connection 持有 TCP、TLS 和有界输出队列；Worker 只借用会话能力。Listener
 结束连接时先回调 `Handler.closed` 使 `SessionHandle` 失效，再回收实现对象。
 
 ### 4.3 统一准入
@@ -142,8 +134,8 @@ WebSocket 二进制消息先由 RFC 6455 parser 重组，再由 WSS envelope 还
 
 1. Coordinator 已 draining 时拒绝；
 2. 用握手 SNI 从 `realm.Table` 解析 realm 及其控制路由与认证策略，客户端帧不能修改；
-3. ConnectionManager 检查全局槽位和 realm 公平配额；
-4. 从空闲链表取得槽位、递增 generation，写入 `ConnectionContext`；
+3. ConnectionManager 检查本 Worker 的空闲槽位、回调键唯一性和 realm 公平配额；
+4. 分配带 generation 的槽位，写入 `ConnectionContext` 和已解析的认证策略；
 5. 返回稳定的 `SessionHandle`。
 
 这里只完成传输连接准入，不等于业务认证成功。
@@ -151,13 +143,15 @@ WebSocket 二进制消息先由 RFC 6455 parser 重组，再由 WSS envelope 还
 ## 5. 客户端上行 Exchange
 
 Raw QUIC stream callback 与 WSS STREAM record 都进入
-`ingress.handleSessionData(worker, handle, stream_id, bytes, fin)`：
+`ingress.handleSessionData(plane, handle, stream_id, bytes, fin)`：
 
 1. generation 校验，迟到事件无法命中已复用槽位；
 2. 校验 stream 方向。客户端只能在 client-initiated bidi stream 发起请求；
-3. `framing.drainFrames` 就地扫描完整帧，只有跨 callback 的残帧才进入 spill；
+3. `ingress/buffers.zig` 调用 `framing.drainFrames`，就地扫描完整帧。仅跨回调的残帧需要保存。
 4. 首帧必须是 OPEN；同一 exchange 后续只能是 DATA，目的地在 OPEN 后冻结；
 5. 按 `dest_kind` 进入对应分支。
+
+三类上限作用在不同位置。QUIC 的双向流额度由传输层协商。`Buffers.max_partial_frames` 对每条接入连接限制 128 条同时保留的残帧，包括 OPEN 还未完整的流。`dispatch.max_inbound_exchanges_per_connection` 限制 64 个已接纳的上行交换。超过残帧额度时只停止受影响的流。Worker 的后端在途配额和接收槽位另行计算。
 
 ### 5.1 `.gateway`
 
@@ -165,24 +159,20 @@ Raw QUIC stream callback 与 WSS STREAM record 都进入
 控制交换当前必须一次性完成，不创建后端流。认证是例外：请求 body 原样委托到当前连接所属 realm 的认证
 route，`PendingAuth` 记录客户端会话与响应策略。
 
-认证响应完成后，`auth.completeAuth` 才会：
+`auth.delegateAuth` 在凭据前加上网关的 `AuthContext{realm, conn_token}`。每次认证只允许一个带 eof 的响应 OPEN，最多缓冲 65,543 字节。超过声明长度会立即结束该次认证并归还配额。完整帧仍需等后端 FIN。收到后，`auth.completeAuth` 校验 grant 并执行以下步骤。
 
-- 解析网关拥有的固定 grant 前缀；
-- 设置 `authenticated`、`dest_id`、TTL 与 `ConnToken`；
-- 建立 `(realm, dest_id)` 索引；
-- 发布 session online；
-- 必要时按 placement 返回 redirect。
+1. 拿到 `dest_id` 后按放置策略决定是否重定向。需要重定向时不会先建立本地在线索引。
+2. 同一连接切换身份时，`lifecycle.revokeAdmission` 清理旧身份、群成员和关联临时通道。同一身份续期保留原有关系。
+3. 写入认证状态和到期时间，绑定 `(realm, dest_id)`，在新准入时发布 online。
+4. 允许回写时，沿原客户端流返回成功或失败帧。
 
 ### 5.2 `.service`
 
-1. 检查业务认证、每连接 exchange 上限和 Worker/realm inflight 上限；
-2. 用 `ScopedRoute(realm, group, route_key)` 查询 `TransportRegistry`；热加载的新声明在首次
-   使用时由 `DirectFactory` 就地创建并登记，登记失败会回滚最后一个工厂槽位；
-3. DirectTransport 选可用 endpoint，打开一条后端 client-initiated bidi stream；
-4. `response_mode=required` 时登记“后端复合 stream key → 客户端 SessionHandle/stream”；
-   `none` 只登记 discard 路由，用于消费和回收后端意外响应；
-5. 原样发送完整 Lyune 帧。OPEN 不带 eof 时把后端 stream 写入客户端 exchange 状态，
-   后续 DATA 沿同一后端 stream 追加；eof 才发送 FIN。
+1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.find`。新声明首次命中时由 `DirectFactory` 创建并登记，登记失败回滚工厂槽位。
+2. `inflight.reserveRoute` 检查本 Worker 和 realm 的容量。`sendStream` 选择可用副本，打开后端双向流并写入完整 OPEN。启动、重连或新增路由时若没有任何可用副本，本次调用明确失败，不排队等待。
+3. 以 `(transport id, 后端流句柄)` 登记回程。`required` 记下客户端会话和流号。`none` 或已收到 STOP 的响应方向记为 `discard`。登记失败会取消已经打开的后端流。
+4. 非终帧在 `InboundExchange` 保存原绑定。`service.append` 通过 `Router.boundTransport` 核对作用域和传输实例，DATA 不能另选副本。最后一帧带 eof，后端发送方向随之 FIN。
+5. `none` 在上行完整接纳后向客户端发送空 FIN。业务处理结果不随空 FIN 返回。路由、认证或容量错误仍可通过 `gateway_error` 或流终止通知客户端。
 
 客户端不能在上行请求 `.peer` 或 `.multicast`；这两类下行能力只授予可信后端/peer link。
 
@@ -191,19 +181,19 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 每个 Worker 的 `BackendPool` 按 TLS 身份、ALPN、超时和拥塞算法复用 `AsyncClient`，每组拥有独立 picoquic context/socket。所有组共用一份有界接收槽位 arena。每个 DirectTransport 仍拥有自己的 endpoint 连接状态与队列，
 不会共享 RouteId 语义。
 
-后端 callback 先由 BackendPool 按 cnx 索引交回所属 BackendConn；数据被放进该连接的
-有界队列。Worker 的维护 timer 调用 `drainBackendResponses`，再遍历 registry 取事件：
+`BackendPool` 按 QUIC 连接索引转给 `Replica`，回调数据先放入该副本的有界队列。`GatewayWorker.backendPollCallback` 调用 [responses.poll](../src/worker/responses.zig)。遍历开始时固定路由数，每次按值取得当前条目。处理事件时按需注册的路由从下一轮开始可见。
 
-```text
-TransportRecv
-  -> 命中 PendingAuth        -> auth.collectAuthResponse
-  -> 命中 client inflight    -> writeClientResponse / finish mapping
-  -> 两者都未命中且 peer-init -> egress.handlePush
-  -> reset/stop/connection failure -> 精确失败或清理对应状态
-```
+| `responses.drain` 中的判定顺序 | 处理 |
+| --- | --- |
+| 非数据事件 | `handleControl` 处理 STOP、RESET 等方向性终止 |
+| 数据命中 `PendingAuth` | `auth.collectAuthResponse` 累积到完整响应再判定 |
+| 数据命中 `Route` | `forwardResponse` 向客户端写回或消费 discard 响应 |
+| 无映射且为后端主动流 | `egress.handlePush` 解析下行目的地 |
+| 其他数据 | 记录孤立响应，不转为推送 |
 
-required 响应通过客户端 `TransportSession.write` 写回并在 FIN 时删除映射；none 响应只消费
-不写回。映射按活动时间续期，正常 FIN、客户端关闭和 deadline 三条路径都能回收。
+每个借来的 `TransportRecv` 在离开分支时归还一次。副本故障先交付已入队的数据，再按 `failureSelector` 处理该副本、该连接代次的剩余交换。其他副本不受影响。
+
+请求和响应分别结束。后端提前返回 FIN 后，客户端仍可继续上传。只有两个方向都结束，或明确取消、连接关闭、超时、故障时，回程项才可回收。批量清理通过 `inflight.Tables.takeRoutes` 和 `takeAuths` 先摘除再处理回调，配额统一由表维护。
 
 ## 7. 后端主动推送与控制
 
@@ -214,6 +204,8 @@ required 响应通过客户端 `TransportSession.write` 写回并在 FIN 时删�
 3. `.peer` 按 `(realm, dest_id)` 投递，`.multicast` 按 `(realm, group_id)` 投递；
 4. `.gateway` 只允许后端白名单控制：kick、join_group、leave_group；
 5. `.service` 在下行无语义，拒绝。
+
+`delivery/control.zig` 解码 `kick_off` 的连接令牌列表。首个 Worker 负责必要的转交，收到交接的 Worker 仅处理本地令牌，避免再次把整批令牌转发出去。
 
 一次性推送直接扇出完整帧；流式推送在 OPEN 时冻结目标会话集合，给每个本地目标调用
 `TransportSession.open`，后续 DATA 沿保存的客户端 stream id 写入。WSS 与 Raw QUIC 在此
@@ -241,8 +233,7 @@ WSS TCP 连接一旦被 reuseport accept 到某个 Worker 就不能迁移。认�
 - 客户端编码违规关闭整条客户端连接；路由不存在、配额满等业务失败只结束该 exchange；
 - 后端单流违规只丢对应推送/响应，不能关闭承载其他用户的整个后端连接，除非底层连接
   已经发生不可恢复故障；
-- `closeClientSession` 的固定顺序是 offline → 结束开放后端流 → 清 inflight →
-  ConnectionManager 摘索引并归还槽位。
+- `bindings.closeClientSession` 先发布 offline，再由 `responses.cancelSession` 终止关联的后端工作，清理流式推送，最后由 `ConnectionManager.removeSession` 摘索引并归还槽位。
 
 ## 10. 周期维护与停机
 
@@ -253,14 +244,9 @@ Worker 的统一 timer 负责：WSS handshake 超时和延迟销毁、后端响�
 广播 left 并进入 draining，所有接入器停止接新连接，存量连接在 deadline 前自然结束；
 连接清空或超时后才 `event_loop.stop()`。这保证状态总在其所有者线程内销毁。
 
-## 11. 演化约束
+## 11. 沿代码做回归
 
-- 新客户端 binding 依赖 `session/` 并实现 `TransportSession.VTable`/`Handler`，由 `app`
-  装配；不能把具体 listener 类型重新放进 Worker。
-- 新后端传输实现 `BackendTransport` 并注册到 Registry；客户端帧不携带部署路径。
-- `worker.zig` 虽然仍较大，但它是单一 Worker 状态所有者，当前拆分已按 ingress、egress、
-  auth、lifecycle、inflight、connection 的状态边界进行。继续按行数机械拆结构体会制造
-  反向引用；只有出现新的独立状态所有者时才新增组件。
-- `status.md` 已列的认证响应上限、UDP 有界发送、端到端背压、membership 发布证明和
-  热加载事务化先作为待审计风险保留。当前优先完成 [源码逐行审计](code_audit.md)，
-  形成证据和排序后再决定实现，不应混入纯目录重排。
+- 新客户端传输实现 `session/` 的会话能力，在 `app` 装配。已有客户端的业务处理共用数据面。
+- 新后端传输实现 `BackendTransport` 并向注册表登记，客户端帧无需携带部署路径。
+- 先在 `src/worker/tests/` 复现状态迁移，再运行 `./validation/run-core-tests.sh` 验证真实后端和流的两个方向。涉及 UI 或多传输推送时，运行 [IM 验证](validation.md)。
+- 组件入口和导入方向由 `node validation/check-architecture.mjs` 检查。剩余风险与审计顺序见 [当前状态](status.md) 和 [源码审计](code_audit.md)。

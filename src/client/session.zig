@@ -1,23 +1,19 @@
-//! 客户端可靠交换。每条流独立组装，到 FIN 后交付完整业务消息。
+//! Transport-independent exchange assembly. A completed message is copied
+//! into the event queue before releasing its stream buffer.
 const std = @import("std");
-const frame = @import("../protocol/frame.zig");
-const codec = @import("../protocol/codec.zig");
-const body = @import("../protocol/body.zig");
+const StreamType = @import("../session/mod.zig").StreamType;
+const frame = @import("../protocol/mod.zig").frame;
+const codec = @import("../protocol/mod.zig").codec;
+const body = @import("../protocol/mod.zig").body;
 
 pub const max_streams = 64;
 pub const max_exchange_bytes = 256 * 1024;
 
-pub const Kind = enum(u32) { response = 1, push, rejected, reset, wire, accepted, ephemeral };
-pub const Message = struct {
-    kind: Kind,
-    id: u64,
-    dest: frame.DestKind = .gateway,
-    route: frame.RouteId = .{},
-    dest_id: u64 = 0,
-    ttl: u32 = 0,
-    code: u64 = 0,
-    data: []const u8 = &.{},
-};
+const Queue = @import("events.zig").Queue;
+const Message = @import("events.zig").Message;
+
+pub const Action = enum { none, finish_push };
+const State = union(enum) { connecting, ready, failed: anyerror };
 
 const Stream = struct {
     mode: frame.ResponseMode,
@@ -27,18 +23,33 @@ const Stream = struct {
 
 pub const Session = struct {
     allocator: std.mem.Allocator,
+    events: Queue = .{},
+    state: State = .connecting,
     streams: std.AutoHashMapUnmanaged(u64, Stream) = .empty,
     next_id: u64 = 0,
 
     pub fn deinit(self: *Session) void {
+        self.events.deinit(self.allocator);
         var it = self.streams.valueIterator();
         while (it.next()) |s| s.bytes.deinit(self.allocator);
         self.streams.deinit(self.allocator);
     }
 
+    pub fn fail(self: *Session, err: anyerror) void {
+        if (self.state != .failed) self.state = .{ .failed = err };
+    }
+
+    pub fn ready(self: *const Session) !bool {
+        return switch (self.state) {
+            .connecting => false,
+            .ready => true,
+            .failed => |err| err,
+        };
+    }
+
     pub fn begin(self: *Session, mode: frame.ResponseMode) !u64 {
         const id = self.next_id;
-        if (id >= 1 << 62) return error.StreamIdExhausted;
+        if (id >= StreamType.limit) return error.StreamIdExhausted;
         _ = try self.add(id, mode);
         self.next_id += 4;
         return id;
@@ -57,33 +68,49 @@ pub const Session = struct {
         return true;
     }
 
-    // Callback 使用的消息只在 receive 调用期间有效。FIN 与带 EOF 的帧可以分两次到。
-    pub fn receive(self: *Session, id: u64, data: []const u8, fin: bool, sink: anytype) !void {
-        if (id >= 1 << 62 or id & 3 > 1) return error.InvalidStreamId;
+    // STOP only closes the local write direction. The peer may still
+    // complete a response, including an authentication rejection.
+    pub fn stop(self: *Session, id: u64) void {
+        if (self.streams.getPtr(id)) |stream| stream.stopped = true;
+    }
+
+    pub fn reset(self: *Session, id: u64, code: u64) !void {
+        if (self.remove(id) and id & 3 == 0)
+            try self.events.push(self.allocator, .{ .kind = .reset, .id = id, .code = code });
+    }
+
+    fn validateStreamId(id: u64) !void {
+        if (!StreamType.validBidi(id)) return error.InvalidStreamId;
+    }
+
+    /// A frame carrying EOF and the transport FIN can arrive separately.
+    pub fn receive(self: *Session, id: u64, data: []const u8, fin: bool) !Action {
+        try validateStreamId(id);
         const push = id & 3 == 1;
         const s = self.streams.getPtr(id) orelse blk: {
             if (!push) {
-                if (id < self.next_id) return; // 已主动取消的请求可能仍有在途字节。
+                if (id < self.next_id) return .none; // Late bytes after cancellation.
                 return error.UnknownStream;
             }
             break :blk try self.add(id, .none);
         };
         if (data.len > max_exchange_bytes - s.bytes.items.len) return error.ExchangeTooLarge;
         try s.bytes.appendSlice(self.allocator, data);
-        if (!fin) return;
+        if (!fin) return .none;
         defer _ = self.remove(id);
 
         if (!push and s.mode == .none and s.bytes.items.len == 0) {
-            return sink.deliver(.{ .kind = .accepted, .id = id });
+            try self.events.push(self.allocator, .{ .kind = .accepted, .id = id });
+            return .none;
         }
         const message = try decode(id, s.bytes.items, push);
         if (!push and s.mode == .none and message.kind != .rejected) return error.UnexpectedResponse;
-        try sink.deliver(message);
-        if (push and !s.stopped) try sink.finishPush(id);
+        try self.events.push(self.allocator, message);
+        return if (push and !s.stopped) .finish_push else .none;
     }
 };
 
-// FrameScanner 校验帧边界。把 OPEN 和后续 DATA 的 body 原地拼接，省去一份重组缓冲。
+// FrameScanner checks boundaries while OPEN and DATA bodies are compacted in place.
 fn decode(id: u64, bytes: []u8, push: bool) !Message {
     var scanner = codec.FrameScanner{ .data = bytes };
     const first = try scanner.next() orelse return error.MissingOpen;

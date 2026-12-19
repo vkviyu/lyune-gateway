@@ -204,7 +204,8 @@ pub const AsyncClient = struct {
     // 内部处理逻辑 (与 Server Worker 高度一致)
     // =========================================================================
 
-    fn handleUdpRecv(ctx: *anyopaque, data: []const u8, from: net.Address, ts: u64) void {
+    fn handleUdpRecv(ctx: *anyopaque, data: []const u8, from: net.Address) void {
+        const ts = quic.c.currentTime();
         const self = castSelf(ctx);
         self.endpoint.handleIncomingPacket(data, from, self.io_loop.getLocalAddr(), ts);
         self.processQuicEvents();

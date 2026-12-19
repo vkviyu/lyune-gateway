@@ -5,6 +5,7 @@
 | 包 | 职责 |
 | --- | --- |
 | `sdk/protocol` | 使用标准库读写 OPEN/DATA，定义控制码和认证、生命周期、推送目标等协议前缀。 |
+| `sdk/internal/sequence` | 只在 SDK 内部使用。客户端和后端复用同一套 OPEN 首帧与 DATA 续帧读取检查。 |
 | `sdk/client` | 建立客户端会话，处理认证、交换、推送与流半关闭。 |
 | `sdk/backend` | 接受网关连接，为每个交换提供独立的请求读取、响应写入和停止上传能力。 |
 | `reactor` | 将认证、业务路由、流式处理和生命周期事件分派给调用方注册的函数。 |
@@ -15,6 +16,14 @@
 Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/DATA 字节样本，便于发现帧布局漂移。[协议样本](../validation/sdk/protocol/testdata/service-stream.bin)
 
 本地工作区使用 `validation/go.work` 同时开发四个模块。常规服务只引用 reactor 或 sdk/backend，SQLite 驱动属于示例模块。
+
+## 协议与处理器边界
+
+- [frame.go](../validation/sdk/protocol/frame.go) 构造并验证帧，保留位错误在构造时返回。`codec.go` 负责读写。`body.go` 与 `targets.go` 维护准入、生命周期和目标列表等前缀。
+- [客户端](../validation/sdk/client) 的 `dial.go` 配置连接，`control.go` 处理认证和 Ping，`request.go` 选择请求接口，`stream.go` 处理上传、取消、超时和响应，`push.go` 读取网关主动流。客户端 context 被取消时，在阻塞的读写上也会生效。
+- [后端](../validation/sdk/backend) 的 `server.go` 负责监听与连接寿命。`exchange.go` 独立维护请求与响应状态。`handler.go` 在处理器返回时收尾。要求响应却未发送首帧时，SDK 返回通用错误。已发送部分响应后失败时，仅重置该流。
+- [Peer.Push](../validation/sdk/backend/peer.go) 将 `[]uint64` 的目标列表和业务字节组成 `.peer` 单帧推送。调用成功表示写入网关连接。业务需要送达确认时应单独定义确认机制。
+- [可嵌入 Reactor](../validation/reactor) 的 `reactor.go` 注册并分派路由，`control.go` 处理认证与生命周期。该模块不依赖 SQLite 或 IM 示例。
 
 ## 接入业务服务
 
@@ -63,4 +72,6 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 go -C validation test ./sdk/... ./client-agent/... ./reactor/... ./reactor/examples/im-sqlite/...
 ```
 
-在其他本地 Go 项目复用时，把业务模块与本仓库的 `validation/reactor`、`validation/sdk` 加入同一个 Go workspace，或在业务项目的 `go.mod` 中为需要的本地模块配置 `replace`。示例的 `go.mod` 展示了独立构建用的相对路径。认证、存储和群组逻辑可分别在 [IM 处理器](../validation/reactor/examples/im-sqlite/im/service.go) 和 [SQLite 实现](../validation/reactor/examples/im-sqlite/im/store.go) 中查阅。
+在其他本地 Go 项目复用时，把业务模块与本仓库的 `validation/reactor`、`validation/sdk` 加入同一个 Go workspace，或在业务项目的 `go.mod` 中为需要的本地模块配置 `replace`。示例的 `go.mod` 展示了独立构建用的相对路径。[示例注册入口](../validation/reactor/examples/im-sqlite/im/service.go) 只组装应用处理器。认证和账户见 `auth.go` 与 `accounts.go`，命令分派见 `commands.go`，群权限、历史、在线租约和推送分别见 `groups.go`、`messages.go`、`presence.go` 和 [delivery.go](../validation/reactor/examples/im-sqlite/im/delivery.go)。`store.go` 负责 SQLite 连接与表结构。
+
+只验证一个模块时可使用 `GOWORK=off go -C validation/sdk test -race -mod=readonly ./...`。需要穿过真实网关验证半关闭时，使用根目录的 `./validation/run-core-tests.sh`。

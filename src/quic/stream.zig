@@ -133,27 +133,7 @@ pub const Stream = struct {
     }
 };
 
-/// Stream 类型
-pub const StreamType = enum {
-    /// 客户端发起的双向流
-    client_bidi,
-    /// 服务端发起的双向流
-    server_bidi,
-    /// 客户端发起的单向流
-    client_uni,
-    /// 服务端发起的单向流
-    server_uni,
-
-    pub fn fromStreamId(stream_id: u64) StreamType {
-        const type_bits: u2 = @truncate(stream_id);
-        return switch (type_bits) {
-            0b00 => .client_bidi,
-            0b01 => .server_bidi,
-            0b10 => .client_uni,
-            0b11 => .server_uni,
-        };
-    }
-};
+pub const StreamType = @import("../session/mod.zig").StreamType;
 
 /// Stream 事件
 pub const StreamEvent = union(enum) {

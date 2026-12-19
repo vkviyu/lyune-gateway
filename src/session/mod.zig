@@ -15,6 +15,7 @@ pub const binding = @import("binding.zig");
 
 pub const SessionHandle = handle.SessionHandle;
 pub const TransportSession = transport.TransportSession;
+pub const StreamType = @import("stream.zig").StreamType;
 pub const StreamControl = binding.StreamControl;
 pub const Handler = binding.Handler;
 pub const Acceptor = binding.Acceptor;

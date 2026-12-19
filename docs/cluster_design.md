@@ -131,7 +131,7 @@ pub const Table = struct {
 };
 ```
 
-成员事件监听通过 `Swim.setListener()` 注册，并在单一协议线程内同步调用。`lookup` 的实现约束是每个迷路包一次且读侧零争用：成员表按 node_id 直接索引固定容量槽位（实际按 `max_nodes` 分配），每槽使用 seqlock；gossip 线程单写，数据面线程无锁读取。
+成员事件监听通过 `Swim.setListener()` 注册，在单一协议线程内同步调用。[Table](../src/control/membership/table.zig) 按 `node_id` 直接索引固定容量槽位。SWIM 线程是唯一写者，`get` 与 `iterator` 仅供它使用。数据面用 `lookup` 并发读取，版本号 0 表示未使用，奇数表示更新中。各载荷字和版本号都以原子操作读写。只有前后两次读到同一个非零偶数版本，读者才用本地副本重建地址和状态。`snapshot` 逐槽读取，不保证所有节点来自同一时刻。
 
 ### 5.2 协议核心（SWIM 2002 论文状态机）
 
@@ -144,7 +144,7 @@ pub const Table = struct {
 
 **反驳机制（incarnation）**：节点收到关于自己的 `suspect`/`dead` 消息时，递增自身 incarnation
 并广播 `alive`。任何成员消息的新旧比较规则：incarnation 高者胜；同 incarnation 时
-`dead > suspect > alive`。这是 SWIM 正确性的核心不变量，模拟测试重点覆盖（§8）。
+`left > dead > suspect > alive`。主动离开优先于同一代次的超时判死。新的 suspect 代次独立计算超时和确认来源，同一来源不能重复缩短超时。实现见 [events.zig](../src/control/membership/events.zig) 和 [状态机测试](../src/control/membership/swim_test.zig)。
 
 **信息传播（piggyback gossip）**：成员变更事件不单独发包，搭载在 ping/ack 消息尾部，
 每条事件最多重传 `retransmit_mult × log(N)` 次。消息编码复用 `protocol/codec.zig` 的风格，

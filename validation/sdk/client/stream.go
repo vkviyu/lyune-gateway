@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/sequence"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
@@ -46,28 +47,94 @@ func FinishUpload(stream RequestStream) error {
 	return err
 }
 
+// runExchange owns the stream for one upload and its response. The caller
+// chooses how to consume the response. A remote STOP only ends the upload.
+func runExchange(ctx context.Context, stream RequestStream, request *protocol.Frame, read func() error) error {
+	if err := ctx.Err(); err != nil {
+		abort(stream)
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	if err := stream.SetDeadline(deadline); err != nil {
+		abort(stream)
+		return fmt.Errorf("set stream deadline: %w", err)
+	}
+
+	// A deadline alone cannot wake a read when the caller cancels early.
+	// Join the callback before returning ownership to the caller.
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		abort(stream)
+		close(done)
+	})
+	err := upload(stream, request)
+	uploadFailed := err != nil
+	if err == nil {
+		err = read()
+	}
+	if !stop() {
+		<-done
+		return ctx.Err()
+	}
+	// Only one path owns cancellation. Never race a second reset against
+	// the context callback, or send a STOP for a valid gateway rejection.
+	if uploadFailed {
+		abort(stream)
+	} else if isInvalidResponse(err) {
+		stream.CancelRead(1)
+	}
+	return err
+}
+
+func abort(stream RequestStream) {
+	stream.CancelRead(1)
+	stream.CancelWrite(1)
+}
+
+func upload(stream RequestStream, request *protocol.Frame) error {
+	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
+		return fmt.Errorf("write request: %w", err)
+	}
+	if err := FinishUpload(stream); err != nil {
+		return fmt.Errorf("finish request: %w", err)
+	}
+	return nil
+}
+
+var (
+	errMissingEOF         = errors.New("one-shot response did not carry EOF")
+	errUnexpectedResponse = errors.New("no-response exchange unexpectedly returned an application frame")
+)
+
+func isInvalidResponse(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errMissingEOF) || errors.Is(err, errUnexpectedResponse) ||
+		errors.Is(err, sequence.ErrExpectedOpen) || errors.Is(err, sequence.ErrExpectedData) ||
+		errors.Is(err, protocol.ErrUnknownFrameType) || errors.Is(err, protocol.ErrUnknownDestKind) ||
+		errors.Is(err, protocol.ErrUnknownResponse) || errors.Is(err, protocol.ErrReservedBits) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // ExchangeOnStream sends one request frame and reads one response frame. It applies the
 // context deadline to the stream and uses FinishUpload to close the send side. If the
 // response lacks FlagEOF, it cancels the read side and returns an error.
 func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) (*protocol.Frame, error) {
-	deadline, _ := ctx.Deadline()
-	_ = stream.SetDeadline(deadline)
-	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
-		stream.CancelRead(1)
-		stream.CancelWrite(1)
-		return nil, fmt.Errorf("write request: %w", err)
-	}
-	if err := FinishUpload(stream); err != nil {
-		stream.CancelRead(1)
-		return nil, fmt.Errorf("finish request: %w", err)
-	}
-	response, err := protocol.ReadFrame(stream)
+	var response *protocol.Frame
+	err := runExchange(ctx, stream, request, func() error {
+		first, err := sequence.ReadOpen(stream)
+		if err != nil {
+			return fmt.Errorf("read response: %w", err)
+		}
+		if !first.Header.Flags.IsEOF() {
+			return errMissingEOF
+		}
+		response = first
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
-	if !response.Header.Flags.IsEOF() {
-		stream.CancelRead(1)
-		return nil, errors.New("one-shot response did not carry EOF")
+		return nil, err
 	}
 	return response, nil
 }
@@ -78,72 +145,44 @@ func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protoc
 // It returns the OPEN header and the concatenated body. A remote STOP_SENDING during
 // the write or half-close still allows the response to be read.
 func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *protocol.Frame) (protocol.Header, []byte, error) {
-	deadline, _ := ctx.Deadline()
-	_ = stream.SetDeadline(deadline)
-	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
-		stream.CancelRead(1)
-		stream.CancelWrite(1)
-		return protocol.Header{}, nil, fmt.Errorf("write request: %w", err)
-	}
-	if err := FinishUpload(stream); err != nil {
-		stream.CancelRead(1)
-		return protocol.Header{}, nil, fmt.Errorf("finish request: %w", err)
-	}
-
-	first, err := protocol.ReadFrame(stream)
-	if err != nil {
-		return protocol.Header{}, nil, fmt.Errorf("read response: %w", err)
-	}
-	if first.Header.Type != protocol.FrameOpen {
-		stream.CancelRead(1)
-		return protocol.Header{}, nil, errors.New("response stream did not begin with OPEN")
-	}
-	if first.Header.Flags.IsEOF() {
-		return first.Header, first.Body, nil
-	}
-
-	assembled := append([]byte(nil), first.Body...)
-	for {
-		chunk, err := protocol.ReadFrame(stream)
+	var header protocol.Header
+	var body []byte
+	err := runExchange(ctx, stream, request, func() error {
+		first, err := sequence.ReadOpen(stream)
 		if err != nil {
-			stream.CancelRead(1)
-			return protocol.Header{}, nil, fmt.Errorf("read response continuation: %w", err)
+			return fmt.Errorf("read response: %w", err)
 		}
-		if chunk.Header.Type != protocol.FrameData {
-			stream.CancelRead(1)
-			return protocol.Header{}, nil, errors.New("unexpected non-DATA continuation frame")
+		header, body = first.Header, first.Body
+		for chunk := first; !chunk.Header.Flags.IsEOF(); {
+			chunk, err = sequence.ReadData(stream)
+			if err != nil {
+				return fmt.Errorf("read response continuation: %w", err)
+			}
+			body = append(body, chunk.Body...)
 		}
-		assembled = append(assembled, chunk.Body...)
-		if chunk.Header.Flags.IsEOF() {
-			return first.Header, assembled, nil
-		}
+		return nil
+	})
+	if err != nil {
+		return protocol.Header{}, nil, err
 	}
+	return header, body, nil
 }
 
 // SendNoResponseOnStream sends one ResponseNone request and waits for the gateway's
 // empty FIN. It returns nil on a clean FIN, a *GatewayError for a ControlGatewayError
 // rejection, or an error for an unexpected application response.
 func SendNoResponseOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) error {
-	deadline, _ := ctx.Deadline()
-	_ = stream.SetDeadline(deadline)
-	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
-		stream.CancelRead(1)
-		stream.CancelWrite(1)
-		return fmt.Errorf("write no-response request: %w", err)
-	}
-	if err := FinishUpload(stream); err != nil {
-		stream.CancelRead(1)
-		return fmt.Errorf("finish no-response request: %w", err)
-	}
-	response, err := protocol.ReadFrame(stream)
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("finish no-response exchange: %w", err)
-	}
-	if response.Header.DestKind == protocol.DestGateway && response.Header.RouteKey == protocol.ControlGatewayError {
-		return &GatewayError{Reason: string(response.Body)}
-	}
-	return errors.New("no-response exchange unexpectedly returned an application frame")
+	return runExchange(ctx, stream, request, func() error {
+		response, err := sequence.ReadOpen(stream)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("finish no-response exchange: %w", err)
+		}
+		if response.Header.DestKind == protocol.DestGateway && response.Header.RouteKey == protocol.ControlGatewayError {
+			return &GatewayError{Reason: string(response.Body)}
+		}
+		return errUnexpectedResponse
+	})
 }

@@ -202,7 +202,8 @@ pub const ServerDriver = struct {
     /// libxev 收到 UDP 包后的入口。先判断这个包是否真的属于本 Worker：
     /// 若 CID 指向别的 Worker（内核误分流/NAT rebinding），交给本地包路由器转投；
     /// 否则直接喂给本地 picoquic 协议栈处理。
-    fn handleUdpRecv(ctx: *anyopaque, data: []const u8, from: net.Address, ts: u64) void {
+    fn handleUdpRecv(ctx: *anyopaque, data: []const u8, from: net.Address) void {
+        const ts = quic.c.currentTime();
         const self = castSelf(ctx);
         if (self.routeInbound(data, from, ts)) return;
         // 报文归本 Worker：客户端已能直连本节点，此前的回程路径失效。
@@ -594,7 +595,7 @@ test "l4_lb mode wires response grants and owner routes" {
     // 走完整的收包入口，验证 handleUdpRecv 确实接上了 forgetRoute。
     const local_packet = [_]u8{ 0x40, 1, 2, 3 };
     try std.testing.expect(!driver.routeInbound(&local_packet, client, quic.c.currentTime()));
-    ServerDriver.handleUdpRecv(&driver, &local_packet, client, quic.c.currentTime());
+    ServerDriver.handleUdpRecv(&driver, &local_packet, client);
     try std.testing.expect(tracker.lookupRoute(client, quic.c.currentTime()) == null);
 }
 

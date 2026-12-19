@@ -7,13 +7,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const xev = @import("xev");
+const socket = @import("socket.zig");
 
 const foundation = @import("../foundation/mod.zig");
 const err_handler = foundation.err;
 const net = foundation.net;
 const time = foundation.time;
-const quic = @import("../quic/mod.zig");
-const quic_c = quic.c;
 
 /// 最大数据包大小
 pub const MAX_PACKET_SIZE = 1500;
@@ -38,7 +37,6 @@ pub const RecvCallback = *const fn (
     ctx: *anyopaque,
     data: []const u8,
     from_addr: net.Address,
-    timestamp: u64,
 ) void;
 
 pub const IoLoop = struct {
@@ -89,17 +87,10 @@ pub const IoLoop = struct {
             xev.UDP.initFd(fd)
         else
             xev.UDP.init(local_addr) catch return Error.SocketCreateFailed;
-        if (socket_fd == null) {
-            udp.bind(local_addr) catch {
-                closeUdp(udp);
-                return Error.BindFailed;
-            };
-        }
+        errdefer closeUdp(udp);
+        if (socket_fd == null) udp.bind(local_addr) catch return Error.BindFailed;
 
-        const timer = xev.Timer.init() catch {
-            closeUdp(udp);
-            return Error.TimerInitFailed;
-        };
+        const timer = xev.Timer.init() catch return Error.TimerInitFailed;
         return .{
             .loop = loop,
             .udp = udp,
@@ -110,17 +101,9 @@ pub const IoLoop = struct {
             // 必须回查内核实际绑定的地址：port 传 0 时由内核分配，
             // 接管外部 socket_fd 时配置参数也未必与 fd 实际绑定的地址一致。
             // 该地址会作为本地地址传给 picoquic 参与路径管理，不能是配置里的占位值。
-            .local_addr = resolveBoundAddress(udp.fd, local_addr),
+            .local_addr = socket.localAddress(udp.fd) catch local_addr,
             .allocator = allocator,
         };
-    }
-
-    /// 用 getsockname 回查 socket 真实绑定地址；失败时退回调用方给出的期望地址。
-    fn resolveBoundAddress(fd: std.posix.socket_t, fallback: net.Address) net.Address {
-        var storage: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
-        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-        if (std.c.getsockname(fd, @ptrCast(&storage), &len) != 0) return fallback;
-        return net.fromSockAddrStorage(&storage) catch fallback;
     }
 
     fn closeUdp(udp: xev.UDP) void {
@@ -381,8 +364,7 @@ pub const IoLoop = struct {
         if (len > 0) {
             if (self.recv_callback) |cb| {
                 if (self.callback_ctx) |ctx| {
-                    const timestamp = quic_c.currentTime();
-                    cb(ctx, self.recv_buf[0..len], addr, timestamp);
+                    cb(ctx, self.recv_buf[0..len], addr);
                 }
             }
         }

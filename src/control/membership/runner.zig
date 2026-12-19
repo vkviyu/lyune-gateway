@@ -4,7 +4,8 @@
 //! 它独占协议线程；数据面只通过 Swim.view() 读取成员快照。
 
 const std = @import("std");
-const membership = @import("mod.zig");
+const Params = @import("params.zig").Params;
+const membership = @import("table.zig");
 const codec = @import("codec.zig");
 const swim_mod = @import("swim.zig");
 const transport_mod = @import("transport.zig");
@@ -19,7 +20,7 @@ pub const Config = struct {
     seed: u64,
     secret: []const u8 = &.{},
     previous_secret: []const u8 = &.{},
-    params: membership.Params = .{},
+    params: Params = .{},
     seeds: []const Seed = &.{},
 };
 
@@ -187,7 +188,7 @@ test "runner initializes with seeds and can stop" {
 
 test "two authenticated UDP runners join and propagate left" {
     const secret = "0123456789abcdef";
-    const params: membership.Params = .{
+    const params: Params = .{
         .protocol_period_ms = 50,
         .probe_timeout_ms = 20,
         .sync_interval_ms = 200,

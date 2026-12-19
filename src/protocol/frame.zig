@@ -307,6 +307,16 @@ pub const ControlType = enum(u8) {
     /// （而不是关连接）——它不影响字节流的可信度。
     _,
 
+    /// Response contract for a client-initiated control exchange. A null result
+    /// means that the client cannot initiate this control operation.
+    pub fn clientRequestMode(self: ControlType) ?ResponseMode {
+        return switch (self) {
+            .heartbeat, .ping, .auth_request, .bind_channel, .unbind_channel => .required,
+            .disconnect => .none,
+            else => null,
+        };
+    }
+
     /// 判断是否为心跳类
     pub fn isHeartbeat(self: ControlType) bool {
         const v = @intFromEnum(self);
@@ -428,7 +438,8 @@ pub const FrameHeader = struct {
     ///
     /// 控制交换目前都是一次性的（心跳、认证、断开），所以默认带 `eof`。
     pub fn initControl(ctrl_type: ControlType, body_len: u16) FrameHeader {
-        return initOpen(.gateway, RouteId.init(0, @intFromEnum(ctrl_type)), .required, Flags.last(), body_len);
+        const mode = ctrl_type.clientRequestMode() orelse .none;
+        return initOpen(.gateway, RouteId.init(0, @intFromEnum(ctrl_type)), mode, Flags.last(), body_len);
     }
 
     /// 序列化到缓冲区（大端序），返回写入的字节数。

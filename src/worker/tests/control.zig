@@ -1,0 +1,102 @@
+//! End-to-end control exchanges across the Worker binding and backend tables.
+const std = @import("std");
+const t = std.testing;
+const protocol = @import("../../protocol/mod.zig");
+const frame = protocol.frame;
+const codec = protocol.codec;
+const fixture = @import("fixture.zig");
+const Fixture = @import("exchange.zig").Fixture;
+const StreamKey = @import("../inflight.zig").StreamKey;
+
+fn beginAuth(f: *Fixture, stream: u64) !StreamKey {
+    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    ctx.auth_policy.route = fixture.test_route;
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const request = try encoder.encodeAuthRequest("login");
+    f.handler.streamData(f.session, stream, request, true);
+    const sent = &f.server.sent;
+    const key = StreamKey{ .transport = f.server.transport().id(), .stream = sent.stream };
+    const bytes = sent.bytes[0..sent.len];
+    const forwarded = try codec.parseExactFrame(bytes);
+    try t.expectEqual(frame.ControlType.auth_request, forwarded.header.controlType().?);
+    try t.expectEqual(frame.ResponseMode.required, forwarded.header.response_mode);
+    try t.expectEqualStrings("login", forwarded.body[protocol.body.AuthContext.SIZE..]);
+    try sent.expect(.open, key.stream, bytes, true);
+    try t.expect(f.worker.inflight.hasAuth(key));
+    return key;
+}
+
+test "oversized authentication response without FIN retires only its own exchange" {
+    var f = Fixture{};
+    try f.init();
+    defer f.deinit();
+    const bad = try beginAuth(&f, 0);
+    const sibling = try beginAuth(&f, 4);
+    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+
+    var buf: [frame.MAX_FRAME_SIZE]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const body = try t.allocator.alloc(u8, frame.MAX_BODY_SIZE);
+    defer t.allocator.free(body);
+    @memset(body, 'x');
+    const grant: protocol.body.AuthGrant = .{ .dest_id = 32, .ttl_seconds = 500 };
+    try grant.encode(body);
+    const bytes = try encoder.encodeAuthSuccess(body);
+    try f.deliver(bad, .data, bytes, false);
+    try f.client.quiet();
+    try t.expect(!ctx.authenticated);
+    try f.deliver(bad, .data, "x", false);
+    try t.expect(!f.worker.inflight.hasAuth(bad));
+    try t.expect(f.worker.inflight.hasAuth(sibling));
+    try t.expectEqual(1, f.worker.inflight.auth_quota.count(fixture.test_realm));
+    try f.server.sent.expect(.invalidate, bad.stream, "", false);
+    try t.expect(!ctx.authenticated);
+    var failure: [128]u8 = undefined;
+    var reply = codec.FrameEncoder.init(&failure);
+    try f.client.expect(.write, 0, try reply.encodeAuthFailure("invalid auth service response"), true);
+
+    // The largest legal frame still works, even with a split header and an empty FIN.
+    try f.deliver(sibling, .data, bytes[0..2], false);
+    try f.deliver(sibling, .data, bytes[2..], false);
+    try f.client.quiet();
+    try f.deliver(sibling, .data, "", true);
+    try f.client.expect(.write, 4, bytes, true);
+    try t.expect(ctx.authenticated);
+    try t.expectEqual(32, ctx.dest_id);
+    try t.expectEqual(0, f.worker.inflight.authCount());
+    try t.expectEqual(0, f.worker.inflight.auth_quota.count(fixture.test_realm));
+}
+
+test "a trailing byte before FIN rejects authentication even when the caller stopped reading" {
+    var f = Fixture{};
+    try f.init();
+    defer f.deinit();
+    const key = try beginAuth(&f, 0);
+    f.handler.control(f.session, 0, .stop);
+    try f.client.expect(.reset, 0, "", false);
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const reply = try encoder.encodeAuthFailure("wrong");
+    try f.deliver(key, .data, reply, false);
+    try t.expect(f.worker.inflight.hasAuth(key));
+    try f.deliver(key, .data, "x", false);
+    try f.client.quiet();
+    try f.server.sent.expect(.invalidate, key.stream, "", false);
+    try t.expectEqual(0, f.worker.inflight.authCount());
+}
+
+test "a legal full-size ping has a full-size pong and does not touch the backend" {
+    var f = Fixture{};
+    try f.init();
+    defer f.deinit();
+    const payload = try t.allocator.alloc(u8, frame.MAX_BODY_SIZE);
+    defer t.allocator.free(payload);
+    @memset(payload, 'p');
+    var buf: [frame.MAX_FRAME_SIZE]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const request = try encoder.encodePing(payload);
+    f.handler.streamData(f.session, 0, request, true);
+    try f.client.expect(.write, 0, try encoder.encodePong(payload), true);
+    try f.server.sent.quiet();
+}

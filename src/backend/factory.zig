@@ -43,7 +43,6 @@ pub const Error = error{
 
 pub const DirectFactory = struct {
     allocator: std.mem.Allocator,
-    event_loop: *xev.Loop,
     resolver: foundation.resolver.Resolver,
     /// 每 Worker 一份的共享传输设施；**借用**，销毁顺序上它必须晚于本工厂。
     pool: *pool_mod.BackendPool,
@@ -54,7 +53,6 @@ pub const DirectFactory = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        event_loop: *xev.Loop,
         resolver: foundation.resolver.Resolver,
         pool: *pool_mod.BackendPool,
         capacity: usize,
@@ -62,7 +60,6 @@ pub const DirectFactory = struct {
         const slots = try allocator.alloc(DirectTransport, capacity);
         return .{
             .allocator = allocator,
-            .event_loop = event_loop,
             .resolver = resolver,
             .pool = pool,
             .slots = slots,
@@ -90,11 +87,10 @@ pub const DirectFactory = struct {
         slot.* = DirectTransport.init(
             self.allocator,
             entry.config,
-            self.event_loop,
             self.resolver,
             entry.route.realm,
             self.pool,
-        ) catch return Error.OutOfMemory;
+        );
         self.live += 1;
         return slot;
     }
@@ -102,7 +98,7 @@ pub const DirectFactory = struct {
     /// 回滚刚刚创建、但没能登记进路由注册表的实例。
     ///
     /// 只允许回滚最后一个槽位：更早的实例地址可能已经存进注册表，移动或销毁它都会
-    /// 留下悬空指针。`GatewayWorker.findTransport` 在 create 后立即 register，失败时正好
+    /// 留下悬空指针。`DirectRoutes.install` 在 create 后立即 register，失败时正好
     /// 满足这个约束；回滚后同一路由下一次请求仍可重试，不会慢慢吃光工厂容量。
     pub fn discardLast(self: *DirectFactory, instance: *DirectTransport) void {
         std.debug.assert(self.live > 0);
@@ -116,33 +112,7 @@ pub const DirectFactory = struct {
 // 测试
 // ============================================================================
 
-const StaticResolver = struct {
-    address: foundation.net.Address,
-
-    pub fn resolve(
-        self: *StaticResolver,
-        host: []const u8,
-        port: u16,
-        callback: foundation.resolver.ResolveCallback,
-        ctx: ?*anyopaque,
-    ) foundation.resolver.ResolveError!foundation.resolver.ResolveHandle {
-        _ = host;
-        const addr = switch (self.address) {
-            .ip4 => |ip4| foundation.net.initIp4(ip4.bytes, port),
-            .ip6 => |ip6| foundation.net.initIp6(ip6.bytes, port),
-        };
-        callback(ctx, .{ .address = addr });
-        return .{ .id = 0 };
-    }
-
-    pub fn cancel(_: *StaticResolver, _: foundation.resolver.ResolveHandle) void {}
-
-    pub fn deinit(_: *StaticResolver) void {}
-
-    fn asResolver(self: *StaticResolver) foundation.resolver.Resolver {
-        return foundation.resolver.Resolver.init(StaticResolver, self);
-    }
-};
+const StaticResolver = @import("testing.zig").StaticResolver;
 
 test "the factory hands out stable addresses and refuses to grow past capacity" {
     // 地址稳定是硬要求：注册表里存的是指针，槽位数组一旦搬迁，已登记的映射全变野指针。
@@ -156,7 +126,6 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     var static_resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
     var factory = try DirectFactory.init(
         std.testing.allocator,
-        &loop,
         static_resolver.asResolver(),
         &pool,
         2,
@@ -168,8 +137,8 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     const second = try factory.create(.{ .route = registry.ScopedRoute.init(2, 0, 0), .config = .{ .endpoints = &endpoints } });
     try std.testing.expect(first != second);
     // realm 随路由传进实例：它决定这条连接占用的共享接收槽位算在谁头上。
-    try std.testing.expectEqual(@as(u16, 1), first.realm);
-    try std.testing.expectEqual(@as(u16, 2), second.realm);
+    try std.testing.expectEqual(@as(u16, 1), first.context.realm);
+    try std.testing.expectEqual(@as(u16, 2), second.context.realm);
 
     try std.testing.expectError(
         Error.TooManyRoutes,

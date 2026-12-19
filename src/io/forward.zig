@@ -9,6 +9,7 @@ const std = @import("std");
 const handoff = @import("handoff.zig");
 const foundation = @import("../foundation/mod.zig");
 const net = foundation.net;
+const socket = @import("socket.zig");
 
 /// 线路魔数 "LF"（Lyune Forward）。
 pub const magic: u16 = 0x4c46;
@@ -261,20 +262,7 @@ pub const Tunnel = struct {
         if (node_id == 0) return error.InvalidNodeId;
         if (secret.len < min_secret_size) return error.SecretTooShort;
         if (previous_secret.len != 0 and previous_secret.len < min_secret_size) return error.SecretTooShort;
-        const family: c_uint = switch (bind_address) {
-            .ip4 => std.posix.AF.INET,
-            .ip6 => std.posix.AF.INET6,
-        };
-        const fd = std.c.socket(family, std.posix.SOCK.DGRAM, 0);
-        if (fd == -1) return error.SocketCreateFailed;
-        errdefer _ = std.c.close(fd);
-        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
-        if (flags == -1) return error.SocketConfigFailed;
-        const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-        if (std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock) == -1) return error.SocketConfigFailed;
-        if (std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) == -1) return error.SocketConfigFailed;
-        var storage = net.toSockAddrStorage(bind_address);
-        if (std.c.bind(fd, @ptrCast(&storage), net.sockAddrLen(bind_address)) != 0) return error.BindFailed;
+        const fd = try socket.bind(bind_address, .udp);
         var session_id: u64 = 0;
         io.random(std.mem.asBytes(&session_id));
         if (session_id == 0) session_id = 1;
@@ -291,10 +279,7 @@ pub const Tunnel = struct {
 
     /// 返回实际绑定地址；端口配置为 0 时用于取得内核分配端口。
     pub fn localAddress(self: *const Tunnel) !net.Address {
-        var storage: std.posix.sockaddr.storage = undefined;
-        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-        if (std.c.getsockname(self.fd, @ptrCast(&storage), &len) != 0) return error.GetSockNameFailed;
-        return net.fromSockAddrStorage(&storage);
+        return socket.localAddress(self.fd);
     }
 
     /// 停止接收线程并关闭 UDP socket；packet_router 与密钥切片由调用方持有。

@@ -107,6 +107,13 @@ pub const FrameEncoder = struct {
         ctrl_type: ControlType,
         body: []const u8,
     ) frame.FrameError![]const u8 {
+        if (body.len > MAX_BODY_SIZE) return error.BodyTooLarge;
+        return self.write(FrameHeader.initControl(ctrl_type, @intCast(body.len)), body);
+    }
+
+    /// Replies never request a response of their own. Channel acknowledgements
+    /// reuse the request's control code, so the direction must be explicit.
+    pub fn encodeControlReply(self: *FrameEncoder, ctrl_type: ControlType, body: []const u8) frame.FrameError![]const u8 {
         return self.encodeOpen(.gateway, RouteId.init(0, @intFromEnum(ctrl_type)), .none, Flags.last(), body);
     }
 
@@ -430,4 +437,21 @@ test "FrameEncoder refuses a body that does not fit the buffer" {
         error.BufferTooSmall,
         encoder.encodeOpen(.service, RouteId.init(1, 1), .required, .{}, "too long for this buffer"),
     );
+}
+
+test "client control requests and one-way replies agree on response modes" {
+    var buf: [128]u8 = undefined;
+    var encoder = FrameEncoder.init(&buf);
+    for ([_]ControlType{ .heartbeat, .ping, .auth_request, .bind_channel, .unbind_channel }) |ctrl| {
+        const request = try parseExactFrame(try encoder.encodeControlFrame(ctrl, ""));
+        try std.testing.expectEqual(frame.ResponseMode.required, request.header.response_mode);
+        try std.testing.expectEqual(FrameHeader.initControl(ctrl, 0), request.header);
+        const reply = try parseExactFrame(try encoder.encodeControlReply(ctrl, ""));
+        try std.testing.expectEqual(frame.ResponseMode.none, reply.header.response_mode);
+    }
+    for ([_]ControlType{ .pong, .heartbeat_ack, .auth_success, .auth_failure, .disconnect, .redirect }) |ctrl| {
+        const reply = try parseExactFrame(try encoder.encodeControlFrame(ctrl, ""));
+        try std.testing.expectEqual(frame.ResponseMode.none, reply.header.response_mode);
+        try std.testing.expectEqual(FrameHeader.initControl(ctrl, 0), reply.header);
+    }
 }

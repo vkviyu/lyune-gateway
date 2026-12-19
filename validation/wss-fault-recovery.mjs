@@ -7,9 +7,10 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { WssValidationClient } from './wss-smoke.mjs'
+import { WssValidationClient, GatewayError, GatewayReset } from './wss-smoke.mjs'
 
 const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const reactorRoot = path.resolve(gatewayRoot, 'validation/reactor/examples/im-sqlite')
@@ -18,9 +19,9 @@ const reactorBinary = process.env.LYUNE_REACTOR_BINARY || '/private/tmp/lyune-im
 const suffix = crypto.randomBytes(5).toString('hex')
 const username = `wss_fault_${suffix}`
 const password = 'Wss-fault-valid-password-2026'
-const runPrefix = `/private/tmp/lyune-wss-fault-${process.pid}`
-const configPath = `${runPrefix}.json`
-const databasePath = `${runPrefix}.sqlite`
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lyune-wss-fault-'))
+const configPath = path.join(work, 'gateway.json')
+const databasePath = path.join(work, 'im.sqlite')
 
 if (!fs.existsSync(gatewayBinary)) throw new Error(`missing Gateway binary: ${gatewayBinary}`)
 if (!fs.existsSync(reactorBinary)) throw new Error(`missing Reactor binary: ${reactorBinary}; run ./run-im-demo.sh once or set LYUNE_REACTOR_BINARY`)
@@ -32,7 +33,7 @@ for (const key of ['certificate_file', 'private_key_file']) {
 }
 fs.writeFileSync(configPath, JSON.stringify(baseConfig, null, 2))
 
-const reactorConfig = runPrefix + '-reactor.json'
+const reactorConfig = path.join(work, 'reactor.json')
 fs.writeFileSync(reactorConfig, JSON.stringify({
   ...baseConfig.listeners.tls, listen: '127.0.0.1:9443', database_path: databasePath,
   echo_delay: '0s', presence_lease: '45s',
@@ -75,10 +76,13 @@ async function waitForMarker(read, marker, child, timeoutMS = 15000) {
 
 async function waitForExit(child, timeoutMS = 10000) {
   if (child.exitCode !== null || child.signalCode !== null) return
-  await Promise.race([
-    new Promise((resolve) => child.once('exit', resolve)),
-    sleep(timeoutMS).then(() => { throw new Error(`process ${child.pid} did not exit`) }),
-  ])
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("child process did not exit")), timeoutMS)
+    child.once('exit', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
 }
 
 async function stop(child, signal = 'SIGINT', timeoutMS = 10000) {
@@ -142,7 +146,12 @@ try {
     try {
       await activeClient.command(activeSession.token, { type: 'list_groups' })
     } catch (error) {
-      failure = String(error)
+      // An arbitrary decoder error or a client-side timeout does not prove
+      // that the Gateway promptly rejected an unavailable backend.
+      const rejected = error instanceof GatewayError &&
+        ['backend unavailable', 'backend connection failed'].includes(error.message)
+      if (!rejected && !(error instanceof GatewayReset)) throw error
+      failure = error.message
     }
     const failureMS = Date.now() - failureStarted
     const stopToFailureMS = Date.now() - stoppedAt
@@ -210,7 +219,5 @@ try {
   await stop(gateway).catch(() => undefined)
   await stop(reactor).catch(() => undefined)
   for (const child of children) child.kill('SIGKILL')
-  for (const file of [configPath, reactorConfig, databasePath, `${databasePath}-wal`, `${databasePath}-shm`]) {
-    try { fs.rmSync(file) } catch {}
-  }
+  fs.rmSync(work, { recursive: true, force: true })
 }

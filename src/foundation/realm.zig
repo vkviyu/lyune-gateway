@@ -34,9 +34,9 @@ pub const Policy = struct {
     /// true 时未认证连接的数据帧一律拒绝，只放行控制帧。
     required: bool = false,
     /// 认证服务的完整路由键（Group + RouteKey）；null 表示未配置认证服务。
-    route: ?@import("../protocol/frame.zig").RouteId = null,
+    route: ?@import("../protocol/mod.zig").frame.RouteId = null,
     /// 认证后连接级 online/offline 事件的后端路由；null 表示不发布。
-    lifecycle_route: ?@import("../protocol/frame.zig").RouteId = null,
+    lifecycle_route: ?@import("../protocol/mod.zig").frame.RouteId = null,
 };
 
 pub const Error = error{

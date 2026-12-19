@@ -27,7 +27,7 @@
 
 const std = @import("std");
 
-const direct = @import("direct.zig");
+const direct = @import("config.zig");
 const registry = @import("registry.zig");
 
 const ScopedRoute = registry.ScopedRoute;

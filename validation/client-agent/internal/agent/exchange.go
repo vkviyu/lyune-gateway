@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/sdk/client"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
@@ -135,160 +133,6 @@ func RunExchange(parent context.Context, conn *quic.Conn, request ExchangeReques
 		return ExchangeResult{Error: fmt.Sprintf("open stream: %v", err)}
 	}
 	return exchangeOnStream(ctx, stream, request, started)
-}
-
-func exchangeOnStream(ctx context.Context, stream client.RequestStream, request ExchangeRequest, started time.Time) ExchangeResult {
-	deadline, _ := ctx.Deadline()
-	_ = stream.SetDeadline(deadline)
-	result := ExchangeResult{StreamID: uint64(stream.StreamID())}
-	if request.StopResponse {
-		stream.CancelRead(0x102)
-	}
-
-	type readResult struct {
-		frames []ObservedFrame
-		err    error
-	}
-	readDone := make(chan readResult, 1)
-	if !request.StopResponse {
-		go func() {
-			if request.ReadDelayMS > 0 {
-				select {
-				case <-ctx.Done():
-					readDone <- readResult{err: ctx.Err()}
-					return
-				case <-time.After(time.Duration(request.ReadDelayMS) * time.Millisecond):
-				}
-			}
-			var frames []ObservedFrame
-			for {
-				frame, readErr := protocol.ReadFrame(stream)
-				if readErr != nil {
-					if readErr == io.EOF {
-						readErr = nil
-					}
-					readDone <- readResult{frames: frames, err: readErr}
-					return
-				}
-				frames = append(frames, observe(frame, time.Since(started)))
-			}
-		}()
-	}
-
-	dest := protocol.DestService
-	responseMode := protocol.ResponseRequired
-	if request.ResponseMode == "none" {
-		responseMode = protocol.ResponseNone
-	}
-	group := request.Group
-	routeKey := request.RouteKey
-	if request.Kind == "control" {
-		dest = protocol.DestGateway
-		group = 0
-	} else if request.Kind != "" && request.Kind != "service" {
-		stream.CancelRead(1)
-		stream.CancelWrite(1)
-		return ExchangeResult{StreamID: result.StreamID, Error: "kind must be service or control"}
-	}
-
-upload:
-	for index, chunk := range request.Chunks {
-		flags := protocol.Flags(0)
-		if index == len(request.Chunks)-1 {
-			flags |= protocol.FlagEOF
-		}
-		var frame *protocol.Frame
-		var err error
-		if index == 0 {
-			frame, err = protocol.NewOpen(dest, group, routeKey, responseMode, flags, []byte(chunk))
-		} else {
-			frame, err = protocol.NewData(flags, []byte(chunk))
-		}
-		if err != nil {
-			stream.CancelRead(1)
-			stream.CancelWrite(1)
-			return ExchangeResult{StreamID: result.StreamID, Error: fmt.Sprintf("build frame: %v", err)}
-		}
-		if err := protocol.WriteFrame(stream, frame); err != nil {
-			if client.RemoteStreamError(err) {
-				break
-			}
-			stream.CancelRead(1)
-			stream.CancelWrite(1)
-			return ExchangeResult{StreamID: result.StreamID, Error: fmt.Sprintf("write frame: %v", err)}
-		}
-		result.RequestFrames = append(result.RequestFrames, observe(frame, time.Since(started)))
-		if request.ResetInputAfter == index+1 {
-			stream.CancelWrite(0x101)
-			result.RequestFinMS = time.Since(started).Milliseconds()
-			select {
-			case read := <-readDone:
-				result.ResponseFrames = read.frames
-				if read.err == nil {
-					result.Error = "reset input ended with a clean response stream"
-				} else {
-					result.Termination = "reset_input_confirmed"
-				}
-			case <-ctx.Done():
-				stream.CancelRead(1)
-				result.Error = fmt.Sprintf("reset input was not acknowledged: %v", ctx.Err())
-			}
-			result.DurationMS = time.Since(started).Milliseconds()
-			return result
-		}
-		if request.DelayMS > 0 && index != len(request.Chunks)-1 {
-			select {
-			case <-ctx.Done():
-				stream.CancelRead(1)
-				stream.CancelWrite(1)
-				return ExchangeResult{StreamID: result.StreamID, Error: ctx.Err().Error()}
-			case <-time.After(time.Duration(request.DelayMS) * time.Millisecond):
-			case <-stream.Context().Done():
-				if client.RemoteStreamError(context.Cause(stream.Context())) {
-					break upload
-				}
-			}
-		}
-	}
-	result.RequestFinMS = time.Since(started).Milliseconds()
-	if err := client.FinishUpload(stream); err != nil {
-		stream.CancelRead(1)
-		return ExchangeResult{StreamID: result.StreamID, Error: fmt.Sprintf("close request side: %v", err)}
-	}
-	if request.StopResponse {
-		result.Termination = "stop_response_sent"
-		result.DurationMS = time.Since(started).Milliseconds()
-		return result
-	}
-
-	select {
-	case read := <-readDone:
-		result.ResponseFrames = read.frames
-		if read.err != nil {
-			result.Error = fmt.Sprintf("read response: %v", read.err)
-		} else if len(read.frames) == 0 && responseMode == protocol.ResponseRequired {
-			result.Error = "gateway returned an empty response stream"
-		} else if len(read.frames) != 0 && responseMode == protocol.ResponseNone {
-			result.Error = "gateway returned application frames for a no-response exchange"
-		} else {
-			for _, frame := range read.frames {
-				if frame.Type == "OPEN" && frame.DestKind == uint8(protocol.DestGateway) && frame.RouteKey == protocol.ControlGatewayError {
-					result.Error = fmt.Sprintf("gateway error: %s", frame.Body)
-					break
-				}
-			}
-		}
-	case <-ctx.Done():
-		stream.CancelRead(1)
-		select {
-		case read := <-readDone:
-			result.ResponseFrames = read.frames
-		case <-time.After(100 * time.Millisecond):
-		}
-		result.Error = fmt.Sprintf("wait response: %v", ctx.Err())
-	}
-	result.DurationMS = time.Since(started).Milliseconds()
-	return result
 }
 
 func observe(frame *protocol.Frame, elapsed time.Duration) ObservedFrame {

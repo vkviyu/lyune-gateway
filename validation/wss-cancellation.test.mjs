@@ -1,29 +1,13 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
-import ts from "./web-client/node_modules/typescript/lib/typescript.js";
+import { WssConnection } from "./web-client/src/wss/connection.ts";
 import {
   WssValidationClient,
+  GatewayError,
   encodeEnvelope,
   openBytesFrame,
   dataFrame,
 } from "./wss-smoke.mjs";
-
-// Execute the actual browser source after TypeScript erasure, with controlled
-// WebSocket events and timers. No browser or live Gateway is needed.
-const source = await readFile(
-  new URL("./web-client/src/wss_session.ts", import.meta.url),
-  "utf8",
-);
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ESNext,
-  },
-});
-const { WssImSession } = await import(
-  `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
-);
 
 function unmask(bytes) {
   let offset = 2;
@@ -69,9 +53,12 @@ function harness(t, kind) {
       send(bytes) {
         sent.push(Buffer.from(bytes));
       },
-      close() {},
+      close(code) {
+        assert.ok(!code || code === 1000 || (code >= 3000 && code <= 4999));
+        this.readyState = 3;
+      },
     };
-    client = new WssImSession(socket, "wss://test");
+    client = new WssConnection(socket);
     t.after(() => {
       client.close();
       globalThis.window = oldWindow;
@@ -81,6 +68,7 @@ function harness(t, kind) {
       client,
       sent,
       timers,
+      socket,
       begin: (none = false) => ({
         streamID: client.nextClientStreamID,
         result: client.exchange(
@@ -238,7 +226,7 @@ for (const kind of ["browser", "smoke"]) {
     assert.equal(h.sent.length, 1);
     assert.equal(h.sent[0][1], 2);
     assert.equal(h.client.pushes.size, 0);
-    assert.equal(h.client.stoppedPushUploads.size, 0);
+    if (kind === "smoke") assert.equal(h.client.stoppedPushUploads.size, 0);
   });
 
   test(`${kind}: RESET discards partial push state`, (t) => {
@@ -247,7 +235,7 @@ for (const kind of ["browser", "smoke"]) {
     h.receive(control(1n, 3, 44));
     h.receive(control(1n, 2, 45));
     assert.equal(h.client.pushes.size, 0);
-    assert.equal(h.client.stoppedPushUploads.size, 0);
+    if (kind === "smoke") assert.equal(h.client.stoppedPushUploads.size, 0);
   });
 }
 
@@ -331,4 +319,98 @@ test("smoke: WebSocket close frame retains its code and reason after STOP", asyn
   await rejection;
   assert.equal(h.client.websocketCloseCode, 4003);
   assert.equal(h.client.uploads.size, 0);
+});
+
+test("browser: truncated OPEN rejects just its request and clears the timer", async (t) => {
+  const h = harness(t, "browser");
+  const bad = h.begin();
+  const sibling = h.begin();
+  const rejected = assert.rejects(bad.result, /OPEN/);
+  h.receive(encodeEnvelope(bad.streamID, Buffer.from([0, 1]), true));
+  await rejected;
+  assert.equal(h.timers.size, 1);
+  const frame = openBytesFrame(1, 1, 2, 0, "sibling");
+  h.receive(encodeEnvelope(sibling.streamID, frame, true));
+  assert.equal(Buffer.from((await sibling.result).body).toString(), "sibling");
+  assert.equal(h.timers.size, 0);
+});
+
+test("browser: failed send leaves no exchange or timeout behind", async (t) => {
+  const h = harness(t, "browser");
+  h.socket.send = () => {
+    throw new Error("write failed");
+  };
+  await assert.rejects(h.begin().result, /write failed/);
+  assert.equal(h.client.pending.size, 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test("browser: a no-response command can still receive a Gateway error", async (t) => {
+  const h = harness(t, "browser");
+  const active = h.begin(true);
+  const frame = openBytesFrame(0, 0, 0xf0, 0, "not admitted");
+  h.receive(encodeEnvelope(active.streamID, frame, true));
+  assert.equal((await active.result).route, 0xf0);
+});
+
+test("browser: timeout stops the response direction and a late FIN is ignored", async (t) => {
+  const h = harness(t, "browser");
+  const active = h.begin();
+  const rejection = assert.rejects(active.result, /超时/);
+  const timer = h.client.pending.get(active.streamID).timer;
+  h.timers.get(timer)();
+  await rejection;
+  assert.equal(h.sent.at(-1)[1], 3);
+  assert.equal(h.sent.at(-1).readBigUInt64BE(4), active.streamID);
+  h.receive(encodeEnvelope(active.streamID, Buffer.alloc(0), true));
+  assert.equal(h.client.pending.size, 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test("browser: invalid transport records close cleanly and reject all streams", async (t) => {
+  for (const record of [
+    encodeEnvelope(1n << 62n, Buffer.alloc(0), true),
+    encodeEnvelope(2n, Buffer.alloc(0), false),
+    encodeEnvelope(0n, Buffer.alloc(0), false, 1, 1),
+    encodeEnvelope(0n, Buffer.alloc(1), false, 2),
+    encodeEnvelope(0n, Buffer.alloc(0), true, 3),
+    encodeEnvelope(1n, Buffer.alloc(0), false, 4),
+  ]) {
+    await t.test(record.toString("hex"), async (t) => {
+      const h = harness(t, "browser");
+      const a = assert.rejects(h.begin().result, /WSS/);
+      const b = assert.rejects(h.begin().result, /WSS/);
+      h.receive(record);
+      await Promise.all([a, b]);
+      assert.equal(h.socket.readyState, 3);
+      assert.equal(h.client.pending.size, 0);
+      assert.equal(h.timers.size, 0);
+    });
+  }
+});
+
+test("smoke: Gateway rejection is distinct from a malformed response", async (t) => {
+  const h = harness(t, "smoke");
+  const malformed = h.begin();
+  const denied = h.begin(true);
+  const first = assert.rejects(malformed.result, /truncated/);
+  const second = assert.rejects(denied.result, GatewayError);
+  h.receive(encodeEnvelope(malformed.streamID, Buffer.from([0, 1]), true));
+  const frame = openBytesFrame(0, 0, 0xf0, 0, "backend unavailable");
+  h.receive(encodeEnvelope(denied.streamID, frame, true));
+  await Promise.all([first, second]);
+  assert.equal(h.client.pending.size, 0);
+});
+
+test("browser: fragmented pushes are bounded and reset releases a slot", (t) => {
+  const h = harness(t, "browser");
+  const fragment = (id) => encodeEnvelope(id, Buffer.from([0, 1]), false);
+  for (let i = 0n; i < 64n; i++) h.receive(fragment(4n * i + 1n));
+  h.receive(control(1n, 2, 0));
+  h.receive(fragment(257n));
+  assert.equal(h.client.pushes.size, 64);
+  assert.equal(h.socket.readyState, 1);
+  h.receive(fragment(261n));
+  assert.equal(h.client.pushes.size, 0);
+  assert.equal(h.socket.readyState, 3);
 });

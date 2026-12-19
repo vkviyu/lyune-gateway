@@ -28,6 +28,12 @@ Native client ─── lyune/2 QUIC :8443 ─ Raw QUIC adapter ───┘
 默认配置继续关闭 WSS。Mac 验证配置显式监听 `127.0.0.1:8444`，Raw QUIC 仍监听
 UDP `127.0.0.1:8443`；两个 listener 可同时工作。
 
+### 实现入口
+
+[listener.zig](../src/wss/listener.zig) 管监听套接字和连接集合，[connection.zig](../src/wss/connection.zig) 管一条 TCP 连接的 TLS 收发和释放时机。HTTP Upgrade 校验位于 `upgrade.zig`，RFC 6455 帧与分片位于 `websocket.zig`，Lyune 记录与流号位于 `envelope.zig` 和 `streams.zig`。`transport.zig` 把会话能力交给数据面。
+
+[浏览器实现](../validation/web-client/src/wss) 将握手、逻辑流、信封和帧拆开，`wss_session.ts` 只对接 IM 命令与事件。Zig 客户端通过 [src/client/wss.zig](../src/client/wss.zig) 接收宿主送入的完整二进制消息。
+
 ## 2. 握手边界
 
 - TLS 使用与 Raw QUIC listener 相同的证书和私钥；HTTP `Host` 必须与 TLS SNI
@@ -60,7 +66,7 @@ UDP `127.0.0.1:8443`；两个 listener 可同时工作。
 RESET 与 STOP 不带 payload 或 FIN；EPHEMERAL 的 stream id、error code 和 FIN 都必须
 为 0。WebSocket ping/pong/close 直接使用 RFC 6455 控制帧，不重复套 envelope。
 
-客户端新 exchange 的首次 OPEN 必须按逻辑 stream id 单调递增；同一个 id 永久不能
+STREAM、RESET 和 STOP 使用 62 位范围内的双向流号。客户端新 exchange 的首次 OPEN 必须按逻辑 stream id 单调递增；同一个 id 永久不能
 复用。Gateway 主动 stream 必须由本端按 1/5/9… 顺序创建，客户端只能在已经创建的
 server bidi stream 上发送空 FIN 或方向控制，不能伪造未来 stream。Raw QUIC 由自身
 状态机提供这些保证，WSS 用定长 high-water 状态补齐，因此不会为历史 stream id
@@ -69,9 +75,11 @@ server bidi stream 上发送空 FIN 或方向控制，不能伪造未来 stream�
 WSS 没有再造应用层 WINDOW：TCP/TLS 的写入结果负责连接级反馈，每会话固定容量队列
 负责内存上界。这样不会把 TCP 的队头阻塞伪装成 QUIC 的独立 stream flow control。
 
-正常关闭映射为 WebSocket 1000，协议违规映射为 1002；kick 与 redirect 分别保留为
+网关正常关闭映射为 WebSocket 1000，协议违规映射为 1002；kick 与 redirect 分别保留为
 应用 close code 4002/4003，未知内部失败使用 1011。客户端因此仍能区分“修正编码器”、
 “重新认证”、“换节点重连”和普通下线。
+
+浏览器脚本本地主动关闭时，协议错误使用应用关闭码 4001。前端最多保留 64 个未收全的推送。命令回复、RESET、超时、发送失败和连接关闭都会结束对应的等待并清理计时器。
 
 ## 4. 资源和故障边界
 

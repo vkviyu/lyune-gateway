@@ -11,7 +11,8 @@
 //! 违反立即 panic，使所有跑在模拟器上的测试都自动携带这条检查。
 
 const std = @import("std");
-const membership = @import("mod.zig");
+const Params = @import("params.zig").Params;
+const membership = @import("table.zig");
 const codec = @import("codec.zig");
 const swim_mod = @import("swim.zig");
 const foundation = @import("../../foundation/mod.zig");
@@ -95,7 +96,7 @@ pub const Sim = struct {
 
     /// 添加一个节点，地址固定为 10.0.0.<node_id>:7946。
     /// 所有节点必须在第一次 run 之前添加完毕。返回节点下标。
-    pub fn addNode(self: *Sim, node_id: NodeId, params: membership.Params) !usize {
+    pub fn addNode(self: *Sim, node_id: NodeId, params: Params) !usize {
         std.debug.assert(self.last_incarnations == null); // run 之后禁止再加节点
         const address = nodeAddress(node_id);
         const node_swim = try Swim.init(self.allocator, .{

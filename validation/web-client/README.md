@@ -2,7 +2,7 @@
 
 这是两阶段真实环境验证使用的轻量 React/Vite IM 客户端，不依赖 `liky`。它不是展示固定测试数据的控制台：页面可以注册/登录真实用户、创建群、凭邀请码加入、读取 SQLite 历史并让两个独立浏览器会话实时互发消息。
 
-页面提供两条真实传输路径：WSS 配置由 `config/web-client.json` 提供，浏览器原生 `WebSocket` 直接连接 Gateway；切换到 Raw QUIC 后，页面通过 `/api` 控制相邻的 `validation/client-agent` 建立独立 `lyune/2` QUIC 连接。Raw QUIC 的 Gateway 地址、TLS SNI 和证书校验策略统一由 `client-agent/config/client-agent.json` 提供，web-client 只发送认证和业务数据。两条路径都经同一个 Gateway Worker 到 Reactor 完成 auth 和 `.service(1,2)` 命令，并接收 Reactor 主动发出的 `.peer` 流。完整拓扑、启动顺序和判定标准见 `../../docs/validation.md`。
+页面提供两条真实传输路径：WSS 配置由 `config/web-client.json` 提供，浏览器原生 `WebSocket` 直接连接 Gateway；切换到 Raw QUIC 后，页面通过 `/api` 控制相邻的 `validation/client-agent` 建立独立 `lyune/2` QUIC 连接。Raw QUIC 的 Gateway 地址、TLS SNI 和证书校验策略统一由 `client-agent/config/client-agent.json` 提供，web-client 只发送认证和业务数据。两条路径都通过网关数据面到 Reactor 完成 auth 和 `.service(1,2)` 命令，并接收 Reactor 主动发出的 `.peer` 流。完整拓扑、启动顺序和判定标准见 [验证记录](../../docs/validation.md)。
 
 ```bash
 npm install
@@ -34,3 +34,15 @@ WSS 使用项目根目录的自签名开发证书。它已包含 `localhost` 和
 只应把这份证书用于本机开发。可用 `openssl x509 -in ../../server.crt -noout -subject -issuer -dates -fingerprint -sha256` 核对导入项；不要只凭显示名称判断。页面脚本不会也不能跳过 TLS 校验。
 
 为了在同一台机器验证两位在线用户，请打开两个标签页。WSS 的应用 token 与会话只保留在当前页面内存；Raw QUIC 的 session id 只保存在各标签页自己的 `sessionStorage`，应用 token 只留在 client-agent 内存，不写入浏览器存储。
+
+## 阅读与验证
+
+`src/App.tsx` 管登录和当前会话，`Login.tsx` 与 `Chat.tsx` 组合界面。`im/session.ts` 选择 Raw 代理或 WSS，`im/useRoom.ts` 订阅群消息，`im/room.ts` 将历史、发送回执和推送按消息 ID 合并。`wss/` 管握手与流，`wss_session.ts` 负责 IM 语义。
+
+从仓库根目录运行以下命令。测试直接执行 TypeScript 源文件，本机使用 Node 24。设置 `ELECTRON_BIN` 时，最后一条命令会在两个独立的 Chromium 渲染窗口里操作真实 React 页面。浏览器需要信任本地开发证书。
+
+```bash
+npm --prefix validation/web-client run build
+node --test validation/wss-cancellation.test.mjs validation/web-client/im.test.mjs
+./validation/run-im-regression.sh
+```

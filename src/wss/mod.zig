@@ -10,6 +10,7 @@ pub const envelope = @import("envelope.zig");
 pub const listener = @import("listener.zig");
 pub const output_queue = @import("output_queue.zig");
 pub const tls = @import("tls.zig");
+pub const upgrade = @import("upgrade.zig");
 pub const websocket = @import("websocket.zig");
 
 test {

@@ -1,9 +1,8 @@
 const std = @import("std");
 const xev = @import("xev");
 
-const foundation = @import("../mod.zig");
-const net = foundation.net;
-const resolver = @import("mod.zig");
+const net = @import("../net.zig");
+const resolver = @import("interface.zig");
 
 const c = @cImport({
     @cInclude("ares.h");

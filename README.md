@@ -2,7 +2,11 @@
 
 Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负责 Raw QUIC/WSS 连接接入、流分发、在线推送和后端转发，只解析网关帧协议，不解析业务 Body。
 
-项目当前处于源码审计阶段：核心数据面、单机多 Worker 和主要分布式链路已经形成代码基线，但尚未发布版本，也没有生产环境使用者。客户端 I/O 已抽象为传输无关的 `TransportSession`；保持现有 `lyune/2` 线格式的 Raw QUIC 与新的 `lyune.v2` WSS binding 均已完成 Mac 自动化 M0–M18。WSS/Raw 真实 SQLite 群聊、协议并发与取消、慢消费者、断线补偿、presence、120 秒长流、双 Worker、反复进程故障和混合 soak 均已通过。人工浏览器验证也已经确认两种 binding 共享真实用户与 SQLite 历史，并完成 Raw QUIC→WSS、WSS→Raw QUIC 两个方向的同时在线实时消息；完整 UI 操作/负例清单仍单独记录。当前冻结功能演进和远程 Linux 验证，先由项目所有者逐行审计源码，再决定后续方向。审计范围见 [源码逐行审计](docs/code_audit.md)，真实运行证据见 [两阶段真实环境验证](docs/validation.md)。
+项目处于源码审计和 Mac 单机验证阶段，尚未发布版本。Raw QUIC 和 WSS 共用一套认证、路由和推送逻辑。仓库内提供 Go 客户端与后端 SDK、可嵌入 Reactor、Zig 原生客户端和 Node/Electron 绑定。用两个浏览器窗口即可体验基于 SQLite 的真实群聊。
+
+- 想跑通 IM，先看 [本机运行](#配置与运行)。
+- 想逐行读代码，从 [目录与所有权](docs/directory_design.md) 和 [运行时执行流](docs/execution_flow.md) 开始。
+- 想复核行为，查看 [源码审计](docs/code_audit.md) 和 [验证记录](docs/validation.md)。远程 Linux 与生产环境尚未验收。
 
 ## 当前基线
 
@@ -23,7 +27,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
 - SIGHUP 增量热加载（允许新增后端、realm、SNI 别名及路由）和 drain 生命周期。
 
-当前基线仍有明确缺口，主要是端到端主动背压、认证响应缓冲上限、UDP 有界发送队列、热加载提交原子性、生产安全配置强制、指标导出，以及 Linux 多进程/netem/soak 验证。这些是已知风险，不代表已经批准的下一轮实现计划；应先经过源码审计和证据排序。完整清单见 [当前实现状态](docs/status.md)，当前门禁见 [源码逐行审计](docs/code_audit.md)，演进顺序见 [Roadmap](docs/roadmap.md)。
+待处理问题包括端到端主动背压、UDP 发送队列上界、热加载原子性、生产安全配置、指标导出和 Linux 多进程验证。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
 
 ## 架构边界
 
@@ -59,30 +63,34 @@ cluster side paths:
 
 ## 构建与测试
 
-审计基线固定使用 Zig `0.16.0`（见 `.zigversion`）；暂缓 0.17 迁移。依赖由 `build.zig.zon`、`build/` 和 `libs/` 管理。
+使用 Zig `0.16.0` 和仓库锁定的依赖。从新克隆的仓库开始时，先初始化子模块。
 
 ```bash
+git submodule update --init --recursive
 zvm use 0.16.0
 zig build
 zig build test --summary all
+zig build client-sdk
 zig build -Doptimize=ReleaseSafe
 ```
 
-需要外部服务的集成测试默认关闭：
+`zig build test` 默认跳过需要外部 Go Reactor 的一项测试。完整本地回归需要 Go、Node 和本机回环端口。脚本自动启动独立 Reactor，使用临时 SQLite 文件，构建网关与原生库，再运行 Zig、Go vet、竞态检测和半关闭联调。
 
 ```bash
-zig build test -Denable-integration-tests=true --summary all
+node validation/check-architecture.mjs
+./validation/run-core-tests.sh
+./validation/run-core-tests.sh ReleaseSafe
 ```
 
-当前代码回归结果（Zig 0.16.0，2026-10-08）：
+Zig 0.16.0 在本机使用 macOS 27 SDK 编译 libc++ 时出现头文件错误。[构建辅助代码](build/macos.zig) 会在检测到该组合且同目录已安装 MacOSX26.sdk 时选用其头文件。显式的 libc、sysroot 或绝对路径 `SDKROOT` 优先。构建不改系统工具链设置。
 
-- `zig fmt --check build.zig build.zig.zon build/boringssl src` 通过；
-- Debug 与 ReleaseSafe 默认测试均为 288 个：287 通过、1 跳过；
-- `ReleaseSafe` 构建 9/9 步通过。
+在 Mac 上交叉编译 Linux x86_64 musl 目标时，单独指定输出目录保留本机产物。
 
-此前 Mac 验证中的 Reactor 与 client-agent Go 测试、React 生产构建均通过；运行记录见 [两阶段真实环境验证](docs/validation.md)。
+```bash
+zig build install client-sdk -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix zig-out/linux-musl
+```
 
-这些结果覆盖单元测试、确定性模拟和部分 loopback UDP 测试，但不能替代 Linux 内核 cBPF、多网关进程和长时间网络故障测试。
+`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[验证记录](docs/validation.md#组件化重构回归) 区分了交叉构建和 Linux 实机运行的覆盖范围。
 
 ## 配置与运行
 
@@ -126,7 +134,7 @@ Mac 上也可以从本项目根目录一键启动全部四个进程：
 
 `server.crt` 是只覆盖 `localhost` 与 `127.0.0.1` 的自签名开发证书。首次使用浏览器 WSS 前，需要在 macOS“钥匙串访问”中导入它并仅对本地开发设为信任，然后重新打开页面；浏览器不能通过 JavaScript 绕过证书校验。Raw QUIC 对照不依赖浏览器的证书信任。
 
-## 原生客户端 SDK
+## 客户端和服务端 SDK
 
 Go 客户端和后端共用 `validation/sdk/protocol`。服务端可在 `validation/reactor` 注册自己的认证、路由和生命周期处理器。仓库内的 IM 示例提供独立的 SQLite 实现。[Go SDK 与 Reactor](docs/go_sdk.md)
 
@@ -144,58 +152,22 @@ Go 客户端和后端共用 `validation/sdk/protocol`。服务端可在 `validat
 
 ## 项目结构
 
-```text
-lyune-gateway/
-├── build.zig / build.zig.zon
-├── comate_chat_export/          # 只读 AI IDE 历史会话归档，不是当前规范
-├── config/gateway.json
-├── config/validation-*.json     # Mac 真实链路与压力诊断配置
-├── docs/
-├── libs/                       # picoquic / picotls submodules
-├── validation/
-│   ├── client-agent/           # browser-adjacent Go QUIC client
-│   ├── web-client/             # React real-IM UI（直连 WSS / Raw QUIC 对照）
-│   ├── wss-smoke.mjs           # 无第三方依赖的 WSS 协议探针
-│   ├── wss-mixed-im.mjs        # WSS↔WSS↔Raw QUIC 真实 SQLite 群聊验证
-│   ├── wss-negative.mjs        # logical stream 与 WebSocket 违规负门禁
-│   ├── wss-capacity.mjs        # 每 Worker WSS 连接容量负门禁
-│   ├── wss-protocol.mjs        # ping/streaming/32 并发/none/RESET/STOP
-│   ├── wss-reconnect-im.mjs    # 离线持久化与重连历史补偿
-│   ├── wss-slow-consumer.mjs   # 单会话背压与慢消费者隔离
-│   ├── wss-presence.mjs        # 双连接 presence 与 15 秒续租
-│   ├── wss-long-stream.mjs     # 120 秒长流与静默 sibling 隔离
-│   └── wss-fault-recovery.mjs  # Reactor/Gateway 反复故障与身份隔离
-└── src/
-    ├── app/                    # configuration and composition root
-    ├── worker/                 # per-core data plane
-    ├── session/                # transport-neutral client session contracts
-    ├── control/                # lifecycle and membership
-    ├── backend/                # backend transport abstraction
-    ├── reactor/                # QUIC/libxev drivers
-    ├── protocol/               # gateway frame protocol
-    ├── quic/                   # picoquic wrapper
-    ├── wss/                    # TLS、WebSocket、envelope 与有界队列
-    ├── io/                     # UDP, CID, reuseport and handoff
-    └── foundation/             # config, realm, quota, DNS and utilities
-```
+| 路径 | 职责 |
+| --- | --- |
+| [src/app](src/app)、[src/worker](src/worker)、[src/backend](src/backend) | 进程装配、线程运行时和业务数据面、后端路由与副本 |
+| [src/session](src/session)、[src/protocol](src/protocol) | 传输无关的会话契约、帧和二进制前缀 |
+| [src/quic](src/quic)、[src/reactor](src/reactor)、[src/wss](src/wss)、[src/io](src/io) | 原生 QUIC、事件驱动、WebSocket、UDP 和包交接 |
+| [src/control](src/control)、[src/foundation](src/foundation) | 进程与成员管理、配置、realm、配额和 DNS |
+| [src/client](src/client)、[bindings/node](bindings/node) | 原生客户端核心、C ABI、Node 和 Electron 绑定 |
+| [validation/sdk](validation/sdk)、[validation/reactor](validation/reactor) | Go 协议、客户端、后端、可嵌入服务和 SQLite 示例 |
+| [validation/client-agent](validation/client-agent)、[validation/web-client](validation/web-client) | 浏览器旁的 Raw QUIC 代理和 React IM 界面 |
+| [build](build)、[libs](libs)、[config](config) | 原生编译配置、子模块和运行配置样例 |
 
-完整目录职责见 [目录设计](docs/directory_design.md)。
+`src/reactor` 是 Zig 事件驱动层。`validation/reactor` 是供业务后端调用的 Go 模块。
 
 ## 文档
 
-文档入口与权威关系见 [docs/README.md](docs/README.md)：
-
-- [当前实现状态](docs/status.md)：当前代码事实、验证结果和已知缺口；
-- [源码逐行审计](docs/code_audit.md)：当前冻结规则、审计顺序、发现分类和完成条件；
-- [两阶段真实环境验证](docs/validation.md)：MacBook 与远程 Linux 的真实验证计划、退出条件和执行记录；
-- [Roadmap](docs/roadmap.md)：迭代优先级，不代表发布日期承诺；
-- [架构设计](docs/architecture.md)：组件边界与核心模型；
-- [运行时执行流](docs/execution_flow.md)：启动、接入、认证、Exchange、回程、推送与关闭；
-- [帧协议设计](docs/protocol_design.md)：应用层线格式与设计决策；
-- [多传输客户端会话设计](docs/transport_session_design.md)：TransportSession 边界与门禁；
-- [WSS 传输 binding](docs/wss_transport.md)：TLS/Upgrade、逻辑流 envelope 与资源边界；
-- [集群设计](docs/cluster_design.md)：membership、CID、forward tunnel 与故障模型；
-- [目录设计](docs/directory_design.md)：源码结构和模块职责。
+[文档导航](docs/README.md) 汇总设计、审计与验证记录。实现细节见 [架构](docs/architecture.md)、[配置](docs/configuration.md)、[帧协议](docs/protocol_design.md)、[客户端会话](docs/transport_session_design.md)、[WSS](docs/wss_transport.md) 和 [集群](docs/cluster_design.md)。
 
 ## 发布状态
 

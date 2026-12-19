@@ -11,6 +11,7 @@
 const std = @import("std");
 const foundation = @import("../../foundation/mod.zig");
 const net = foundation.net;
+const socket = @import("../../io/mod.zig").socket;
 
 /// 尽力而为 gossip 发送接口对系统错误的稳定归并。
 pub const SendError = error{
@@ -54,27 +55,7 @@ pub const UdpTransport = struct {
 
     /// 创建、配置并绑定非阻塞 CLOEXEC UDP socket；支持端口 0。
     pub fn init(bind_address: net.Address) !UdpTransport {
-        const family: c_uint = switch (bind_address) {
-            .ip4 => std.posix.AF.INET,
-            .ip6 => std.posix.AF.INET6,
-        };
-        const fd = std.c.socket(family, std.posix.SOCK.DGRAM, 0);
-        if (fd == -1) return error.SocketCreateFailed;
-        errdefer _ = std.c.close(fd);
-
-        // SOCK_NONBLOCK/SOCK_CLOEXEC 原子标志并非所有平台都支持（macOS 就没有），
-        // 统一用 fcntl 事后设置，行为跨平台一致。
-        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
-        if (flags == -1) return error.SocketConfigFailed;
-        const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-        if (std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock) == -1) return error.SocketConfigFailed;
-        if (std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) == -1) return error.SocketConfigFailed;
-
-        var storage = net.toSockAddrStorage(bind_address);
-        if (std.c.bind(fd, @ptrCast(&storage), net.sockAddrLen(bind_address)) != 0) {
-            return error.BindFailed;
-        }
-        return .{ .fd = fd };
+        return .{ .fd = try socket.bind(bind_address, .udp) };
     }
 
     /// 关闭 UDP socket；调用后实例不可再使用。
@@ -85,12 +66,7 @@ pub const UdpTransport = struct {
 
     /// 实际绑定的本地地址（端口配 0 时由内核分配，测试与诊断需要读回）。
     pub fn localAddress(self: *const UdpTransport) !net.Address {
-        var storage: std.posix.sockaddr.storage = undefined;
-        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
-        if (std.c.getsockname(self.fd, @ptrCast(&storage), &len) != 0) {
-            return error.GetSockNameFailed;
-        }
-        return net.fromSockAddrStorage(&storage);
+        return socket.localAddress(self.fd);
     }
 
     /// 非阻塞发送一帧。任何失败都归并为 SendError（gossip 尽力而为，调用方计数即可）。

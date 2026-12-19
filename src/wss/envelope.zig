@@ -5,6 +5,7 @@
 //! 传输事件显式化。`payload` 中的 Lyune OPEN/DATA 字节完全沿用 Raw QUIC binding。
 
 const std = @import("std");
+const StreamType = @import("../session/mod.zig").StreamType;
 const protocol = @import("../protocol/mod.zig");
 
 pub const version: u8 = 1;
@@ -63,6 +64,7 @@ pub const Error = error{
     UnknownRecordType,
     ReservedBitsSet,
     PayloadTooLarge,
+    InvalidStreamId,
     InvalidStreamRecord,
     InvalidControlRecord,
     InvalidEphemeralRecord,
@@ -124,6 +126,9 @@ pub fn encodeHeader(out: *[header_size]u8, record: Record) Error!void {
 }
 
 pub fn validate(record: Record) Error!void {
+    // Apply the same bidirectional stream space in both WSS adapters.
+    if (record.record_type != .ephemeral and !StreamType.validBidi(record.stream_id))
+        return error.InvalidStreamId;
     switch (record.record_type) {
         .stream => {
             if (record.app_error_code != 0) return error.InvalidStreamRecord;
@@ -188,4 +193,17 @@ test "envelope rejects ambiguous or non-canonical records" {
         .record_type = .ephemeral,
         .stream_id = 4,
     }));
+}
+
+test "all stream records stay in the 62-bit bidirectional ID space" {
+    var header: [header_size]u8 = undefined;
+    for ([_]RecordType{ .stream, .reset, .stop }) |kind| {
+        try encodeHeader(&header, .{ .record_type = kind, .stream_id = (1 << 62) - 3 });
+        _ = try decode(&header);
+        for ([_]u64{ 2, 3, 1 << 62, std.math.maxInt(u64) }) |id| {
+            std.mem.writeInt(u64, header[4..12], id, .big);
+            try std.testing.expectError(error.InvalidStreamId, decode(&header));
+            try std.testing.expectError(error.InvalidStreamId, encodeHeader(&header, .{ .record_type = kind, .stream_id = id }));
+        }
+    }
 }

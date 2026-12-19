@@ -1,9 +1,35 @@
+//! C ABI conversions only. The client owns all I/O, state and queue lifetime.
 const std = @import("std");
 const Client = @import("client.zig").Client;
-const frame = @import("../protocol/frame.zig");
+const frame = @import("../protocol/mod.zig").frame;
 const header = @cImport(@cInclude("lyune_client.h"));
 const allocator = std.heap.c_allocator;
 const Result = ?[*:0]const u8;
+
+// These values are consumed by language bindings. Keep the header and
+// the internal event queue in lockstep without leaking C imports into it.
+comptime {
+    const Kind = @import("events.zig").Kind;
+    const kinds = [_]struct { Kind, c_int }{
+        .{ Kind.response, header.LYUNE_RESPONSE },
+        .{ Kind.push, header.LYUNE_PUSH },
+        .{ Kind.rejected, header.LYUNE_REJECTED },
+        .{ Kind.reset, header.LYUNE_RESET },
+        .{ Kind.wire, header.LYUNE_WSS_WRITE },
+        .{ Kind.accepted, header.LYUNE_ACCEPTED },
+        .{ Kind.ephemeral, header.LYUNE_EPHEMERAL },
+    };
+    for (kinds) |pair| {
+        if (@intFromEnum(pair[0]) != pair[1]) @compileError("lyune_event_kind mismatch");
+    }
+    if (@intFromEnum(frame.DestKind.gateway) != header.LYUNE_GATEWAY or
+        @intFromEnum(frame.DestKind.service) != header.LYUNE_SERVICE or
+        @intFromEnum(frame.DestKind.peer) != header.LYUNE_PEER or
+        @intFromEnum(frame.DestKind.multicast) != header.LYUNE_MULTICAST or
+        @intFromEnum(frame.ResponseMode.required) != header.LYUNE_REQUIRED or
+        @intFromEnum(frame.ResponseMode.none) != header.LYUNE_NONE)
+        @compileError("lyune_client.h and the protocol disagree");
+}
 
 export fn lyune_client_abi_version() u32 {
     return 1;
@@ -12,9 +38,7 @@ export fn lyune_client_abi_version() u32 {
 export fn lyune_client_raw(ip: [*:0]const u8, port: u16, sni: [*:0]const u8, ca: [*:0]const u8, out: *?*Client) Result {
     out.* = null;
     const client = allocator.create(Client) catch |err| return @errorName(err).ptr;
-    client.* = Client.init(allocator);
-    client.connect(std.mem.span(ip), port, std.mem.span(sni), std.mem.span(ca)) catch |err| {
-        client.deinit();
+    client.initRaw(allocator, std.mem.span(ip), port, std.mem.span(sni), std.mem.span(ca)) catch |err| {
         allocator.destroy(client);
         return @errorName(err).ptr;
     };
@@ -25,8 +49,7 @@ export fn lyune_client_raw(ip: [*:0]const u8, port: u16, sni: [*:0]const u8, ca:
 export fn lyune_client_wss(out: *?*Client) Result {
     out.* = null;
     const client = allocator.create(Client) catch |err| return @errorName(err).ptr;
-    client.* = Client.init(allocator);
-    client.ready = true;
+    client.* = Client.initWss(allocator);
     out.* = client;
     return null;
 }
@@ -38,11 +61,9 @@ export fn lyune_client_destroy(client: ?*Client) void {
 }
 
 export fn lyune_client_poll(client: *Client, ready: *u8) Result {
-    if (client.failure == null) {
-        if (client.raw) |raw| raw.loop.run(.no_wait) catch |err| client.fail(err);
-    }
-    ready.* = @intFromBool(client.ready and client.failure == null);
-    return if (client.failure) |err| @errorName(err).ptr else null;
+    ready.* = 0;
+    ready.* = @intFromBool(client.poll() catch |err| return @errorName(err).ptr);
+    return null;
 }
 
 fn slice(ptr: ?[*]const u8, len: usize) ![]const u8 {
@@ -76,8 +97,7 @@ export fn lyune_client_feed_wss(client: *Client, data: ?[*]const u8, len: usize)
 }
 
 export fn lyune_client_peek(client: *Client, out: *header.lyune_event) u8 {
-    if (client.events.items.len == 0) return 0;
-    const m = client.events.items[0];
+    const m = client.peek() orelse return 0;
     out.* = .{
         .stream_id = m.id,
         .dest_id = m.dest_id,
@@ -94,8 +114,5 @@ export fn lyune_client_peek(client: *Client, out: *header.lyune_event) u8 {
 }
 
 export fn lyune_client_pop(client: *Client) void {
-    if (client.events.items.len == 0) return;
-    const m = client.events.orderedRemove(0);
-    client.queued_bytes -= m.data.len;
-    client.session.allocator.free(m.data);
+    client.pop();
 }

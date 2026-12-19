@@ -9,10 +9,9 @@ const std = @import("std");
 const foundation = @import("../foundation/mod.zig");
 const protocol = @import("../protocol/mod.zig");
 const backend = @import("../backend/mod.zig");
-const quic = @import("../quic/mod.zig");
 const connection = @import("connection.zig");
 const ConnectionContext = connection.ConnectionContext;
-const GatewayWorker = @import("worker.zig").GatewayWorker;
+const DataPlane = @import("data_plane.zig").DataPlane;
 
 const Event = protocol.body.SessionLifecycle;
 const EventKind = enum { online, offline };
@@ -20,17 +19,17 @@ const EventKind = enum { online, offline };
 /// 必须明显短于 Reactor 的 presence lease（默认 45 秒），给调度抖动与一次丢失留余量。
 pub const refresh_interval_us: u64 = 15 * std.time.us_per_s;
 
-pub fn publishOnline(self: *GatewayWorker, ctx: *ConnectionContext) void {
+pub fn publishOnline(self: *DataPlane, ctx: *ConnectionContext) void {
     publish(self, ctx, .online, .authenticated);
 }
 
-pub fn publishOffline(self: *GatewayWorker, ctx: *ConnectionContext, reason: Event.Reason) void {
+pub fn publishOffline(self: *DataPlane, ctx: *ConnectionContext, reason: Event.Reason) void {
     if (!ctx.authenticated) return;
     publish(self, ctx, .offline, reason);
 }
 
 /// 到期才重发连接级 online。它是租约续期，不是用户级 presence 聚合。
-pub fn refreshOnline(self: *GatewayWorker, ctx: *ConnectionContext, now: u64) void {
+pub fn refreshOnline(self: *DataPlane, ctx: *ConnectionContext, now: u64) void {
     if (!ctx.authenticated) return;
     if (now -| ctx.lifecycle_refreshed_at < refresh_interval_us) return;
     publish(self, ctx, .online, .lease_refresh);
@@ -38,17 +37,17 @@ pub fn refreshOnline(self: *GatewayWorker, ctx: *ConnectionContext, now: u64) vo
 
 /// 发布下线事件并清除本地准入状态。重复调用是幂等的：第一次会把 authenticated 清零，
 /// 后续调用不再产生重复 offline。
-pub fn revokeAdmission(self: *GatewayWorker, ctx: *ConnectionContext, reason: Event.Reason) void {
+pub fn revokeAdmission(self: *DataPlane, ctx: *ConnectionContext, reason: Event.Reason) void {
     publishOffline(self, ctx, reason);
     ctx.authenticated = false;
     ctx.auth_expires_at = 0;
-    ctx.clearChannels();
+    self.conn_manager.clearMemberships(ctx.session_handle);
     self.conn_manager.bindDest(ctx.session_handle, 0);
 }
 
-fn publish(self: *GatewayWorker, ctx: *ConnectionContext, kind: EventKind, reason: Event.Reason) void {
+fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: Event.Reason) void {
     const route = ctx.auth_policy.lifecycle_route orelse return;
-    const now = quic.c.currentTime();
+    const now = self.nowUs();
     if (kind == .online) ctx.lifecycle_refreshed_at = now;
     ctx.lifecycle_sequence +%= 1;
     if (ctx.lifecycle_sequence == 0) ctx.lifecycle_sequence = 1;
@@ -57,7 +56,7 @@ fn publish(self: *GatewayWorker, ctx: *ConnectionContext, kind: EventKind, reaso
         return;
     };
     const scope = backend.ScopedRoute.scoped(ctx.realm, route);
-    const transport = self.findTransport(scope) orelse {
+    const transport = self.backends.find(scope) orelse {
         std.log.warn("[LIFECYCLE] route unavailable: realm={} group=0x{x} route=0x{x}", .{ ctx.realm, route.group, route.route_key });
         return;
     };

@@ -20,7 +20,7 @@
 //! 以支持不中断轮换。重放检测属于 SWIM 状态机而非本 codec。
 
 const std = @import("std");
-const membership = @import("mod.zig");
+const membership = @import("table.zig");
 const crypto = @import("crypto.zig");
 const foundation = @import("../../foundation/mod.zig");
 const net = foundation.net;

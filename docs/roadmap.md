@@ -28,7 +28,7 @@ Mac 阶段 M0–M18 已通过并冻结：除真实 SQLite IM 闭环外，`lyune/
 
 2026-10-08 决定：固定 Zig 0.16.0，撤回 0.17 迁移，保留已有审计修复并先提交基线。执行顺序为：逐行审计 → 处理确认的缺陷并完成 Mac 回归 → 项目所有者确认后开展远程 Linux 测试；不自动升级工具链或发布版本。
 
-当前暂停新增功能、机会主义重构和远程 Linux 验证。项目所有者先按 [源码逐行审计](code_audit.md) 审核 composition root、协议、`TransportSession`、Raw/WSS binding、Worker、后端、集群与关闭路径，逐项确认状态所有权、资源上界、错误传播和信任边界。
+2026-12-19 按项目所有者要求完成组件化整理，复查入口见 [模块地图](directory_design.md)。新增功能与远程 Linux 验证仍暂停。项目所有者先按 [源码逐行审计](code_audit.md) 审核 composition root、协议、`TransportSession`、Raw/WSS binding、Worker、后端、集群与关闭路径，逐项确认状态所有权、资源上界、错误传播和信任边界。
 
 审计发现必须带代码或运行证据，并区分确定缺陷与性能假设。后续可能继续关闭 Mac 人工验收、进行局部重构、修复正确性问题或进入 Linux，但这些都要等审计结论形成后再排序，不能把下面的阶段编号当成已经批准的执行指令。
 
@@ -38,15 +38,15 @@ Mac 阶段 M0–M18 已通过并冻结：除真实 SQLite IM 闭环外，`lyune/
 
 1. （已完成）回程映射由绝对超时改为空闲超时；Mac 120 秒活跃流通过，125 秒静默负对照在 60 秒明确返回 `backend response timeout`；deadline 使用 QUIC 单流 discard，不再关闭同连接的正常兄弟流；
 2. （已完成）后端响应写回后主动驱动客户端 QUIC；后端连接/接收池失败按连接精确回收 inflight 并立即回显，不再等待客户端 deadline；
-3. 限制认证响应累计长度，超限时结束单流并回收 pending auth；
+3. （已完成）认证响应只接纳一个合法的 OPEN，超限时取消单流，归还等待项、缓冲与配额。
 4. 将 UDP 动态发送数组替换为有界队列，明确满载策略和指标；
 5. 设计客户端 → 网关 → 后端、后端 → 网关 → 客户端的端到端背压；
-6. 审核 membership.Table 并发发布模型，消除不可证明的非原子并发访问；
+6. （已完成本机回归）成员表已改为原子载荷与版本号发布，单槽一致性和序列号回绕有测试覆盖。
 7. 将热加载改为预分配/staging 后再 publish，兑现全有或全无语义。
 
 ## 阶段 3：最小 CI 与可重复集成测试
 
-两阶段验证形成稳定命令后再添加最小 GitHub Actions，第一版只做：
+本地入口已有 `node validation/check-architecture.mjs`、`./validation/run-core-tests.sh` 和 `./validation/run-im-regression.sh`。两阶段验证形成稳定命令后再决定是否添加 GitHub Actions。首版范围如下。
 
 - 固定 Zig 0.16.0；
 - checkout submodules；

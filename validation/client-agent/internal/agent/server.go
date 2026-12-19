@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,6 +84,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.statusLocked())
 }
 
+func (s *Server) dialConfig(address, serverName string, insecure bool) client.DialConfig {
+	return client.DialConfig{
+		Address:            cmp.Or(address, s.config.GatewayAddress),
+		ServerName:         cmp.Or(serverName, s.config.ServerName),
+		InsecureSkipVerify: insecure || s.config.InsecureSkipVerify,
+	}
+}
+
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
@@ -93,21 +102,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if request.Address == "" {
-		request.Address = s.config.GatewayAddress
-	}
-	if request.ServerName == "" {
-		request.ServerName = s.config.ServerName
-	}
-	if !request.InsecureSkipVerify {
-		request.InsecureSkipVerify = s.config.InsecureSkipVerify
-	}
-
-	cli, err := client.Dial(r.Context(), client.DialConfig{
-		Address:            request.Address,
-		ServerName:         request.ServerName,
-		InsecureSkipVerify: request.InsecureSkipVerify,
-	}, client.Options{})
+	cfg := s.dialConfig(request.Address, request.ServerName, request.InsecureSkipVerify)
+	cli, err := client.Dial(r.Context(), cfg, client.Options{})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
@@ -121,7 +117,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	status := s.statusLocked()
 	s.mu.Unlock()
 
-	log.Printf("connected target=%s local=%s alpn=%s", request.Address, cli.Conn().LocalAddr(), status.ALPN)
+	log.Printf("connected target=%s local=%s alpn=%s", cfg.Address, cli.Conn().LocalAddr(), status.ALPN)
 	writeJSON(w, http.StatusOK, status)
 }
 

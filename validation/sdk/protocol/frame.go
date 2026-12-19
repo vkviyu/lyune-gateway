@@ -8,10 +8,8 @@
 package protocol
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 )
 
 const (
@@ -147,7 +145,7 @@ var (
 	ErrBodyTooLarge = errors.New("frame body exceeds uint16")
 )
 
-// NewOpen constructs the opening frame of an exchange. It validates dest, response and
+// NewOpen constructs the opening frame of an exchange. It validates flags, dest, response and
 // the body length. Clients can address DestService or DestGateway.
 //
 // For a service, group and routeKey select the route. For a gateway control, set group
@@ -155,163 +153,60 @@ var (
 // ResponseNone. Set FlagEOF for a single-frame message and leave it clear when DATA
 // frames follow. The body can contain up to MaxBodySize bytes.
 func NewOpen(dest DestKind, group, routeKey uint8, response ResponseMode, flags Flags, body []byte) (*Frame, error) {
-	if len(body) > MaxBodySize {
-		return nil, ErrBodyTooLarge
-	}
-	if err := validateDest(dest); err != nil {
-		return nil, err
-	}
-	if err := validateResponse(response); err != nil {
-		return nil, err
-	}
-	return &Frame{
-		Header: Header{
-			Type:     FrameOpen,
-			Flags:    flags,
-			BodyLen:  uint16(len(body)),
-			DestKind: dest,
-			Response: response,
-			Group:    group,
-			RouteKey: routeKey,
-		},
-		Body: body,
-	}, nil
+	return newFrame(Header{
+		Type: FrameOpen, Flags: flags, DestKind: dest,
+		Response: response, Group: group, RouteKey: routeKey,
+	}, body)
 }
 
 // NewData constructs a continuation frame with up to MaxBodySize bytes of body data.
 // Set FlagEOF on the final chunk.
 func NewData(flags Flags, body []byte) (*Frame, error) {
-	if len(body) > MaxBodySize {
-		return nil, ErrBodyTooLarge
-	}
-	return &Frame{Header: Header{Type: FrameData, Flags: flags, BodyLen: uint16(len(body))}, Body: body}, nil
+	return newFrame(Header{Type: FrameData, Flags: flags}, body)
 }
 
-// ReadFrame reads and validates one complete lyune/2 frame. It returns io.EOF at a
-// frame boundary and io.ErrUnexpectedEOF for a truncated header or body. An unknown
-// enum value or invalid flag ends decoding. Callers should stop reading frames from
-// that stream after a protocol error.
-func ReadFrame(r io.Reader) (*Frame, error) {
-	var prefix [DataHeaderSize]byte
-	if _, err := io.ReadFull(r, prefix[:]); err != nil {
+func newFrame(header Header, body []byte) (*Frame, error) {
+	if err := header.validate(len(body)); err != nil {
 		return nil, err
 	}
-
-	header := Header{
-		Type:    FrameType(prefix[0]),
-		Flags:   Flags(prefix[1]),
-		BodyLen: binary.BigEndian.Uint16(prefix[2:4]),
-	}
-	if header.Flags&^knownFlags != 0 || (header.Type == FrameData && header.Flags&FlagReport != 0) {
-		return nil, ErrReservedBits
-	}
-
-	switch header.Type {
-	case FrameOpen:
-		var suffix [OpenHeaderSize - DataHeaderSize]byte
-		if err := readRemainder(r, suffix[:]); err != nil {
-			return nil, err
-		}
-		header.DestKind = DestKind(suffix[0])
-		if err := validateDest(header.DestKind); err != nil {
-			return nil, err
-		}
-		header.Response = ResponseMode(suffix[1])
-		if err := validateResponse(header.Response); err != nil {
-			return nil, err
-		}
-		header.Group = suffix[2]
-		header.RouteKey = suffix[3]
-	case FrameData:
-	default:
-		return nil, fmt.Errorf("%w: 0x%02x", ErrUnknownFrameType, header.Type)
-	}
-
-	body := make([]byte, int(header.BodyLen))
-	if err := readRemainder(r, body); err != nil {
-		return nil, err
-	}
+	header.BodyLen = uint16(len(body))
 	return &Frame{Header: header, Body: body}, nil
 }
 
-// MarshalFrame validates the frame and encodes its header and body in one contiguous
-// byte slice.
-func MarshalFrame(frame *Frame) ([]byte, error) {
-	if len(frame.Body) > MaxBodySize {
-		return nil, ErrBodyTooLarge
+// The prefix must be valid before a decoder waits for any OPEN-only bytes.
+func (h Header) validatePrefix() error {
+	if h.Flags&^knownFlags != 0 || (h.Type == FrameData && h.Flags&FlagReport != 0) {
+		return ErrReservedBits
 	}
-	if frame.Header.Flags&^knownFlags != 0 || (frame.Header.Type == FrameData && frame.Header.Flags&FlagReport != 0) {
-		return nil, ErrReservedBits
-	}
-
-	headerSize := DataHeaderSize
-	if frame.Header.Type == FrameOpen {
-		headerSize = OpenHeaderSize
-		if err := validateDest(frame.Header.DestKind); err != nil {
-			return nil, err
-		}
-		if err := validateResponse(frame.Header.Response); err != nil {
-			return nil, err
-		}
-	} else if frame.Header.Type != FrameData {
-		return nil, ErrUnknownFrameType
-	}
-
-	encoded := make([]byte, headerSize+len(frame.Body))
-	encoded[0] = byte(frame.Header.Type)
-	encoded[1] = byte(frame.Header.Flags)
-	binary.BigEndian.PutUint16(encoded[2:4], uint16(len(frame.Body)))
-	if frame.Header.Type == FrameOpen {
-		encoded[4] = byte(frame.Header.DestKind)
-		encoded[5] = byte(frame.Header.Response)
-		encoded[6] = frame.Header.Group
-		encoded[7] = frame.Header.RouteKey
-	}
-	copy(encoded[headerSize:], frame.Body)
-	return encoded, nil
-}
-
-// WriteFrame validates the frame and writes it in full, retrying short writes.
-func WriteFrame(w io.Writer, frame *Frame) error {
-	encoded, err := MarshalFrame(frame)
-	if err != nil {
-		return err
-	}
-	for len(encoded) > 0 {
-		n, err := w.Write(encoded)
-		if err != nil {
-			return err
-		}
-		if n <= 0 || n > len(encoded) {
-			return io.ErrShortWrite
-		}
-		encoded = encoded[n:]
+	if h.Type != FrameOpen && h.Type != FrameData {
+		return ErrUnknownFrameType
 	}
 	return nil
 }
 
-func validateDest(dest DestKind) error {
-	switch dest {
-	case DestGateway, DestService, DestPeer, DestMulticast:
-		return nil
-	default:
-		return fmt.Errorf("%w: 0x%02x", ErrUnknownDestKind, dest)
+func (h Header) validate(bodyLen int) error {
+	if bodyLen > MaxBodySize {
+		return ErrBodyTooLarge
 	}
+	if err := h.validatePrefix(); err != nil {
+		return err
+	}
+	if h.Type == FrameOpen {
+		return h.validateRoute()
+	}
+	return nil
 }
 
-func validateResponse(response ResponseMode) error {
-	switch response {
+func (h Header) validateRoute() error {
+	switch h.DestKind {
+	case DestGateway, DestService, DestPeer, DestMulticast:
+	default:
+		return fmt.Errorf("%w: 0x%02x", ErrUnknownDestKind, h.DestKind)
+	}
+	switch h.Response {
 	case ResponseRequired, ResponseNone:
 		return nil
 	default:
-		return fmt.Errorf("%w: 0x%02x", ErrUnknownResponse, response)
+		return fmt.Errorf("%w: 0x%02x", ErrUnknownResponse, h.Response)
 	}
-}
-
-func readRemainder(r io.Reader, buf []byte) error {
-	_, err := io.ReadFull(r, buf)
-	if err == io.EOF {
-		return io.ErrUnexpectedEOF
-	}
-	return err
 }

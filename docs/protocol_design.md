@@ -121,6 +121,8 @@ Raw QUIC 路径在接收缓冲上就地解析，解出的帧是借用而非拷�
 空 FIN 只证明请求已被当前层接纳，不是持久化或业务成功确认。需要业务错误、message id
 或提交结果的操作必须使用 `required`；typing、在线续租等可丢失通知可以使用 `none`。
 
+控制请求的模式由 `ControlType.clientRequestMode` 定义。客户端发起 heartbeat、ping、auth_request、bind_channel 或 unbind_channel 时使用 `required`，disconnect 使用 `none`。控制回复使用 `none`，即使绑定通道的回复沿用相同的控制码。认证服务返回一帧带 eof 的 auth_success 或 auth_failure，网关验证长度和 FIN 后才更新准入状态。
+
 ### 4.2 DATA —— 同一次交换的后续帧（4 字节）
 
 ```
@@ -1274,8 +1276,7 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
 - 上行两条转发路径合并为一条
 
 落地位置：`src/protocol/frame.zig`（帧头与白名单解码）、`codec.zig`（编码器与
-就地扫描器）、`framing.zig`（跨回调残帧补齐）、`src/worker/ingress.zig`（分派与
-错误分级）、`src/worker/connection.zig`（按流的交换状态）。
+就地扫描器）、`framing.zig`（跨回调残帧补齐）、`src/worker/ingress.zig` 和 `ingress/`（分派、残帧和错误分级）、`src/worker/context.zig`（按流的交换状态）。
 
 `.gateway` 的流式交换（§5.1）线格式已允许但尚未打通，见该节末尾。
 
@@ -1312,9 +1313,9 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
   （home 地址 + placement hint）+ `AppError.redirected`，在认证成功那一刻判定。
 
 2a/2b/2c 的落地位置：`src/protocol/body.zig`（准入前缀、目标列表、组成员变更、
-重定向）、`src/foundation/placement.zig`（选址）、`src/worker/connection.zig`
-（dest 索引、组成员边池、`ConnToken`）、`src/worker/auth.zig`（准入 + 重定向判定）、
-`src/worker/egress.zig`（下行分帧、扇出、转投、kick、组成员变更）、
+重定向）、`src/foundation/placement.zig`（选址）、`src/worker/connection.zig`、`index.zig`、`groups.zig` 与 `context.zig`
+（槽位、dest 索引、组成员边池、`ConnToken`）、`src/worker/auth.zig`（准入 + 重定向判定）、
+`src/worker/egress.zig` 和 `delivery/`（下行分帧、扇出、转投、kick、组成员变更）、
 `src/io/handoff.zig`（应用消息队列）、`src/control/coordinator.zig`（节点快照）。
 
 `.peer` 与 `.multicast` 的一次性推送与流式推送都已实现（`src/worker/push_session.zig`
@@ -1324,9 +1325,9 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
 **第三步：不可靠通路** —— **已实现**
 
 通道绑定 + datagram（§6）。落点：`protocol/datagram.zig`（2 字节头）、
-`protocol/body.zig` 的 `ChannelBinding`、`worker/connection.zig` 的每连接通道表与
-`isGroupMember`、`worker/ingress.zig` 的 `handleDatagram` / `resolveBind`、
-`worker/egress.zig` 的 `fanOutUnreliable` 与不可靠本地投递、`quic/` 的
+`protocol/body.zig` 的 `ChannelBinding`、`worker/context.zig` 的每连接通道表、`worker/connection.zig` 的组成员查询、
+`worker/ingress/channels.zig` 的 `handleEphemeral` / `resolveBind`、
+`worker/delivery/fanout.zig` 的 `fanOutUnreliable` 与不可靠本地投递、`quic/` 的
 `max_datagram_frame_size` 传输参数与 datagram 回调。
 
 picoquic 侧用到的是 `picoquic_queue_datagram_frame` 加 `picoquic_callback_datagram`，
@@ -1344,12 +1345,12 @@ picoquic 侧用到的是 `picoquic_queue_datagram_frame` 加 `picoquic_callback_
 - ~~从 SNI 确定 realm（§12.3）~~ **已实现**：`foundation/realm.zig` +
   `acceptClientSession` 统一接入路径中解析，解析不出即拒连
 - ~~realm 级配额（§12.4）~~ **已实现**：`foundation/quota.zig` 的加权准入，
-  五个共享定容池（会话槽位、组播成员边、在途请求表、后端接收槽位、应用消息交接队列）
+  六份配额（会话槽位、组播成员边、请求回程、认证等待、后端接收槽位、应用消息交接队列）
   全部接上
 - 网关 ↔ 后端 mTLS 的配置能力已实现；生产/多 realm 启动强制与端到端部署验证仍是阻塞项（§10.1）
 - ~~realm 注册的动态运维接口（§12.5）~~ **已实现**：SIGHUP 重读配置文件，只接受新增的
   realm 与路由（`app/reload.zig`）；新 realm 的 transport 由第一个用到它的 Worker 惰性创建
-  （`GatewayWorker.findTransport`）
+  （`backend.Router.find`）
 
 ---
 
@@ -1602,7 +1603,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
 那条事件循环上的句柄（DNS 解析、重试定时器）与那个 Worker 私有的共享池引用。
 
 分工因此是：**信号线程只往共享目录里追加声明，实例由第一个真正用到它的 Worker 在自己线程上
-惰性创建**（`GatewayWorker.findTransport`，只在交换起点调用——中途查不到是异常，就地新建
+惰性创建**（`backend.Router.find`，只在交换起点调用——中途查不到是异常，就地新建
 只会把半条字节流发给一个全新的后端连接）。顺带的好处是没有那个 realm 流量的 Worker 不会
 为它白付一个 socket 与若干后端连接。
 

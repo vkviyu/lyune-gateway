@@ -6,7 +6,9 @@ import { lookup } from 'node:dns/promises'
 
 const packaged = fileURLToPath(new URL('./lyune_client.node', import.meta.url))
 const native = createRequire(import.meta.url)(existsSync(packaged) ? packaged : '../../zig-out/lib/lyune_client.node')
-const RESPONSE = 1, PUSH = 2, REJECTED = 3, RESET = 4, WIRE = 5, ACCEPTED = 6, EPHEMERAL = 7
+const { RESPONSE, PUSH, REJECTED, RESET, WIRE, ACCEPTED, EPHEMERAL } = native.events
+const SUBPROTOCOL = 'lyune.v2'
+const MAX_BUFFERED_BYTES = 8 * 1024 * 1024
 
 export class GatewayError extends Error {
   constructor(message, event) {
@@ -21,15 +23,49 @@ function deadline(ms) {
   return ms
 }
 
+// Each promise owns a timer and an optional abort listener. Completion,
+// cancellation and connection shutdown all release them through settle().
+class PendingRequests {
+  #entries = new Map()
+
+  wait(id, ms, signal, cancelStream) {
+    return new Promise((resolve, reject) => {
+      const cancel = reason => {
+        if (this.settle(id, null, reason)) cancelStream(id)
+      }
+      const onAbort = () => cancel(signal.reason)
+      const timer = setTimeout(() => cancel(new Error('RequestTimeout')), ms)
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      this.#entries.set(id, { resolve, reject, cleanup })
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  settle(id, result, error) {
+    const entry = this.#entries.get(id)
+    if (!entry) return false
+    this.#entries.delete(id)
+    entry.cleanup()
+    if (error !== undefined) entry.reject(error)
+    else entry.resolve(result)
+    return true
+  }
+
+  close(reason) {
+    for (const id of this.#entries.keys()) this.settle(id, null, reason)
+  }
+}
+
 export class Client extends EventEmitter {
   #handle
   #socket
   #timer
-  #pending = new Map()
+  #pending = new PendingRequests()
   #connecting
   #closed = false
-
-  constructor() { super() }
 
   /** IPv4 address or hostname, TLS serverName, PEM CA file. */
   static async connectRaw({ host, port, serverName = host, caFile, timeoutMs = 5000 }) {
@@ -51,30 +87,34 @@ export class Client extends EventEmitter {
     if (new URL(url).protocol !== 'wss:') throw new Error('Expected a wss:// URL')
     const client = new Client()
     await client.#handshake(deadline(timeoutMs), 'WssConnectTimeout', () => {
-      const ws = createWebSocket ? createWebSocket(url, 'lyune.v2') : new WebSocket(url,
-        origin ? { protocols: ['lyune.v2'], headers: { Origin: origin } } : 'lyune.v2')
-      client.#socket = ws
-      ws.binaryType = 'arraybuffer'
-      ws.addEventListener('open', () => {
-        if (client.#closed) return
-        try {
-          if (ws.protocol !== 'lyune.v2') throw new Error('WssSubprotocolMismatch')
-          client.#handle = native.wss()
-          client.#poll()
-        } catch (e) { client.close(e) }
-      })
-      ws.addEventListener('message', ({ data }) => {
-        if (client.#closed) return
-        try {
-          if (!(data instanceof ArrayBuffer)) throw new Error('Expected binary WebSocket message')
-          native.feed(client.#handle, Buffer.from(data))
-          client.#drain()
-        } catch (e) { client.close(e) }
-      })
-      ws.addEventListener('error', () => client.close(new Error('WssConnectionFailed')))
-      ws.addEventListener('close', ({ code }) => client.close(new Error('WssClosed (' + code + ')')))
+      const ws = createWebSocket ? createWebSocket(url, SUBPROTOCOL) : new WebSocket(url,
+        origin ? { protocols: [SUBPROTOCOL], headers: { Origin: origin } } : SUBPROTOCOL)
+      client.#attachWebSocket(ws)
     })
     return client
+  }
+
+  #attachWebSocket(ws) {
+    this.#socket = ws
+    ws.binaryType = 'arraybuffer'
+    ws.addEventListener('open', () => {
+      if (this.#closed) return
+      try {
+        if (ws.protocol !== SUBPROTOCOL) throw new Error('WssSubprotocolMismatch')
+        this.#handle = native.wss()
+        this.#poll()
+      } catch (e) { this.close(e) }
+    })
+    ws.addEventListener('message', ({ data }) => {
+      if (this.#closed) return
+      try {
+        if (!(data instanceof ArrayBuffer)) throw new Error('Expected binary WebSocket message')
+        native.feed(this.#handle, Buffer.from(data))
+        this.#drain()
+      } catch (e) { this.close(e) }
+    })
+    ws.addEventListener('error', () => this.close(new Error('WssConnectionFailed')))
+    ws.addEventListener('close', ({ code }) => this.close(new Error('WssClosed (' + code + ')')))
   }
 
   /** Fall back only before a session is established, on a Raw connection deadline. */
@@ -131,30 +171,16 @@ export class Client extends EventEmitter {
     const ms = deadline(timeoutMs)
     signal?.throwIfAborted()
     const id = native.request(this.#handle, dest, group, key, noResponse ? 1 : 0, Buffer.from(body))
-    return new Promise((resolve, reject) => {
-      const cancel = reason => {
-        if (!this.#pending.has(id)) return
-        this.#settle(id, null, reason)
-        try { native.cancel(this.#handle, id); this.#drain() } catch (e) { this.close(e) }
-      }
-      const onAbort = () => cancel(signal.reason)
-      const timer = setTimeout(() => cancel(new Error('RequestTimeout')), ms)
-      this.#pending.set(id, { resolve, reject, cleanup() {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', onAbort)
-      } })
-      signal?.addEventListener('abort', onAbort, { once: true })
-      try { this.#drain() } catch (e) { this.close(e) }
-    })
+    const result = this.#pending.wait(id, ms, signal, streamId => this.#cancel(streamId))
+    try { this.#drain() } catch (e) { this.close(e) }
+    return result
   }
 
-  #settle(id, result, error) {
-    const entry = this.#pending.get(id)
-    if (!entry) return
-    this.#pending.delete(id)
-    entry.cleanup()
-    if (error !== undefined) entry.reject(error)
-    else entry.resolve(result)
+  #cancel(id) {
+    try {
+      native.cancel(this.#handle, id)
+      this.#drain()
+    } catch (e) { this.close(e) }
   }
 
   #drain() {
@@ -163,15 +189,15 @@ export class Client extends EventEmitter {
       if (!m) return
       switch (m.kind) {
         case WIRE:
-          if (this.#socket.bufferedAmount + m.body.length > 8 * 1024 * 1024) throw new Error('WssSendQueueFull')
+          if (this.#socket.bufferedAmount + m.body.length > MAX_BUFFERED_BYTES) throw new Error('WssSendQueueFull')
           this.#socket.send(m.body)
           break
         case PUSH: this.emit('push', m); break
         case EPHEMERAL: this.emit('ephemeral', m.body); break
-        case RESPONSE: this.#settle(m.streamId, m); break
-        case ACCEPTED: this.#settle(m.streamId, null); break
-        case REJECTED: this.#settle(m.streamId, null, new GatewayError('Gateway rejected request', m)); break
-        case RESET: this.#settle(m.streamId, null, new GatewayError('Stream reset (' + m.errorCode + ')', m)); break
+        case RESPONSE: this.#pending.settle(m.streamId, m); break
+        case ACCEPTED: this.#pending.settle(m.streamId, null); break
+        case REJECTED: this.#pending.settle(m.streamId, null, new GatewayError('Gateway rejected request', m)); break
+        case RESET: this.#pending.settle(m.streamId, null, new GatewayError('Stream reset (' + m.errorCode + ')', m)); break
       }
     }
   }
@@ -185,7 +211,7 @@ export class Client extends EventEmitter {
       this.#connecting.reject(reason)
       this.#connecting = undefined
     }
-    for (const id of this.#pending.keys()) this.#settle(id, null, reason)
+    this.#pending.close(reason)
     if (this.#handle) native.close(this.#handle)
     this.#socket?.close()
     this.emit('closed', reason)

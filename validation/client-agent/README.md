@@ -24,3 +24,9 @@ go run . --config config/client-agent.json
 ```
 
 `gateway_address` 是 Gateway 的 UDP/QUIC 地址，`server_name` 必须匹配 Gateway 证书的 SAN。只有开发自签名证书无法在本机信任时才使用 `insecure_skip_verify: true`。agent 只应监听 loopback，不是远程管理 API，也不是生产客户端 SDK。
+
+## 代码入口
+
+`internal/agent/server.go` 组装 HTTP 路由。真实 IM 的命令、HTTP 适配、会话、推送和事件队列分别在 `im.go`、`im_http.go`、`im_session.go`、`im_push.go` 与 `im_events.go`。每个会话保留最近 512 条事件，每个轮询者使用自己的游标。持久聊天记录仍从 Reactor 读取。
+
+协议验证使用 `exchange.go` 和 `probe.go`，实际认证、请求与推送共用 [Go SDK](../sdk)。从仓库根目录执行 `./validation/run-core-tests.sh` 可复验 Raw QUIC 与 WSS 的半关闭行为。

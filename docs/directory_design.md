@@ -2,7 +2,7 @@
 
 ## 1. 组件化分层思想
 
-整个网关由一层层「组件」组成。每个组件是一个目录，满足：
+以 `src/` 的一级子目录为组件。阅读时先看公开入口，再看持有状态的类型，最后读回调和错误路径。
 
 - 通过一个 `mod.zig` 暴露清晰的公共接口，外部只依赖 `mod.zig`，不直接伸手进内部文件；
 - 依赖通过参数注入（allocator、io、config、其它组件的接口），不依赖隐藏的全局单例；
@@ -16,7 +16,8 @@
 ```
 app/          组合根：加载配置、装配组件、拉起进程
   │
-worker/       数据面 per-core：会话、认证、Exchange、路由与消息聚合
+worker/       单个事件循环的运行时与数据面，会话、认证、Exchange 和投递
+client/       原生客户端核心，供 C ABI 和 Node/Electron 绑定使用
 wss/          浏览器/TCP 客户端 binding：TLS、WebSocket、逻辑多流、有界队列
 session/      客户端 binding 与 Worker 共享的纯会话契约
 control/      控制面：节点/Worker 生命周期（网关集群自身，不含后端寻址）
@@ -28,149 +29,55 @@ io/           I/O 与内核态分流：事件循环、reuseport、CID、跨 Work
 foundation/   基础设施：配置、错误、网络地址、时间、异步 DNS
 ```
 
-## 3. 目录结构
+## 3. 从改动目标找到入口
 
-```
-lyune-gateway/
-├── build.zig                     # 构建：编译 picoquic/picotls/c-ares/BoringSSL + reuseport.c + 主程序
-├── build.zig.zon                 # 固定依赖（libxev / c-ares / boringssl）
-├── server.crt / server.key       # 测试用 TLS 证书/私钥
-│
-├── src/
-│   ├── main.zig                  # 仅命令行解析，随后交给 app 装配层
-│   │
-│   ├── app/                      # 组合根（应用装配层）
-│   │   ├── mod.zig               # serve()：加载配置 → 装配 → 运行
-│   │   ├── config.zig            # RuntimeConfig：原始配置 → 组件可用配置
-│   │   ├── reload.zig            # SIGHUP 热加载：校验并发布新增的后端、realm、别名与路由
-│   │   └── bootstrap.zig         # 进程/Worker 编排：Coordinator、socket 组、启动闸门
-│   │
-│   ├── worker/                   # 数据面 per-core 组件
-│   │   ├── mod.zig               # 只暴露 Worker 数据面模块，不再反向导出具体 binding
-│   │   ├── worker.zig            # GatewayWorker：装配 + 生命周期 + 优雅停机 + 后端回程分派
-│   │   ├── ingress.zig           # 客户端上行：分帧、按 dest_kind 分派、交换状态与错误分级
-│   │   ├── egress.zig            # 后端下行：接纳后端主动流、.peer/.multicast 扇出、跨位置转投、后端控制交换
-│   │   ├── peer_link.zig         # 节点间应用层投递的出站链路（对等网关节点，mTLS）
-│   │   ├── inflight.zig          # 在途请求表：回程映射 + 认证等待表 + 上限与三条回收路径
-│   │   ├── auth.zig              # 接入认证：委托后端认证服务、判定结果、亲和重定向
-│   │   ├── lifecycle.zig         # 连接级 online/offline 与 presence 租约
-│   │   ├── push_session.zig      # 后端流式推送冻结后的目标会话状态
-│   │   └── connection.zig        # ConnectionContext + 定容会话槽位池 + dest/组播成员索引 + ConnToken
-│   │
-│   ├── session/                  # 客户端传输无关会话契约
-│   │   ├── mod.zig               # 统一导出契约
-│   │   ├── handle.zig            # Worker-local slot/generation SessionHandle
-│   │   ├── transport.zig         # type-erased TransportSession I/O vtable
-│   │   └── binding.zig           # Handler / Acceptor：binding 与 Worker 的双向端口
-│   │
-│   ├── wss/                      # TLS/TCP/WebSocket 客户端 binding
-│   │   ├── mod.zig
-│   │   ├── listener.zig          # accept、TLS/Upgrade、会话 lifecycle 与 I/O adapter
-│   │   ├── websocket.zig         # RFC 6455 Upgrade、frame 和分片重组
-│   │   ├── envelope.zig          # logical stream record
-│   │   ├── output_queue.zig      # 每会话有界可靠队列与 ephemeral 过载策略
-│   │   └── tls.zig               # BoringSSL memory-BIO 封装
-│   │
-│   ├── control/                  # 控制面组件
-│   │   ├── mod.zig               # 暴露 Coordinator 与 membership
-│   │   ├── coordinator.zig       # 进程级控制面：生命周期 + 本机交接器 + membership/forward
-│   │   └── membership/           # SWIM/anti-entropy/Lifeguard、codec、UDP runner、模拟器
-│   │
-│   ├── backend/                  # 后端出口组件
-│   │   ├── mod.zig               # 暴露 BackendTransport / Registry / DirectTransport
-│   │   ├── transport.zig         # BackendTransport 接口（vtable 多态）
-│   │   ├── registry.zig          # TransportPath + ScopedRoute → Transport 实例映射（每 Worker 私有）
-│   │   ├── catalog.zig           # 路由声明目录：定容 + 原子长度，进程级共享，可运行期追加
-│   │   ├── factory.zig           # 每 Worker 的直连实例工厂与仓库（实例只能在自己线程上建）
-│   │   ├── pool.zig              # 每 Worker 一份的共享传输设施：按 TLS/QUIC 参数复用客户端，共享接收槽位池
-│   │   └── direct.zig            # 直连实现：每 Worker/ScopedRoute 一个实例，内部管理副本
-│   │
-│   ├── protocol/                 # 帧协议组件
-│   │   ├── mod.zig
-│   │   ├── frame.zig             # 帧头 / FrameType / DestKind / Flags / ControlType 定义
-│   │   ├── body.zig              # 网关会解析的 Body 结构：准入前缀、目标列表
-│   │   ├── codec.zig             # FrameEncoder / FrameScanner（就地逐帧扫描）
-│   │   └── framing.zig          # 上行分帧：逐帧 drain + 跨回调残帧 spill
-│   │
-│   ├── reactor/                  # 事件反应堆组件
-│   │   ├── mod.zig
-│   │   ├── server.zig            # ServerDriver：组装 Endpoint + IoLoop，驱动收发循环与 CID 选路
-│   │   ├── return_path.zig       # L4 回程状态：owner 侧回程路由 + ingress 侧回包授权
-│   │   └── client.zig            # AsyncClient：网关主动连接后端的异步客户端
-│   │
-│   ├── quic/                     # QUIC 引擎组件（picoquic 封装）
-│   │   ├── mod.zig
-│   │   ├── c.zig                 # @cImport 绑定、类型别名、DCID 解析
-│   │   ├── endpoint.zig          # Endpoint：picoquic 上下文与 C 回调分发、CID 签发
-│   │   ├── connection.zig        # Connection：picoquic_cnx_t 封装
-│   │   ├── session.zig           # Raw QUIC → TransportSession adapter
-│   │   ├── stream.zig            # Stream 操作句柄
-│   │   ├── config.zig            # QUICConfig / 拥塞算法
-│   │   └── client.zig            # 基于内置循环的同步客户端
-│   │
-│   ├── io/                       # I/O 与内核态分流组件
-│   │   ├── mod.zig
-│   │   ├── loop.zig              # IoLoop：libxev UDP 收发 + 定时器 + sendmmsg 批量发送
-│   │   ├── reuseport.c / .zig    # Linux classic BPF reuseport 分类器
-│   │   ├── cid.zig               # CID v1 编解码（node + Worker 归属）
-│   │   ├── handoff.zig           # 跨 Worker 交接：LocalPacketRouter（原始包）+ MessageRouter（应用消息）
-│   │   └── forward.zig           # HMAC、防重放、request/response 双向节点隧道 v1
-│   │
-│   └── foundation/               # 基础设施组件
-│       ├── mod.zig
-│       ├── config.zig            # GatewayConfig 定义、JSON 加载与校验
-│       ├── errors.zig            # 线程本地错误处理框架
-│       ├── net.zig               # 地址与 sockaddr 转换
-│       ├── placement.zig         # 选址：(realm, dest_id) 的 home 节点 + Raw QUIC Worker 提示
-│       ├── quota.zig             # 按 realm 的加权准入：共享定容池上的公平上限
-│       ├── realm.zig             # 隔离域：SNI → RealmId 解析表
-│       ├── time.zig              # 时间戳
-│       └── resolver/             # 异步 DNS 子组件
-│           ├── mod.zig           # Resolver 接口 + Cares 实现导出
-│           └── cares.zig         # c-ares 异步实现
-│
-├── config/
-│   ├── gateway.json              # 默认本地开发配置
-│   └── validation-*.json         # Mac IM、协议与压力验证配置
-├── docs/                         # 架构、协议、目录文档
-└── libs/                         # picoquic / picotls（git submodule）
-```
+以下路径均从仓库根目录开始。流程图和生命周期见 [运行时执行流](execution_flow.md)。
 
-## 4. 各组件职责
+| 要修改的内容 | 入口 | 需要一起检查 |
+| --- | --- | --- |
+| 构建目标、C 依赖、系统 SDK | [build.zig](../build.zig) | `build/native.zig` 装配依赖，`sources.zig` 维护源文件清单，`macos.zig` 选择本机构建头文件。`libs/` 由子模块管理 |
+| 配置、启动和重载 | [src/app/mod.zig](../src/app/mod.zig) | `foundation/config.zig`、`app/config.zig`、`bootstrap.zig`、`listeners.zig`、`reload.zig` 和 `config/` 样例 |
+| 线格式、前缀或响应模式 | [src/protocol/mod.zig](../src/protocol/mod.zig) | `validation/sdk/protocol`、`validation/web-client/src/wss` 和协议样本 |
+| 会话事件和传输能力 | [src/session/mod.zig](../src/session/mod.zig) | `quic/session.zig`、`wss/transport.zig`、`worker/bindings.zig` |
+| 鉴权、服务调用或推送 | [src/worker/mod.zig](../src/worker/mod.zig) | 先定位下表中的状态所有者，再读对应的 `worker/tests/` 用例 |
+| 直连副本与后端调度 | [src/backend/mod.zig](../src/backend/mod.zig) | `router.zig`、`direct.zig`、`replica.zig` 和 `integration_test.zig` |
+| 原生客户端及语言绑定 | [src/client/mod.zig](../src/client/mod.zig) | `src/client_sdk.zig`、`src/client/lyune_client.h` 和 `bindings/node/` |
+| Go 客户端、后端及示例应用 | [validation/go.work](../validation/go.work) | [Go SDK](go_sdk.md)、`validation/client-agent/`、`validation/reactor/`、`validation/web-client/` |
 
-### app/ — 组合根
+## 4. 网关组件职责
 
-`main.zig` 只解析命令行；`app.serve` 负责加载配置、`app.config.prepare` 装配 `RuntimeConfig`、`app.bootstrap.run` 组装并运行网关。所有组件在此拼装，除装配外不含业务逻辑。
+### app/ 和 worker/ 的分界
 
-### worker/ — 数据面 per-core
+`main.zig` 解析命令行。`app.serve` 读取配置，`app.config.prepare` 创建运行时配置，`app.bootstrap.run` 组装进程。多 Worker 启动时，[app/listeners.zig](../src/app/listeners.zig) 预绑定每个 Worker 的客户端、节点和 WSS 套接字。启动闸门放行后，每个线程只取走自己的一组。`GatewayWorker.Options` 接收 QUIC 套接字、共享对象和容量。应用随后接入后端工厂和可选的 WSS 监听器。
 
-`GatewayWorker` 独占一个事件循环、一套 picoquic 上下文与连接表，注册新连接/流数据/连接关闭三类回调，同时消费本地跨 Worker 交接队列。
-
-按关注点分成几个文件，切分依据是"谁拥有状态"而不是行数：
-
-- `ingress.zig` —— 上行半边：把字节切成完整帧，按 `frame_type` 与 `dest_kind` 分派（`.gateway` 本地处理、`.service` 开后端流并追加、`.peer` / `.multicast` 越权拒绝）。按流维护交换状态，并据此把错误分成"关连接"与"回错误帧"两级，见 `docs/protocol_design.md` §7.5。
-- `egress.zig` —— 下行半边：接纳后端主动发起的流（`.peer` / `.multicast` 推送与后端 → 网关控制交换的载体），重组成完整帧后按 `dest_kind` 分派。`.peer` 跨节点按 `placement` 选择 home 节点，目标节点内让全部 Worker 查各自的线程私有连接索引；`.multicast` 广播到所有位置。跨节点走 `peer_link.zig` 的 QUIC+mTLS 链路。转投过来的消息只做本地投递、绝不再次选址——这是防环的核心机制。
-- `inflight.zig` —— 拥有后端流到客户端流的回程映射与认证等待表。这两张表是无界内存增长的防线，回收有三条路径（正常 fin、连接关闭、超时兜底），任何一条漏了都不会立刻报错，因此状态与回收逻辑必须放在一起并单独测试。
-- `auth.zig` —— 接入认证：原样转发 auth_request 给后端认证服务，网关不解析 token，只从响应的定长前缀里取两个自己的字段（可寻址的 `dest_id` 与准入有效期）。
-- `connection.zig` —— 会话上下文、定容槽位池，以及 `dest_id → [connection]` 索引。索引的链表节点就是槽位本身，因此不需要任何额外分配。
-- `worker.zig` —— 装配、生命周期、优雅停机，以及把后端回程事件按归属分给三条路径（认证响应 / 请求响应 / 后端推送）。
-
-回程的**分派**留在 `worker.zig` 而不是并进 `egress.zig`：它与上行共享 `inflight` 里的映射，"插入必须配平删除"这条不变量分到两个文件反而更难看清。`egress.zig` 只拥有推送这一条路径的状态。
+| `src/worker/` 文件 | 持有的状态或执行的工作 |
+| --- | --- |
+| [worker.zig](../src/worker/worker.zig) | 事件循环、QUIC 驱动、节点链路、通知、定时任务和停机。先从 `run` 看注册顺序 |
+| [data_plane.zig](../src/worker/data_plane.zig) | 每个 Worker 一份 `DataPlane`，持有连接表、回程表、后端路由器、推送和放置状态。借用协调器、时钟及可选节点链路 |
+| [bindings.zig](../src/worker/bindings.zig) | 将 Raw QUIC 回调和 `session.Handler` 转成数据面事件，关闭时按会话代次清理 |
+| `context.zig`、`connection.zig`、`index.zig`、`groups.zig` | 单会话状态、槽位与代次、连接及目标索引、组成员关系。索引复用 `foundation.FixedIndex` 的探测与删除逻辑 |
+| [ingress.zig](../src/worker/ingress.zig) 与 `ingress/` | 管理输入流、FIN、RESET 和 STOP。`buffers` 管残帧，`dispatch` 管 OPEN 与权限，`service` 绑定及续写后端流，`channels` 管临时数据 |
+| `auth.zig`、`lifecycle.zig` | 委托认证、解析 grant、发布在线和离线、撤销准入及关联的成员关系 |
+| [inflight.zig](../src/worker/inflight.zig) 与 [responses.zig](../src/worker/responses.zig) | 前者拥有认证等待和请求回程表，后者按归属处理后端事件，统一负责取消、超时和副本故障后的收尾 |
+| [egress.zig](../src/worker/egress.zig) 与 `delivery/` | 接收后端推送和交接。`routes` 选址，`fanout` 本地投递，`report` 汇总结果，`control` 处理踢线及绑定，`streaming` 管流式投递 |
+| `push_state.zig`、`push_session.zig`、`peer_link.zig` | 分别管理推送重组、跨帧投递关系、跨节点 QUIC/mTLS 链路。转交后的消息只做本地处理 |
+| `maintenance.zig`、`placement.zig` | 限量扫描放置漂移、准入过期和租约刷新，维护当前放置视图 |
+| [tests/fixture.zig](../src/worker/tests/fixture.zig) | 在无监听套接字的环境中组装数据面，按连接、上行、服务、推送、组播、节点与数据报分组验证 |
 
 ### session/ — 客户端会话契约
 
 `session/` 不导入 Worker、WSS 或 picoquic，是具体 binding 与业务状态之间的稳定边界：
 
 - `TransportSession` 是非拥有 `ptr + vtable`，统一 write/open/ephemeral/reset/stop/discard/close；
-- 主动 exchange id 的 1/5/9…分配集中在契约，binding 不各自复制；
+- `stream.zig` 定义双向流角色与合法编号，客户端发起的流为 0、4、8…，网关发起的流为 1、5、9…；
 - `Handler` 把已建立会话事件送给 Worker，`Acceptor` 让 Worker 启停/维护 app 持有的 listener；
 - `SessionHandle` 只表示 Worker 槽位与 generation，不泄漏 fd、TLS 对象或 QUIC 指针。
 
 ### wss/ — WSS/TCP 客户端 binding
 
-本目录只拥有 TCP、BoringSSL、HTTP Upgrade、RFC 6455、WSS envelope 与每会话输出队列。
-它依赖 `session.Handler`，但不 import Worker；Worker 反向只调用 `TransportSession` 和
-`Acceptor`，具体 listener 由 app 同时持有并装配。新增第三种 binding 应复用这个形态。
+`listener.zig` 管监听、TLS 上下文和连接列表。`connection.zig` 驱动单个连接的 TCP、TLS 和明密文收发。`upgrade.zig` 校验 HTTP Upgrade、Host、SNI 和 Origin。`websocket.zig` 处理 WebSocket 帧，`envelope.zig` 处理 Lyune 记录，`streams.zig` 管流号和生命周期，`output_queue.zig` 执行输出限额。
+
+`transport.zig` 向数据面提供 `TransportSession`。应用把 `session.Handler` 传给监听器，并把 `Acceptor` 交给 Worker。两侧都不需要知道对方的具体运行时类型。
 
 ### control/ — 控制面
 
@@ -184,9 +91,13 @@ lyune-gateway/
 
 控制面只关心网关集群自身，不参与后端寻址——后端副本寻址是各 Transport 实例的内部私事（见 `docs/architecture.md` 第 5 章路由模型）。
 
+`membership/` 的 `runner.zig` 驱动时钟和 I/O。`swim.zig` 执行协议步骤，`events.zig` 比较版本并管理怀疑证据，`probe.zig` 选探测目标，`gossip.zig` 选择和编码传播事件，`anti_entropy.zig` 处理分片同步。`table.zig` 是成员视图的唯一写入点。跨线程读者用 `lookup` 取单个槽位的一致副本。`sim.zig` 提供确定性多节点测试。
+
 ### backend/ — 后端出口
 
-`BackendTransport` 是网关到后端的统一接口（resolve/send/receive/close），实现类型只表达传输方式语义；每个 Worker 的 `TransportRegistry` 维护 `ScopedRoute(realm, RouteId) → Transport` 的一一映射，是隔离域、使用场景与传输实例的唯一交汇点。`DirectTransport` 对每个 Worker-local `ScopedRoute` 建立独立实例，实例内部用连接池按 host:port 管理本服务的副本连接。中继（NATS 等）实现后续新增文件即可。
+- `RouteCatalog` 保存可用路由。`Router` 管理每个 Worker 的 `TransportRegistry`，把 `(TransportPath, ScopedRoute)` 绑定到一个 `BackendTransport`。初始安装和重载后第一次使用共享安装逻辑。
+- `DirectFactory` 创建 `DirectTransport`。一个实例服务一个作用域路由，`replica.zig` 管每个副本的解析、建连、发送和故障。`readiness.zig` 聚合路由就绪通知。
+- `pool.zig` 维护 Worker 共享的 QUIC 资源。`receive.zig` 管接收槽、每连接队列及借用归还。后端流句柄由 `replica.Handle` 编解码，后续帧沿原绑定发送。
 
 ### protocol/ — 帧协议
 
@@ -206,31 +117,21 @@ picoquic 的 Zig 封装。`Endpoint` 在 CID 回调中调用 `io/cid.zig` 签发
 
 ### io/ — I/O 与内核态分流
 
+[io/socket.zig](../src/io/socket.zig) 统一设置非阻塞和 close-on-exec 标志，负责端口绑定与实际地址查询。多 Worker 监听器复用端口，成员通信与转发隧道独占端口。
+
 `IoLoop` 基于 libxev（macOS kqueue / Linux io_uring），Linux 下 `sendmmsg` 批量发送。`reuseport` 提供内核态 CID 分流；`cid` 负责 CID v1 编解码；`handoff` 提供误分流兜底的有界包交接；`forward` 负责带 HMAC、目标绑定和防重放的 request/response 双向节点隧道 v1，其 Worker 本地回程状态见 `reactor/return_path.zig`。
 
 ### foundation/ — 基础设施
 
-不依赖任何业务代码，提供配置、错误、地址、时间、异步 DNS 等通用能力。
+`foundation` 提供配置、错误、网络地址、时间、定容索引、realm、配额与放置工具。配置和 realm 引用协议中的路由类型。`resolver/interface.zig` 定义异步 DNS 契约，`cares.zig` 实现它。
 
-## 5. 依赖关系
+## 5. 客户端、服务端 SDK 和依赖约束
 
-```text
-main -> app
-          +-> worker --------> session
-          +-> wss -----------> session
-          +-> control / backend / quic / io
+- Zig 客户端的 `session.zig` 管理交换状态，`events.zig` 管事件寿命，`raw.zig` 和 `wss.zig` 实现不同传输。`client.zig` 选择适配器，`abi.zig` 在 C ABI 边界转换类型。详见 [原生客户端 SDK](client_sdk.md)。
+- Go 的 `sdk/protocol` 负责帧和业务无关的二进制前缀，`sdk/internal/sequence` 管 OPEN 与 DATA 顺序。`sdk/client` 和 `sdk/backend` 共同依赖这两层。`reactor` 依赖服务端 SDK。SQLite、群和账号属于 `reactor/examples/im-sqlite`，HTTP 代理属于 `client-agent`。
+- React 的 `im/session.ts` 选择 `AgentSession` 或 `WssImSession`。`im/room.ts` 合并历史、命令响应和实时推送。`wss/` 独立处理握手、帧、信封与待完成的交换，界面不操作流号。
 
-worker -> control / backend / reactor / protocol / quic / io / foundation
-wss    -> session / protocol / foundation
-quic   -> session / io / foundation
-backend -> reactor / protocol / quic / foundation
-reactor -> quic / io / foundation
-```
-
-最关键的不变量是 `worker -> session <- wss`：两侧不互相导入，只有 app 组合根知道具体
-listener 和 Worker 并连接端口。`session/` 本身无项目内依赖。`io` 与 `quic` 之间仍有少量
-同层协作（`io/loop` 使用 QUIC 时间工具，`quic/endpoint` 使用 `io/cid`）；后续若要彻底
-消除这一同层环，应先提取独立的 packet/time contract，不能靠移动文件掩盖。
+在根目录运行 `node validation/check-architecture.mjs`。检查覆盖 `src/` 内显式 Zig 文件导入的路径、环和组件入口，以及 Go SDK 与 Reactor 的直接生产依赖。`protocol` 和 `session` 没有仓库内下层依赖。`io` 只依赖 `foundation`，QUIC 时钟由驱动层接入。具体的检查规则见 [check-architecture.mjs](../validation/check-architecture.mjs)。新增组件时同步说明它的职责和允许的依赖。
 
 ## 6. 实现状态
 

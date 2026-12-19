@@ -217,3 +217,32 @@ func TestSDKLocalAndConnectionUploadErrorsAreNotSuppressed(t *testing.T) {
 		}
 	}
 }
+
+func TestCallerCancellationInterruptsResponseWithoutDeadline(t *testing.T) {
+	for _, mode := range []string{"oneshot", "body", "none"} {
+		t.Run(mode, func(t *testing.T) {
+			stream, _ := newCancellationStream(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, err := runSDKCancellationMode(t, mode, ctx, stream)
+				result <- err
+			}()
+			select {
+			case <-stream.closed:
+				cancel()
+			case <-time.After(2 * time.Second):
+				t.Fatal("upload never finished")
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) || !stream.readCancel {
+					t.Fatalf("cancel returned %v, read canceled %v", err, stream.readCancel)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("caller cancellation left stream blocked")
+			}
+		})
+	}
+}

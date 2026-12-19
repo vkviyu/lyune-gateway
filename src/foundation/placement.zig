@@ -35,7 +35,7 @@
 //! 是最终一致的。视图不一致的窗口里两次计算会得到不同答案，表现是消息静默丢失。
 //! 用 HRW（见下）把漂移范围限制到最小是必要的第一道，成员变更后的**双查**是第二道
 //! （`prev_nodes` / `previousHomeNode`），而第三道是**把漂移的连接重新归位**
-//! （`worker.zig` 的 `rehomeDrifted`）。
+//! （`maintenance.zig` 的 `rehomeDrifted`）。
 //!
 //! 三道各自解决不同的一半，缺一不可：
 //!
@@ -212,7 +212,7 @@ pub const View = struct {
     ///
     /// 窗口里同样放宽到"任一"，但理由不同：此刻本节点的视图可能比别人新也可能比别人
     /// 旧，按一份不稳定的视图去重定向会让客户端在两个节点之间来回弹。窗口内两个位置
-    /// 都算合法，窗口一过再由漂移巡检（`worker.rehomeDrifted`）统一赶回去。
+    /// 都算合法，窗口一过再由漂移巡检（`Maintenance.rehomeDrifted`）统一赶回去。
     pub fn isHomeNode(self: View, realm: u16, dest_id: u64) bool {
         const list = self.candidates(realm, dest_id);
         if (list.len == 0) return true;

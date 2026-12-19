@@ -1,7 +1,7 @@
 //! 客户端接入传输的最小会话接口。
 //!
 //! 本文件只定义传输无关契约。Raw QUIC 的适配器在 `quic/session.zig`，WSS 的适配器
-//! 在 `wss/listener.zig`；因此新增 binding 只需实现同一张 vtable，不需要给这里增加
+//! 在 `wss/transport.zig`；因此新增 binding 只需实现同一张 vtable，不需要给这里增加
 //! 一个新的 union 分支，也不会让 WSS 间接依赖 picoquic。
 
 const std = @import("std");

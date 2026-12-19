@@ -31,10 +31,10 @@ Native client -- lyune/2 Raw QUIC ---------+
                                              +-> session contract
 Browser/fallback -- lyune.v2 WSS/TCP -------+        |
                                                      v
-                                             GatewayWorker
-                                   connection / auth / ingress / egress
+                                     GatewayWorker → bindings
+                                     DataPlane → ingress / responses / egress
                                                      |
-                                      ScopedRoute -> Registry
+                                  ScopedRoute -> Router -> Registry
                                                      |
                                               BackendTransport
                                                      |
@@ -64,7 +64,7 @@ Worker 0   Worker 1  ... Worker N  Worker 0 Worker 1 ... Worker N
    |          |          |             |       |
    + xev.Loop + ServerDriver            + WSS Listener
    + ConnectionManager                  + session contract
-   + ingress/egress/inflight/auth/lifecycle
+   + DataPlane / bindings / maintenance
    + TransportRegistry/DirectFactory/BackendPool
 ```
 
@@ -76,43 +76,24 @@ Worker 0   Worker 1  ... Worker N  Worker 0 Worker 1 ... Worker N
 
 ### 3.2 客户端接入与 QUIC 驱动结构
 
-Raw QUIC 的每个线程内部处理分为三层；WSS 则在同一 `xev.Loop` 上完成 TCP/TLS/Upgrade，
-随后两者都进入 `session.Handler`：
+[GatewayWorker](../src/worker/worker.zig) 负责启动驱动、通知和定时器。它在固定地址上安装回调，借给回调的是 [DataPlane](../src/worker/data_plane.zig)。这个对象拥有本线程的业务状态，可以在测试中注入时钟和内存传输，独立验证请求、响应、推送和关闭。
 
-```
-┌──────────────────────────────────────────────────────┐
-│                  GatewayWorker (业务层)                │
-│  职责：连接管理、认证、逐帧分派、上下行路由             │
-│  组件：ConnectionManager, framing.drainFrames          │
-├──────────────────────────────────────────────────────┤
-│                  ServerDriver (驱动层)                 │
-│  职责：组装 Endpoint + IoLoop，驱动事件循环             │
-│  核心：收包 → 协议处理 → 发包 → 定时器更新              │
-│  发送：GSO 缓冲区 64KB，批量最多 64 包                  │
-├──────────────────────────────────────────────────────┤
-│                  IoLoop (传输层)                       │
-│  职责：基于 libxev 的 UDP 收发、定时器、异步通知        │
-│  平台：macOS kqueue / Linux io_uring                   │
-│  优化：Linux sendmmsg 批量发送                          │
-└──────────────────────────────────────────────────────┘
+```text
+Raw QUIC
+  IoLoop → ServerDriver.handleUdpRecv → routeInbound
+    → handleOwnedPacket → Endpoint → picoquic
+    → bindings.handleNewConnection / handleStreamData / handleConnectionClose
+    → DataPlane / ingress
+
+WSS
+  Listener → Connection → TLS → HTTP Upgrade
+    → WebSocket binary → envelope → session.Handler
+    → bindings → DataPlane / ingress
 ```
 
-事件驱动流程：
+两种传输共用 `DataPlane.acceptClientSession`、认证、路由、回程和生命周期。业务层使用带代次的 `SessionHandle` 找到会话，调用 `TransportSession` 回写。具体的 QUIC 回调键和 WSS 连接对象只在适配层解释。
 
-```
-UDP 包到达
-  → IoLoop.recvCallback (libxev kqueue/io_uring 事件)
-    → ServerDriver.internalOnUdpRecv
-      → Endpoint.handleIncomingPacket (picoquic 协议栈处理)
-      → ServerDriver.processQuicEvents
-        → flushPendingPackets (批量发包)
-        → updateTimer (调度下一次唤醒)
-      → 回调 GatewayWorker.handleNewConnection / handleStreamData / handleConnectionClose
-```
-
-WSS 对应流程为 `TCP accept → TLS → HTTP Upgrade → WebSocket binary → envelope record →
-session.Handler`。反向发送统一经 `TransportSession` vtable；因此 ingress/egress 不知道本次
-Exchange 使用真实 QUIC stream 还是 WebSocket logical stream。
+原始包先按 CID 判断归属，再进入本地 picoquic。`ServerDriver.processQuicEvents` 驱动待发包和协议定时器。后端回程发生在独立的回调中，`responses.poll` 完成后由 Worker 显式调用 `flushApplicationWrites`，避免客户端等待下一轮 QUIC 定时器。
 
 ### 3.3 Connection ID 线程路由
 
@@ -217,7 +198,7 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 一个 DirectTransport 实例 = 一个逻辑服务的直连出口：
 
-- 实例的配置就是该服务的全部后端副本（endpoints 列表），内部按 host:port 去重管理本路由的 BackendConn；
+- 实例的配置就是该服务的全部后端副本（endpoints 列表），内部按 host:port 去重管理本路由的 `Replica`；
 - 如何寻址、建连、选副本、复用连接，全部是实现的私事，注册表和 Worker 不感知、不参与；
 - 路由语义不进入实现内部：resolve / send 的 route 参数只是接口契约，实现内不用它做二次分流。
 
@@ -273,26 +254,21 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 ### 6.2 路由状态与共享传输设施
 
-每个 `DirectTransport` 实例私有地管理本路由的 endpoint 列表、连接状态机与接收队列；
-同一 Worker 内所有实例共享一个 `BackendPool` 提供的 QUIC client/socket/picoquic context、
-GSO 缓冲和有界接收槽位。共享的是昂贵设施，不是 RouteId、stream 或队列归属：
+`Router` 负责查表、安装和维护。每个 `DirectTransport` 拥有一组副本。每个 `Replica` 管理一个目标的 DNS、握手、连接代次、退避和接收队列。`Readiness` 对一次解析只通知一次，任一副本可用即成功，所有参与副本失败才报告失败。业务请求只选择已经就绪的副本，未就绪时明确失败。
 
-```
-┌──────────────────────────────────────────┐
-│ Worker-local BackendPool                  │
-│  ├── shared AsyncClient / QUIC context    │
-│  ├── cnx -> owning BackendConn index      │
-│  └── bounded receive slot arena           │
-│        ▲                         ▲         │
-│        │                         │         │
-│ DirectTransport A          DirectTransport B│
-│ Route A conns/queues       Route B conns/queues│
-└──────────────────────────────────────────┘
+```text
+Worker
+  ├── Router → TransportRegistry → DirectTransport A → Replica 1, 2
+  │                            └→ DirectTransport B → Replica 3
+  └── BackendPool
+        ├── ClientIdentity → AsyncClient / UDP / picoquic
+        ├── cnx → callback owner
+        └── shared receive slots → individual FIFO queues
 ```
 
-BackendPool 根据 cnx 把 callback 精确交回拥有它的 BackendConn；每条连接的字节顺序、
-realm 配额和队列仍独立。所有共享者的 TLS client identity 必须一致，不一致时明确拒绝，
-避免静默复用错误证书。
+`BackendPool.acquireClient` 按 ALPN、证书与校验配置、空闲超时和拥塞算法分组。配置一致才复用同一组的 UDP socket 和 QUIC 上下文。组间共享 Worker 的接收槽位和配额。`receive.zig` 保证整段接收或整段拒绝，分片时只在末片设置 FIN。
+
+一次交换开流后绑定到具体传输实例和副本代次。连接失败时，已入队数据先交给 Worker。每个副本独立保留一条待消费的故障记录，在消费完成前不重连。`responses.zig` 用选择器收尾这一代的交换，释放配额和借用的接收槽位。
 
 ## 7. 扩展性设计
 
@@ -333,17 +309,18 @@ main -> app (composition root)
           |      |
           |      +-> control / backend / protocol / reactor
           |                                  |
-          +--------------------------------> quic <-> io
+          +--------------------------------> quic --> io
                                                |      |
                                                +--+---+
                                                   v
                                              foundation
 ```
 
-- app：加载配置、装配组件、拉起进程（`app/config.zig` 装配 RuntimeConfig，`app/bootstrap.zig` 编排 Coordinator/socket 组/多 Worker）
-- worker：数据面 per-core，传输无关客户端会话、流分发、认证、消息聚合
+- app：加载配置、装配组件、拉起进程（`app/config.zig` 装配 RuntimeConfig，`app/bootstrap.zig` 编排 Coordinator 和多 Worker，`app/listeners.zig` 管理监听端口的预绑定与交接）
+- worker 运行时持有驱动，数据面持有会话、交换、认证、路由和推送状态
+- client 复用 protocol、session 和传输适配，提供原生客户端与 C ABI
 - session：无具体 I/O 依赖的客户端会话身份、I/O vtable 与 binding/Worker 双向端口
-- wss：TLS/TCP/WebSocket/envelope binding，只依赖 session 契约，不导入 Worker
+- wss 处理 TLS/TCP、WebSocket 和 envelope，通过 session 契约向 Worker 报告事件
 - control：控制面，节点/Worker 生命周期、SWIM membership 与集群运行器
 - backend：后端出口，BackendTransport 接口 + 直连实现 + 路由注册表
 - reactor：事件反应堆，组装 Endpoint + IoLoop 驱动收发循环
@@ -352,31 +329,17 @@ main -> app (composition root)
 - io：事件循环、reuseport 分流、CID、本地交接与节点间 UDP 转发隧道
 - foundation：配置、错误、网络地址、时间、异步 DNS
 
-具体 binding 和 Worker 不互相导入，由 app 组合根同时持有并连接两侧端口。组件遵循统一
+应用装配 WSS 和 Worker。Raw QUIC 的具体回调集中在 Worker 运行时边界。组件遵循统一
 约定：单一 `mod.zig` 暴露接口、依赖注入、`init`/`deinit` 生命周期、可单独测试与替换。
 详见 [目录设计](directory_design.md) 与 [运行时执行流](execution_flow.md)。
 
-## 9. 初步结构审计结论与当前审计状态
+## 9. 审计着眼点
 
-截至 2026-08-30 的初步结构审查确认以下结构在当前基线中应保留：
+- 组合根持有配置和跨线程资源，每个 Worker 在线程内按逆序释放本地资源。
+- 重载目录和实际传输实例的寿命不同。已绑定的 DATA 只能回到原传输和原后端流。
+- 交换的请求和响应方向分别结束。批量清理先摘出条目再触发传输动作，避免重复归还配额。
+- 解密前的原始包纠偏和解密后的应用消息转交各有独立队列。后者抵达目标 Worker 后只做本地投递。
+- 在线状态按连接发布。多设备汇总和群权限由业务端维护。
+- `node validation/check-architecture.mjs` 核对公共入口、导入方向和循环引用。模块所有权见 [目录设计](directory_design.md)。
 
-- `app` 是唯一组合根，配置转换、socket 组、线程闸门和销毁顺序集中；
-- Worker 仍是线程私有状态的唯一 owner，按 connection/ingress/egress/inflight/auth/
-  lifecycle 拆分关注点是合理的；不按文件行数机械拆散一个状态所有者；
-- 解密前的原始包纠偏与解密后的应用消息投递保持两条线路；
-- `ScopedRoute -> BackendTransport` 与集群 membership 保持正交；
-- 在线状态按连接发布，不在网关内做多设备聚合或业务房间权威。
-
-本轮已经收敛的结构问题：
-
-- 客户端会话契约从 `worker/` 提升到顶层 `session/`；
-- WSS Listener 与 Worker 之间改为 `Handler`/`Acceptor` 端口，消除双向具体依赖；
-- `TransportSession` 从写死 Raw QUIC/WSS 的 union 改为类型擦除 vtable，Raw adapter
-  归入 `quic/session.zig`，`session/` 不再间接依赖 picoquic；
-- DirectFactory 在运行期 route 注册失败时回滚最后创建的实例，避免重试耗尽定容槽位；
-- placement/Coordinator 的 Worker 数量使用 `u16`，配置值 256 不再在内部表示层溢出。
-
-2026-09-01 起项目进入由所有者主导的源码逐行审计。上面的结论是当前阅读起点，不是对
-全部实现细节的最终背书。认证响应累计上限、UDP 有界发送、两段连接的端到端背压、
-membership 快照发布证明、热加载事务化等先作为待审计风险保留；未经证据排序不直接
-实施。范围、记录模板与完成条件见 [源码逐行审计](code_audit.md)。
+逐行审计仍在进行。重点包括 UDP 发送上界、跨两段连接的背压、故障隔离、并发成员快照和热加载失败时的状态。已处理问题和回归证据见 [源码逐行审计](code_audit.md)。

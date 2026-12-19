@@ -4,6 +4,8 @@
 >
 > 当前状态：Raw QUIC 与 WSS 的 Mac 自动化 M0–M18 均已通过。用户已在真实浏览器确认共享历史，以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；多传输双向实时互通的人工证据已经关闭，完整 UI 操作/负例清单仍单独跟踪。当前先暂停验证扩展，进入源码逐行审计；不进入远程 Linux，也不创建 release。
 
+最近一次 [组件化重构回归](#组件化重构回归) 包含独立 Reactor、双 Worker 的真实 React 操作、原生绑定和四个下游项目的接口复核。
+
 本文既是验证计划，也是持续更新的验证记录。它回答三个问题：当前真实链路怎样搭建、每一项怎样判定通过、实际执行时观察到了什么。设计能力是否存在仍以源码和 `status.md` 为准；本文件只记录真实进程与真实网络中的证据。多传输的代码边界与门禁以 [多传输客户端会话设计](transport_session_design.md) 为准。
 
 ## 1. 验证目标与边界
@@ -454,3 +456,47 @@ CI 不是当前阻断项。当前优先完成源码逐行审计和文档/实现�
 zig build -Doptimize=ReleaseSafe
 LYUNE_GATEWAY_BIN="$PWD/zig-out/bin/lyune_gateway" go -C validation test -race -count=1 -tags=integration ./sdk/... ./reactor/... ./reactor/examples/im-sqlite/... ./client-agent/...
 ```
+
+
+## 组件化重构回归
+
+2026-12-19 在 Apple Silicon Mac 上使用 Zig 0.16.0、Go 1.27.4、Node 24.22.3 和 Electron 41.1.1 复核。以下命令均在网关根目录执行，子模块已经初始化。本轮保留既有协议版本、认证配置和 SQLite 表结构。
+
+### 可重复执行的命令
+
+```bash
+node validation/check-architecture.mjs
+./validation/run-core-tests.sh
+./validation/run-core-tests.sh ReleaseSafe
+
+npm --prefix validation/web-client ci
+npm --prefix validation/web-client run build
+export ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+./validation/run-client-sdk-im.sh
+./validation/run-im-regression.sh --full
+```
+
+- [核心回归](../validation/run-core-tests.sh) 在本机临时端口启动 Go Reactor，使用一次性 SQLite。脚本将 `LYUNE_REACTOR_TEST_PORT` 传给 Zig 外部测试。手动执行 `zig build test -Denable-integration-tests=true` 时，若未指定该变量，需要有支持 echo 的 Reactor 监听 `127.0.0.1:8443`。常规 `zig build test` 跳过这一项。
+- [原生 SDK 验收](../validation/run-client-sdk-im.sh) 自行生成证书并启动两份独立后端。`ELECTRON_BIN` 按本机安装位置调整，未设置时只运行 Node 路径。
+- [IM 回归](../validation/run-im-regression.sh) 使用临时运行目录和数据库，复用演示配置的端口。先停止占用这些端口的演示实例。设置 `ELECTRON_BIN` 且浏览器信任本地开发证书时，会在两个独立渲染窗口中操作 React 界面。未设置时跳过页面验证。普通模式覆盖一、双 Worker 和混合消息，`--full` 追加容量、慢消费者、120 秒长流与进程故障恢复。成功时脚本清理临时文件，失败时打印保留路径。
+- 已安装前端依赖时可直接构建。首次安装按仓库锁文件使用 `npm ci`。核心、原生和 IM 脚本应依次执行，避免同时更新 `zig-out`。
+
+### 结果与边界
+
+| 检查 | 观察结果 |
+| --- | --- |
+| 组件关系 | 检查 135 个 Zig 文件、5 个 Go 包。临时副本中的跨组件内部引用、导入环、数据面直接导入 QUIC 和协议包导入 quic-go 均被检出 |
+| 端口与交接 | 客户端 UDP、节点 UDP 和 WSS TCP 各自复用端口。验证非阻塞和 close-on-exec 标志、两个 Worker 分别接管套接字、节点端口冲突时部分回滚、启动取消后全部回收 |
+| Zig 与真实 Reactor | Debug 和 ReleaseSafe 分别 350/350 通过，均包含外部 Reactor 的完整 OPEN、响应和 FIN，以及真实 picoquic 下 STOP 与响应并存的用例 |
+| Go 与网关 | 两轮 `go vet` 与启用集成标签的 `go test -race` 通过，覆盖 Raw 与 WSS 的后端半关闭。关闭工作区后，SDK、agent、Reactor、IM 示例各自以 `-mod=readonly` 运行 vet 和竞态测试也通过 |
+| 公开接口 | 对比重构前基线 `7aafaf1` 的 Go 编译器导出信息，protocol、client、backend、reactor 的公开类型、字段、方法、函数及常量相同。C ABI v1 的头文件未改，动态库保留 10 个 `lyune_client_*` 符号。另用一次性 C11 和 C++17 程序直接链接产物，各验证 256 次回复与 256 次取消，涵盖迟到字节、事件借用与销毁 |
+| Linux 交叉构建 | 在 Mac 上按 [README](../README.md#构建与测试) 交叉编译 `x86_64-linux-musl` ReleaseSafe，12/12 步通过。网关为静态链接的 x86-64 ELF，客户端共享库的 10 个导出函数与 C 头文件匹配，C11 宿主交叉链接成功。未在 Linux 上运行 |
+| 原生客户端和多 realm | Node 与 Electron 各自完成 Raw/WSS 注册与双向推送、密码错误、证书错误和 UDP 不可达回退。realm 7、65535、8 分别验证路由与策略，独立账号库、跨域密码拒绝、未登记 SNI、增量添加和拒绝变更后的策略均符合预期 |
+| 前端与浏览器 | 38 项 Node 测试通过，TypeScript 和 Vite 生产构建通过。两个 Chromium 渲染窗口完成注册、建群与入群、双向实时显示、刷新、错误密码拒绝、历史和恢复推送 |
+| WSS 与混合负载 | 单 Worker 接纳 64 条连接并拒绝第 65 条。32 条并发逻辑流、错误帧、取消与重连均通过。慢消费者测试保存 1,200 条消息，健康用户仍可请求和接收推送。双 Worker 的 8 个用户各收到 32 条消息和 64 次 typing |
+| 独立超时与恢复 | 活跃流在第 9、30,010、60,016、90,017、120,005 ms 收到 5 帧。同连接的静默流在 60,016 ms 明确超时，迟到数据被隔离，后续 ping 成功。3 次 Reactor 故障均明确返回 `backend unavailable`，恢复耗时 247、260、261 ms。2 次网关重启后重新登录耗时 133、104 ms，观察到 3 个不同进程代次 |
+| 下游兼容 | 使用独立临时 `go.work` 并核对实际 SDK 路径。独立 lyune-reactor 和 converyn_orchestrator 通过本地竞态测试。converyn_desktop 与 converyn_runner 编译通过，未执行远程登录。四个下游模块的 `go.mod` 和 `go.sum` 保持原样 |
+
+一次 Debug 联调在 `TestBackendHalfCloseSDK/RawQUIC/stop=true` 建连阶段出现超时。日志显示后端已就绪，网关当时未登记该客户端，尚未进入 STOP 或响应处理。保持原超时配置，单独重复 50 轮 Raw SDK 用例（100 项），再重复 25 轮所有半关闭用例（250 项），均未复现。完整 Debug 和 ReleaseSafe 联调也通过。保留为待观察项，根因未确认。
+
+本轮没有重跑历史记录的全部 M0–M18 长时压力矩阵。上述计时来自本机回环环境，只用于复查行为。远程 Linux、跨主机集群、真实网络故障注入和生产容量仍待验证。
