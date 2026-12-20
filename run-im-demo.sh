@@ -15,6 +15,8 @@ RESET_DATABASE=false
 OPEN_BROWSER=true
 CLEANING_UP=false
 WORKER_COUNT=1
+USE_NATS=false
+NATS_PID=""
 
 REACTOR_PID=""
 GATEWAY_PID=""
@@ -25,10 +27,13 @@ usage() {
     cat <<'EOF'
 用法：./run-im-demo.sh [选项]
 
-一键构建并启动 Lyune 真实 IM 本地体验环境：
-  Browser WSS :8444 / Raw QUIC via agent :8787 -> Gateway -> Reactor :9443 -> SQLite
+启动本地 IM，浏览器可直接连接 WSS :8444，或通过 client-agent :8787 使用 Raw QUIC :8443。
 
-选项：
+  默认         Gateway -> QUIC -> Reactor :9443 -> SQLite
+  --nats       Gateway -> Core NATS :4222 -> Reactor -> SQLite
+
+选项
+  --nats       启动独立的回环代理。可通过 LYUNE_NATS_SERVER 指定 nats-server 可执行文件
   --reset      启动前清空当前演示数据库及其 WAL 文件
   --no-open    启动后不自动打开浏览器
   --workers N  使用 N 个 Gateway Worker；默认 1，Mac 多 Worker 验证使用 2
@@ -50,6 +55,9 @@ fail() {
 
 while (($# > 0)); do
     case "$1" in
+        --nats)
+            USE_NATS=true
+            ;;
         --reset)
             RESET_DATABASE=true
             ;;
@@ -123,7 +131,11 @@ assert_port_free() {
     fi
 }
 
-assert_port_free UDP 9443
+if [[ "$USE_NATS" == true ]]; then
+    assert_port_free TCP 4222
+else
+    assert_port_free UDP 9443
+fi
 assert_port_free UDP 8443
 assert_port_free TCP 8444
 assert_port_free TCP 8787
@@ -136,21 +148,8 @@ mkdir -p "${RUN_DIR}"
 : >"${RUN_DIR}/web.log"
 
 # 在运行目录生成副本。证书路径保持指向原配置引用的文件。
-node - "$SCRIPT_DIR/config/validation-im-macos.json" "$GENERATED_GATEWAY_CONFIG" "$WORKER_COUNT" "$DATABASE_PATH" <<'JS'
-const fs = require('node:fs')
-const path = require('node:path')
-const [source, target, workers, database] = process.argv.slice(2)
-const config = JSON.parse(fs.readFileSync(source))
-config.runtime.workers = Number(workers)
-for (const key of ['certificate_file', 'private_key_file']) {
-  config.listeners.tls[key] = path.resolve(path.dirname(source), config.listeners.tls[key])
-}
-fs.writeFileSync(target, JSON.stringify(config, null, 2))
-fs.writeFileSync(path.join(path.dirname(target), 'reactor.json'), JSON.stringify({
-  ...config.listeners.tls,
-  listen: '127.0.0.1:9443', database_path: path.resolve(database), echo_delay: '0s', presence_lease: '45s',
-}, null, 2))
-JS
+node "$SCRIPT_DIR/validation/im-config.mjs" "$GENERATED_GATEWAY_CONFIG" \
+    "$DATABASE_PATH" "$WORKER_COUNT" "$USE_NATS"
 
 if [[ "${RESET_DATABASE}" == true ]]; then
     log "清空演示数据库 ${DATABASE_PATH}"
@@ -203,6 +202,7 @@ cleanup() {
     # Gateway 最多可能执行 60 秒 drain；先停止客户端后通常会立即结束。
     stop_process "Gateway" "${GATEWAY_PID}" 325
     stop_process "Reactor" "${REACTOR_PID}" 25
+    stop_process "NATS" "$NATS_PID" 25
     log "全部服务已停止；数据库保留在 ${DATABASE_PATH}"
 
     exit "${exit_status}"
@@ -270,13 +270,24 @@ if [[ ! -x "${WEB_APP}/node_modules/.bin/vite" ]]; then
     npm --prefix "${WEB_APP}" install
 fi
 
-log "启动 Reactor :9443"
+if [[ "$USE_NATS" == true ]]; then
+    NATS_BIN="$(bash "$SCRIPT_DIR/validation/nats-server.sh" "$RUN_DIR")" || fail "无法找到 nats-server，请设置 LYUNE_NATS_SERVER"
+    log "启动本地 Core NATS :4222"
+    "$NATS_BIN" -a 127.0.0.1 -p 4222 > "$RUN_DIR/nats.log" 2>&1 &
+    NATS_PID=$!
+    wait_for_log "NATS" "$NATS_PID" "$RUN_DIR/nats.log" "Server is ready"
+    log "启动 Reactor NATS 订阅"
+    REACTOR_MARKER="NATS subscriptions ready"
+else
+    log "启动 Reactor :9443"
+    REACTOR_MARKER="QUIC server listening"
+fi
 (
     cd "${REACTOR_APP}"
     exec "${RUN_DIR}/lyune-reactor" --config "${RUN_DIR}/reactor.json"
 ) >"${RUN_DIR}/reactor.log" 2>&1 &
 REACTOR_PID=$!
-wait_for_log "Reactor" "${REACTOR_PID}" "${RUN_DIR}/reactor.log" "QUIC server listening"
+wait_for_log "Reactor" "${REACTOR_PID}" "${RUN_DIR}/reactor.log" "$REACTOR_MARKER"
 
 log "启动 Gateway Raw QUIC :8443 + WSS :8444（${WORKER_COUNT} Worker）"
 (
@@ -321,6 +332,9 @@ if [[ "${OPEN_BROWSER}" == true ]]; then
 fi
 
 while true; do
+    if [[ -n "$NATS_PID" ]] && ! kill -0 "$NATS_PID" 2>/dev/null; then
+        fail "NATS 意外退出，请检查 $RUN_DIR/nats.log"
+    fi
     for process_spec in \
         "Reactor:${REACTOR_PID}:${RUN_DIR}/reactor.log" \
         "Gateway:${GATEWAY_PID}:${RUN_DIR}/gateway.log" \

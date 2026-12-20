@@ -1,5 +1,5 @@
 //! Native dependencies shared by the gateway executable, its tests and the
-//! client library. c-ares and the server-side WSS shim stay gateway-only.
+//! client library. c-ares, NATS and the server-side WSS shim stay gateway-only.
 const std = @import("std");
 const sources = @import("sources.zig");
 const OpenSSL = @import("openssl.zig");
@@ -95,6 +95,7 @@ pub fn gateway(self: Native, b: *std.Build, options: *std.Build.Module) *Compile
     self.tls.link(b, module);
     module.addImport("build_options", options);
     macos.addGatewayFrameworks(b, &self.target.result, module);
+    @import("nats.zig").add(b, module, self.target.result.os.tag);
     const ares = b.dependency("c_ares", .{});
     for ([_][]const u8{ "include", "src/lib", "src/lib/include" }) |path| {
         module.addIncludePath(ares.path(path));

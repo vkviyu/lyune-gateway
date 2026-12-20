@@ -3,7 +3,7 @@
 ## 1. 系统概述
 
 Lyune Gateway 是面向实时通信场景的分布式传输网关。客户端可以通过 Raw QUIC 或
-WSS/TCP 接入；网关到后端与节点间数据面当前仍使用 QUIC。两种客户端 binding 共享
+WSS/TCP 接入。网关到业务后端可选 QUIC 直连或 Core NATS 中继，节点间数据面仍使用 QUIC。两种客户端 binding 共享
 同一份认证、Exchange、路由、推送和生命周期状态，不形成两套业务实现。
 
 ### 1.1 核心定位
@@ -11,7 +11,7 @@ WSS/TCP 接入；网关到后端与节点间数据面当前仍使用 QUIC。两�
 - **在线传输网关**：只关心“数据怎么传、传给谁”，不拥有业务消息、好友或房间权威状态
 - **协议解耦**：网关层帧协议与业务层应用协议分离
 - **双向传输抽象**：客户端侧使用 `TransportSession`，后端侧使用 `BackendTransport`
-- **可扩展后端路径**：当前实现 DirectTransport；走哪条路径由服务端注册关系决定，客户端无感
+- **后端路由**依据服务端声明选择 Direct 或 NATS。客户端只需要业务目的地。
 
 ### 1.2 核心能力
 
@@ -38,7 +38,8 @@ Browser/fallback -- lyune.v2 WSS/TCP -------+        |
                                                      |
                                               BackendTransport
                                                      |
-                                    DirectTransport -> Reactor service
+                                      ┌─ Direct → QUIC → Reactor
+                                      └─ Relay  → Core NATS → Reactor
 
 cluster control: SWIM/HMAC membership
 packet ownership: CID -> local handoff / forward UDP tunnel
@@ -65,7 +66,7 @@ Worker 0   Worker 1  ... Worker N  Worker 0 Worker 1 ... Worker N
    + xev.Loop + ServerDriver            + WSS Listener
    + ConnectionManager                  + session contract
    + DataPlane / bindings / maintenance
-   + TransportRegistry/DirectFactory/BackendPool
+   + TransportRegistry/DirectFactory/BackendPool/NatsFactory
 ```
 
 - 主线程按 Worker ID 顺序创建 `SO_REUSEPORT` socket 组，socket index 与 Worker ID 固定对应
@@ -93,7 +94,7 @@ WSS
 
 两种传输共用 `DataPlane.acceptClientSession`、认证、路由、回程和生命周期。业务层使用带代次的 `SessionHandle` 找到会话，调用 `TransportSession` 回写。具体的 QUIC 回调键和 WSS 连接对象只在适配层解释。
 
-原始包先按 CID 判断归属，再进入本地 picoquic。[IoLoop](../src/io/loop.zig) 每次最多读取 32 个已到达的数据报，单包到达时立即处理。前后端共用 [Packet Pump](../src/reactor/packet_pump.zig)，只要其他连接仍就绪，短批次或空唤醒都不会截断这一轮发送。每次驱动预算为 64 个分段，空唤醒也计一次，已取出的最后一批完整发出。L4 回程隧道按单个 UDP 数据报转发。
+原始包先按 CID 判断归属，再进入本地 picoquic。[IoLoop](../src/io/loop.zig) 每次最多读取 32 个已到达的数据报，单包到达时立即处理。客户端和 Direct 的 QUIC 链路共用 [Packet Pump](../src/reactor/packet_pump.zig)，只要其他连接仍就绪，短批次或空唤醒都不会截断这一轮发送。每次驱动预算为 64 个分段，空唤醒也计一次，已取出的最后一批完整发出。L4 回程隧道按单个 UDP 数据报转发。
 
 套接字阻塞时由 [发送队列](../src/io/send_queue.zig) 持有尚未发出的字节。每个套接字最多排队 1,024 个数据报，保持 FIFO 和一个在途写操作。队列非空时停止向 picoquic 取新批次，排空后立即恢复。独立转发请求超出剩余容量时整批返回错误。客户端 UDP 队列的当前深度、峰值与超额拒绝数进入每分钟的 Worker 指标。
 
@@ -184,7 +185,7 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 路由涉及两层彼此独立的语义：
 
 - **Transport 实现类型 = 传输方式的语义**，只回答"数据怎么传"。
-  `BackendTransport` 是纯 vtable 接口（resolve / send / receive / close）；`DirectTransport`（直连 QUIC）、将来的中继实现（经 NATS）等是它的实现类型。实现类型只表达传输方式，**不携带任何使用场景/业务语义**。
+  `BackendTransport` 的 vtable 隔离连接就绪、双向发送、接收借用、取消和关闭。`DirectTransport` 与 [NATS Transport](../src/backend/nats/transport.zig) 共用这份契约。
 - **RouteId = 使用场景的语义**，只回答"哪个业务、哪个场景"。
   `RouteId = Group（业务组）+ RouteKey（组内场景）`，是帧头携带的复合路由键；网关
   再加上握手确定的 realm 得到 `ScopedRoute`。
@@ -206,6 +207,8 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 - 如何寻址、建连、选副本、复用连接，全部是实现的私事，注册表和 Worker 不感知、不参与；
 - 路由语义不进入实现内部：resolve / send 的 route 参数只是接口契约，实现内不用它做二次分流。
 
+[NATS 实现](nats_transport.md) 将每条路由编译成一个固定的请求主题。一个 Worker 内引用同名 backend 的路由共享一条 NATS 连接。每条路由仍有独立的随机回程标识、流表、推送状态和 `BackendTransport.id()`。服务端通过队列组选中初始副本。后续 DATA 和取消只能送往该副本返回的地址。
+
 ### 5.4 与集群服务发现的边界
 
 控制面（Coordinator）层面的"服务发现"指网关**集群本身**的节点成员与生命周期管理；"实例内部寻址后端副本"是 Transport 实现的内部行为。两者是不同层级的概念，互不相干。etcd / Consul 等后端寻址方式将来以新的 Transport 实现类型接入，不进入控制面。
@@ -221,7 +224,7 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 ### 6.1 Gateway-initiated 模式
 
-采用**网关主动连接后端**的模式：
+网关主动连接 Direct 服务或 NATS 代理。NATS 服务副本也主动连接代理，按路由订阅。
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
@@ -237,7 +240,7 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 │   │ ┌─────────────────────────────────────────┐ │              │
 │   │ │ 1+0 → DirectTransport 实例 A（聊天）    │ │              │
 │   │ │ 2+0 → DirectTransport 实例 B（支付）    │ │              │
-│   │ │ 3+0 → RelayTransport  实例 C（规划中） │ │              │
+│   │ │ 3+0 → NATS Transport  实例 C（协作）   │ │              │
 │   │ └─────────────────────────────────────────┘ │              │
 │   └─────────────────────────────────────────────┘              │
 │      │                                                         │
@@ -263,7 +266,8 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 ```text
 Worker
   ├── Router → TransportRegistry → DirectTransport A → Replica 1, 2
-  │                            └→ DirectTransport B → Replica 3
+  │                            ├→ DirectTransport B → Replica 3
+  │                            └→ NATS Transport C → Link → NATS
   └── BackendPool
         ├── ClientIdentity → AsyncClient / UDP / picoquic
         ├── cnx → callback owner
@@ -272,7 +276,9 @@ Worker
 
 `BackendPool.acquireClient` 按 ALPN、证书与校验配置、空闲超时和拥塞算法分组。配置一致才复用同一组的 UDP socket 和 QUIC 上下文。组间共享 Worker 的接收槽位和配额。`receive.zig` 保证整段接收或整段拒绝，分片时只在末片设置 FIN。
 
-一次交换开流后绑定到具体传输实例和副本代次。连接失败时，已入队数据先交给 Worker。每个副本独立保留一条待消费的故障记录，在消费完成前不重连。`responses.zig` 用选择器收尾这一代的交换，释放配额和借用的接收槽位。
+Direct 交换开流后绑定到具体传输实例和副本代次。连接失败时，已入队数据先交给 Worker。每个副本独立保留一条待消费的故障记录，在消费完成前不重连。`responses.zig` 用选择器收尾这一代的交换，释放配额和借用的接收槽位。
+
+NATS 的发布线程独立处理连接和写入。nats.c 订阅回调移交完整消息，通过 `xev.Async` 通知所属 Worker。连接失效时旧回程地址与未发队列一起失效。恢复后服务器重新订阅，旧请求不会自动重放。详情见[连接和故障边界](nats_transport.md#调度和故障)。
 
 ## 7. 扩展性设计
 
@@ -326,7 +332,7 @@ main -> app (composition root)
 - session：无具体 I/O 依赖的客户端会话身份、I/O vtable 与 binding/Worker 双向端口
 - wss 处理 TLS/TCP、WebSocket 和 envelope，通过 session 契约向 Worker 报告事件
 - control：控制面，节点/Worker 生命周期、SWIM membership 与集群运行器
-- backend：后端出口，BackendTransport 接口 + 直连实现 + 路由注册表
+- backend：后端出口，BackendTransport 接口、直连与 NATS 实现、路由注册表
 - reactor：事件反应堆，组装 Endpoint + IoLoop 驱动收发循环
 - protocol：帧头编解码与流处理器
 - quic：picoquic 引擎封装，并提供 Raw QUIC 到 session 契约的 adapter

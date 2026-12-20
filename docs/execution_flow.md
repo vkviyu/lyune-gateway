@@ -21,11 +21,11 @@ bindings → DataPlane.acceptClientSession → ConnectionManager
              ├── .gateway → auth / channels / local control
              └── .service → service.open / append
                             ↓
-               Router → BackendTransport → DirectTransport
+               Router → BackendTransport
+                 ├── Direct → Replica ↔ Go Reactor
+                 └── NATS → Link ↔ Broker ↔ Go Reactor
                             ↓
-                     Replica ↔ Go Reactor
-                            ↓
-               BackendPool → responses.drain
+               responses.drainReady → responses.drain
                  ├── PendingAuth → auth.collectAuthResponse
                  ├── Route → forwardResponse
                  └── peer-initiated → egress.handlePush → delivery
@@ -42,7 +42,8 @@ bindings → DataPlane.acceptClientSession → ConnectionManager
 | 客户端会话、exchange、dest/group 索引 | 所属 Worker 的 `DataPlane` | 不跨线程直接访问；用有界消息交接 |
 | WSS TLS/socket/输出队列 | `Listener` 维护的单个 `Connection` | `TransportSession` 是非拥有引用 |
 | Raw QUIC Endpoint/连接状态 | 所属 Worker 的 `ServerDriver`/picoquic | callback key 只在接入边界翻译成 `SessionHandle` |
-| 后端路由实例 | 每 Worker 的 `DirectFactory` | 地址稳定，`TransportRegistry` 保存类型擦除引用 |
+| 后端路由实例 | 每 Worker 的 `DirectFactory` 和 `NatsFactory` | 地址稳定，`TransportRegistry` 保存类型擦除引用 |
+| NATS 连接 | 每 Worker 的 `NatsFactory` | 同名后端复用一条连接，按路由令牌分发回程 |
 | 后端 QUIC client/接收槽位 | 每 Worker 的 `BackendPool` | 同 Worker 的 DirectTransport 共享设施，不共享业务路由状态 |
 | 节点/Worker 生命周期、交接器 | 进程级 `Coordinator` | 原子状态或组件内部同步 |
 | realm/route 热加载目录 | 进程级定容表 | 单写者追加，release/acquire 发布 |
@@ -75,13 +76,13 @@ Worker/节点携带的业务身份。底层指针、fd 和两种身份都不能�
 GatewayWorker.init(Options) + DataPlane.init
   -> c-ares Resolver
   -> BackendPool
-  -> DirectFactory
-  -> GatewayWorker.attachDirect -> Router.attachDirect
+  -> DirectFactory + NatsFactory
+  -> GatewayWorker.attachRoutes -> Router.attach
   -> optional WSS Listener
   -> GatewayWorker.run()
 ```
 
-销毁依靠 `defer` 逆序进行。WSS 最先下线，因为关闭会话可能发布 offline；
+销毁依靠 `defer` 逆序进行。WSS 最先下线，因为关闭会话可能发布 offline。随后等待发布线程和订阅回调退出，释放 NATS 连接与消息。
 DirectTransport 必须早于 BackendPool 销毁，因为它要注销连接并归还接收槽位；最后才销毁
 Worker 的 driver、event loop 和 ConnectionManager。
 
@@ -170,22 +171,31 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 
 ### 5.2 `.service`
 
-1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.find`。新声明首次命中时由 `DirectFactory` 创建并登记，登记失败回滚工厂槽位。
-2. `inflight.reserveRoute` 检查本 Worker 和 realm 的容量。`sendStream` 选择可用副本，打开后端双向流并写入完整 OPEN。启动、重连或新增路由时若没有任何可用副本，本次调用明确失败，不排队等待。
+1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.find`。新声明首次命中时按目录类型调用对应工厂，登记失败归还实例。
+2. `inflight.reserveRoute` 检查本 Worker 和 realm 的容量。Direct 选择就绪副本并在后端双向流写入 OPEN。NATS 将 OPEN 和唯一 Reply 地址送入有界发布队列。尚未就绪时明确返回失败。
 3. 以 `(transport id, 后端流句柄)` 登记回程。`required` 记下客户端会话和流号。`none` 或已收到 STOP 的响应方向记为 `discard`。登记失败会取消已经打开的后端流。
-4. 非终帧在 `InboundExchange` 保存原绑定。`service.append` 通过 `Router.boundTransport` 核对作用域和传输实例，DATA 不能另选副本。最后一帧带 eof，后端发送方向随之 FIN。
+4. 非终帧在 `InboundExchange` 保存原绑定。`service.append` 通过 `Router.boundTransport` 核对作用域和传输实例，DATA 不能另选副本。最后一帧带 EOF。原生空 FIN 与应用 EOF 的区别在两条后端路径都保留。
 5. `none` 在上行完整接纳后向客户端发送空 FIN。业务处理结果不随空 FIN 返回。路由、认证或容量错误仍可通过 `gateway_error` 或流终止通知客户端。
 
 客户端不能在上行请求 `.peer` 或 `.multicast`；这两类下行能力只授予可信后端/peer link。
 
 ## 6. 后端回程
 
+### NATS
+
+1. [Transport.sendStreamImpl](../src/backend/nats/transport.zig) 为 OPEN 分配句柄。Relay 实例只接收配置中属于自己的 `ScopedRoute`，绑定前到达的 DATA 进入共享限额内的逐请求 FIFO。
+2. [发布线程](../src/backend/nats/client.zig) 将 OPEN 交给 NATS。Go 副本订阅精确主题，先发布专属续写地址，再调用 [ServeExchange](../validation/sdk/backend/handler.go)。收到绑定后，网关将 DATA 按顺序发往这一个地址。
+3. nats.c 回调移交消息，`xev.Async` 唤醒所属 Worker。[Link.pump](../src/backend/nats/factory.zig) 校验本代前缀和路由令牌。回包按请求句柄关联，主动推送使用另一种主题，最终都进入 `responses.drain`。借用持续到 `releaseRecv`。
+4. 失联使旧代的流失效。重连后新的订阅地址和旧地址隔离。待发布消息不会进入下一代。无订阅者只终止对应的请求。已发部分响应再失败会重置该流。
+
+### Direct QUIC
+
 [Replica.readyForWrite](../src/backend/replica.zig) 在发起写入前检查该连接的 QUIC 唤醒时间。长时间暂停后，第一条客户端请求可能早于后端的定时器回调。此时先驱动到期事件，再读取连接状态。新请求分配流之前可以选择另一条已就绪的链路。原有流始终绑定自己的副本和代次，网关不会自动重发已递交的业务数据。
 
 每个 Worker 的 `BackendPool` 按 TLS 身份、ALPN、超时和拥塞算法复用 `AsyncClient`，每组拥有独立 picoquic context/socket。所有组共用一份有界接收槽位 arena。每个 DirectTransport 仍拥有自己的 endpoint 连接状态与队列，
 不会共享 RouteId 语义。
 
-`BackendPool` 按 QUIC 连接索引转给 `Replica`，回调数据先放入该副本的有界队列。Worker 阻塞等待 libxev 完成一次 I/O 处理，退出协议栈回调后立刻调用 [responses.drainReady](../src/worker/responses.zig)。Direct 池既没有占用的接收槽位，也没有待处理故障时，直接跳过路由遍历。遍历开始时固定路由数，每次按值取得当前条目。处理事件时按需注册的路由从下一轮开始可见。
+`BackendPool` 按 QUIC 连接索引转给 `Replica`，回调数据先放入该副本的有界队列。Worker 阻塞等待 libxev 完成一次 I/O 处理，退出协议栈回调后立刻调用 [responses.drainReady](../src/worker/responses.zig)。Direct 池无占用槽位和待处理故障，且 NATS 没有待消费路由时，直接跳过路由遍历。遍历开始时固定路由数，每次按值取得当前条目。处理事件时按需注册的路由从下一轮开始可见。
 
 | `responses.drain` 中的判定顺序 | 处理 |
 | --- | --- |

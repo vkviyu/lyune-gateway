@@ -3,20 +3,30 @@ package backend
 import (
 	"context"
 	"errors"
-	"io"
 	"log"
 
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
-func serveStream(ctx context.Context, p *Peer, stream exchangeStream, handle Handler) {
-	x, err := openExchange(p, stream)
-	if err != nil {
+// ServeExchange dispatches a decoded OPEN and owns the stream until both
+// halves have been retired. Transport adapters call it once per request.
+func ServeExchange(ctx context.Context, p *Peer, first *protocol.Frame, stream Stream, handle Handler) {
+	if first == nil || first.Header.Type != protocol.FrameOpen {
+		stream.CancelRead(1)
+		stream.CancelWrite(1)
 		return
 	}
-	if err := x.finishResponse(handle(ctx, x)); err != nil {
+	serve(ctx, startExchange(p, first, stream), handle)
+}
+
+func serve(ctx context.Context, x *Exchange, handle Handler) {
+	err := handle(ctx, x)
+	if ctx.Err() != nil {
+		return
+	}
+	if err := x.finishResponse(err); err != nil {
 		h := x.Open.Header
-		log.Printf("backend exchange from %s group=%d route=%d: %v", p.RemoteAddr(), h.Group, h.RouteKey, err)
+		log.Printf("backend exchange from %s group=%d route=%d: %v", x.Peer.RemoteAddr(), h.Group, h.RouteKey, err)
 	}
 	x.finishReading()
 }
@@ -50,15 +60,10 @@ func (x *Exchange) finishResponse(handlerErr error) error {
 	return errors.Join(handlerErr, x.WriteFrame(rejection))
 }
 
-// QUIC FIN can arrive after the frame carrying FlagEOF. Consume it after the
-// response so quic-go can retire the stream. A stopped reader is already done.
 func (x *Exchange) finishReading() {
 	if x.input != receivedEOF {
 		x.StopReading()
 		return
 	}
-	var trailing [1]byte
-	if n, err := x.stream.Read(trailing[:]); n != 0 || err != io.EOF {
-		x.stream.CancelRead(1)
-	}
+	x.stream.FinishRead()
 }

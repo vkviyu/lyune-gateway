@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ephemeral CA and leaf for the SDK and the peer-to-peer loopback tests.
+# Ephemeral CA and leaf certificates for the SDK, NATS and peer loopback tests.
 set -euo pipefail
 work=$1
 case "$2" in
@@ -8,12 +8,13 @@ case "$2" in
     usage=serverAuth,clientAuth
     names=DNS:lyune-cluster
     ;;
-  sdk)
+  sdk|nats)
     name=localhost
     usage=serverAuth
+    if [[ "$2" == nats ]]; then usage=serverAuth,clientAuth; fi
     names=DNS:localhost,DNS:b.test,DNS:alias.test,DNS:guest.test,DNS:unknown.test,IP:127.0.0.1
     ;;
-  *) echo "expected peer or sdk" >&2; exit 2 ;;
+  *) echo "expected peer, sdk or nats" >&2; exit 2 ;;
 esac
 umask 077
 openssl ecparam -name prime256v1 -genkey -noout -out "$work/ca.key"
@@ -37,3 +38,10 @@ subjectAltName = $names
 CONF
 openssl x509 -req -sha256 -days 2 -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
   -set_serial 2 -extfile "$work/leaf.cnf" -out "$work/leaf.pem"
+
+if [[ "$2" == nats ]]; then
+    # Trusted issuer and key, but no SAN that matches the gateway's 127.0.0.1 endpoint.
+    sed 's/^subjectAltName = .*/subjectAltName = DNS:other.invalid/' "$work/leaf.cnf" > "$work/wrong-host.cnf"
+    openssl x509 -req -sha256 -days 2 -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
+      -set_serial 3 -extfile "$work/wrong-host.cnf" -out "$work/wrong-host.pem"
+fi

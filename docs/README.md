@@ -20,6 +20,7 @@
 12. [Go SDK 与可嵌入 Reactor](go_sdk.md) 介绍 Go 客户端、后端处理器和 SQLite IM 示例。
 13. [原生客户端 SDK](client_sdk.md) 说明 Zig 客户端核心、C ABI 与 Node/Electron 绑定。
 14. [网关配置](configuration.md) 说明具名后端、realm、认证策略与增量重载。
+15. [Core NATS 后端传输](nats_transport.md) 说明混合路由、续写地址、推送回程、背压及本地验收。
 
 ## 文档权威关系
 
@@ -35,6 +36,7 @@
 | 客户端 Raw QUIC/WSS binding 与实施门禁 | `transport_session_design.md` |
 | WSS 当前线格式、握手和资源边界 | `wss_transport.md` |
 | 集群内部协议与故障模型 | `cluster_design.md` |
+| Core NATS 的主题、交付与失效边界 | `nats_transport.md` |
 | 组件职责与依赖方向 | `architecture.md`、`directory_design.md` |
 
 当设计文档里的历史实施清单与 `status.md` 冲突时，以当前源码、测试和 `status.md` 为准。设计文档保留决策背景，不应再承担每日更新的项目看板职责。

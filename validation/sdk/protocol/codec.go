@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -47,6 +48,20 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 		return nil, err
 	}
 	return &Frame{Header: header, Body: body}, nil
+}
+
+// UnmarshalFrame requires exactly one frame in a message-oriented payload.
+// It rejects concatenated frames and trailing bytes.
+func UnmarshalFrame(data []byte) (*Frame, error) {
+	reader := bytes.NewReader(data)
+	frame, err := ReadFrame(reader)
+	if err != nil {
+		return nil, err
+	}
+	if reader.Len() != 0 {
+		return nil, errors.New("trailing bytes after frame")
+	}
+	return frame, nil
 }
 
 // MarshalFrame validates the frame and encodes its header and body in one contiguous

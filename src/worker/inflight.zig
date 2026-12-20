@@ -68,6 +68,8 @@ pub const Route = struct {
     /// 默认兼容已完整提交的单帧请求；流式请求应显式设为 false。
     request_done: bool = true,
     response_done: bool = false,
+    /// Once response bytes have been forwarded, a second OPEN would corrupt the stream.
+    response_started: bool = false,
     /// 发起这条请求的连接所属 realm；配额归还时从这里取（见文件开头）。
     realm: RealmId,
     /// 最近一次成功转发完整应用帧或某方向首次结束的时刻（微秒）。
@@ -224,6 +226,12 @@ pub const Tables = struct {
         const route = self.routes.getPtr(key) orelse return false;
         route.last_active_at = now;
         return true;
+    }
+
+    pub fn responseProgress(self: *Tables, key: StreamKey, now: u64) void {
+        const route = self.routes.getPtr(key) orelse return;
+        route.response_started = true;
+        route.last_active_at = now;
     }
 
     pub fn closeRoute(self: *Tables, key: StreamKey) void {

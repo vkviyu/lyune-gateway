@@ -5,3 +5,7 @@ zig-out
 .DS_Store
 zig-pkg
 /bindings/node/compile_commands.json
+
+# NATS user credentials and private NKey seeds
+*.creds
+*.nk

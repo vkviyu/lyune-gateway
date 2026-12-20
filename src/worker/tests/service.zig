@@ -102,6 +102,23 @@ test "service delayed backend STOP after request EOF leaves the pending response
     try f.server.sent.quiet();
 }
 
+test "timeout after partial response resets the stream instead of appending a second OPEN" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    const key = try f.open(f.session, 4);
+    f.handler.streamData(f.session, 4, "", true);
+    try f.server.sent.expect(.write, key.stream, "", true);
+    try f.response(key, &f.client, 4, "partial", false);
+    const route = f.worker.inflight.lookupRoute(key).?;
+    try std.testing.expect(route.response_started);
+    try std.testing.expect(responses.expire(&f.worker, route.last_active_at + inflight.request_timeout_us));
+    try f.server.sent.expect(.invalidate, key.stream, "", false);
+    try f.client.expect(.reset, 4, "", false);
+    try f.client.quiet();
+    try f.expectRoutes(0);
+}
+
 test "service timeout after response FIN stops remaining input and releases only the expired exchange" {
     var f = ServiceFixture{};
     try f.init();

@@ -2,7 +2,9 @@
 
 > 建立日期：2026-08-27
 >
-> 当前状态：Raw QUIC 与 WSS 的 Mac 自动化 M0–M18 均已通过。用户已在真实浏览器确认共享历史，以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；多传输双向实时互通的人工证据已经关闭，完整 UI 操作/负例清单仍单独跟踪。当前先暂停验证扩展，进入源码逐行审计；不进入远程 Linux，也不创建 release。
+> 当前状态：Raw QUIC 与 WSS 的 Mac 自动化 M0–M18 均已通过。用户已在真实浏览器确认共享历史，以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；多传输双向实时互通的人工证据已经关闭，完整 UI 操作/负例清单仍单独跟踪。继续在 Mac 上进行源码审计和回归。尚未进入远程 Linux 阶段，也未创建 release。
+
+2026-12-21 增补 [Core NATS 后端回归](#core-nats-后端回归)，覆盖混合路由、双向 TLS、两副本流亲和、断线恢复与真实 IM。
 
 2026-12-20 增补 [QUIC 调度与群聊延迟回归](game_regression.md)，覆盖并发建连、游戏 DATAGRAM、后端回程及 OpenSSL 构建。
 
@@ -473,7 +475,7 @@ node validation/check-architecture.mjs
 
 npm --prefix validation/web-client ci
 npm --prefix validation/web-client run build
-export ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+export ELECTRON_BIN="$HOME/work/liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
 ./validation/run-client-sdk-im.sh
 ./validation/run-im-regression.sh --full
 ```
@@ -531,3 +533,67 @@ export ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/Ma
 上节的一次握手超时没有保留双方端口，无法追溯当时的具体原因。本次独立重现了 Mac 双栈临时端口冲突，修复了拨号套接字及事件重注册，并用不重拨的并发入场验证。对早期记录中休眠导致连接过期的边界，新增了 [AUDIT-008](code_audit.md#2026-12-20-连接寿命和节点间投递) 回归。
 
 本次没有重跑全部历史 M0–M18，也没有在 Intel Mac 或远程 Linux 上运行网关。交叉构建结果只能确认编译、链接与导出边界。
+
+## Core NATS 后端回归
+
+2026-12-21，Apple Silicon Mac，Zig 0.16.0、Go 1.27.4、nats.c 3.15.0、nats-server 2.15.4。基线为 `3675af6`。协议与配置示例见 [Core NATS 后端传输](nats_transport.md)。验证使用独立临时目录和 SQLite 文件。双窗口验收沿用上节的 `ELECTRON_BIN`。需要先停止占用 IM 固定端口的演示进程。
+
+```bash
+./validation/run-core-tests.sh Debug
+./validation/run-core-tests.sh ReleaseSafe
+./validation/run-nats-regression.sh -count=10
+./validation/run-client-sdk-im.sh
+./validation/run-im-regression.sh --full
+./validation/run-im-regression.sh --nats --full
+./validation/run-game-regression.sh
+```
+
+| 场景 | 在 Mac 上观察到的结果 |
+|---|---|
+| 架构与构建 | 145 个 Zig 文件和 6 个 Go 包边界检查通过。Debug 与 ReleaseSafe 各通过 370/370 项 Zig 测试。禁用 `go.work` 后，SDK、Reactor、SQLite IM 示例和 client-agent 均通过只读模式竞态测试、`go vet` 和 `go mod tidy -diff`。 |
+| 原生客户端与平台 | Node 和 Electron 的双向推送、错误密码、证书拒绝、UDP 不通时的回退和多 realm 认证通过。交叉构建 Intel Mac、Linux x86_64 musl 和 Linux ARM64 musl。两个 Linux 网关均为静态 ELF，四个目标的客户端动态库各导出 10 个头文件函数，均无动态 TLS 依赖。 |
+| 真实 NATS | 随机回环端口、临时双向 TLS 证书，第一个代理出示由同一 CA 签发但地址不匹配的证书，网关拒绝它并切换到第二个地址。两个 Go 副本使用同一队列组。Debug 与 ReleaseSafe 各跑十轮双向 TLS 和十轮双向 TLS 加用户 JWT，共 40 轮带竞态检测的回归通过。 |
+| 代理凭据与权限 | 代理在 JWT 模式下拒绝只有有效客户端证书的连接。网关凭据允许向业务路由发布，但订阅同一请求主题会收到权限拒绝。副本凭据可接收请求并向网关回程发布，重连后仍能完成握手和收发。 |
+| 路由与身份 | realm 7 和 8 的认证服务使用不同 route_key，两边都授予 dest_id 101。跨域凭据被拒，独立流式推送只到达目标域。连接令牌入组后组播成功，未命中的用户和组分别出现在报告中。关闭客户端与网关后收到对应的离线事件。 |
+| 上传与响应 | 24 个并发上传各接 8 个 DATA，返回内容和顺序正确。65,535 字节的业务正文无截断。覆盖响应先结束、STOP、单向上传、部分响应后重置和取消。应用 EOF 前的传输 FIN 被服务识别为截断。 |
+| 故障与容量 | 占满 32 个在途名额时第 33 个收到明确错误，释放后 32 个全部完成。服务端另用单个处理器和单帧缓存验证并发超限与上传队列溢出，独立路由正常且受限路由可重新接单。同一客户端的 Direct 请求始终可用。无人订阅、非法绑定、首帧 DATA、错投推送、拼接双帧均被拒绝，后续请求正常。 |
+| 网关接收超限 | [接收回归](../validation/sdk/backend/nats/failures_test.go) 将上限调至 256 字节，服务返回 2 KiB 的合法响应。Debug 与 ReleaseSafe 各跑十轮，每轮连续触发四次。80 次请求均明确失败，同一客户端仍可使用 Direct，每次 NATS 重建订阅后都能收到正常响应。 |
+| 恢复 | SIGHUP 新增路由复用原代理连接。停止代理时，进行中的写操作失败，处理器收到取消。代理重启后两域恢复，写操作只执行一次。此处验证的是网关不重放，业务仍须处理结果不确定的情况。 |
+| 真实 IM | 38 项前端测试通过。两个 Chromium 渲染窗口完成注册、入群、双向推送、重载、错误密码拒绝、历史和恢复推送。WSS 接入 64 条连接并拒绝第 65 条。32 条并发流、14 个负例、慢消费者下持久化 1,200 条消息及健康流回声通过。 |
+| 长流和在线状态 | 活跃流在 120 秒内收到 5 帧，同连接的静默流约 60 秒取消，迟到帧没有影响新请求。另一用户的在线设备数依次为 2、1，16 秒后续租，再降至 0。8 个用户各收到 32 条消息和 64 个输入状态推送。 |
+| 进程恢复 | 在同一 WSS 会话上，Direct、NATS 各经历三次 Reactor 停机恢复。各自强制停止并重启两次网关，重登后均观察到三个不同的连接令牌。NATS 另做两次代理中断。停机期间的群聊写入分别在 0、1 ms 内明确失败，恢复后首次成功发送、推送并读回历史分别用时 1,025、1,022 ms。两条失败的消息都没有进入历史。 |
+| Direct 游戏回归 | 两轮 20 人、60 Hz，同帧和错开各预期 228,000 次投递，合计 912,000 次。缺失、乱序、重复均为零。两轮同帧迟到 81、751 次，错开迟到 2、555 次。维护周期设为 250 ms 时，回显 P95 为 0.288、0.433 ms。 |
+
+### 同机混合群聊延迟
+
+[混合群聊探针](../validation/wss-mixed-im.mjs) 在真实网关、Go 服务、SQLite 上测量。每次发送都等到业务响应、两条 WSS 推送和一条经 HTTP 桥取得的 Raw 推送完成，核对四处的消息 ID。每组每方向 100 条。顺序跑完两种后端后，单次完整回归得到以下结果，单位为 ms。
+
+| 后端 | Worker | Raw → WSS P50 | P95 | P99 | WSS → Raw P50 | P95 | P99 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Direct | 1 | 1.870 | 4.573 | 12.668 | 1.106 | 3.199 | 3.765 |
+| Direct | 2 | 1.817 | 3.521 | 4.602 | 1.205 | 2.926 | 3.380 |
+| NATS | 1 | 2.110 | 4.843 | 5.476 | 1.504 | 3.105 | 4.931 |
+| NATS | 2 | 2.322 | 5.432 | 6.128 | 2.416 | 8.168 | 72.943 |
+
+为复核 72.943 ms 的 P99，每个后端用两个 Worker 和独立临时数据库各追加五轮 `node validation/wss-mixed-im.mjs --latency`。使用临时探针记录等待四个结果各自完成的时间。将每方向的 500 个端到端样本合并排序后取分位数，单位为 ms。
+
+| 后端 | 方向 | P50 | P95 | P99 | 最大值 |
+|---|---|---:|---:|---:|---:|
+| Direct | Raw → WSS | 2.045 | 5.028 | 6.944 | 30.355 |
+| Direct | WSS → Raw | 1.472 | 3.399 | 4.593 | 7.801 |
+| NATS | Raw → WSS | 2.006 | 4.545 | 6.003 | 11.998 |
+| NATS | WSS → Raw | 1.491 | 3.690 | 4.729 | 7.351 |
+
+复测未重现 72.943 ms 的尖峰，首次测量没有保留逐环节时间，原因未定。这些数据包含本机调度、数据库和客户端桥接成本，不能直接推算代理自身的耗时或生产环境的尾延迟。
+
+### 回归中发现的问题和边界
+
+在双向 TLS 上增加用户 JWT 后，首次认证触发 nats.c 3.15.0 内置 `crypto.c` 的负数左移检查，Debug 与 ReleaseSafe 都会退出。保留构建检查，由 [OpenSSL 适配器](../src/backend/nats/credentials.c) 接管签名并清理临时数据。凭据文件解析、代理握手和重连仍由 nats.c 与网关的连接管理逻辑负责。[独立凭据测试](../validation/sdk/backend/nats/credentials_test.go) 每轮在临时目录生成有效期十分钟的用户凭据，服务端、网关使用不同的主题权限。
+
+验证时发现服务端原定的 30 秒空闲时间刚好落在活跃流的发帧间隔上。Go 适配器的默认回收期调整为 90 秒，让网关先按 60 秒空闲期限取消。部分响应后的失败会重置流，不再追加第二个 OPEN。两种后端的完整验收共用 [IM 故障恢复脚本](../validation/wss-fault-recovery.mjs) 和 [配置生成器](../validation/im-config.mjs)。
+
+一次与交叉编译重叠的 Raw → WSS 测量得到 P50 8.072 ms，未通过 8 ms 门槛。表中数据取自单独运行，保持同一门槛。首次并行构建 Debug 原生客户端时 Zig 编译进程收到一次 SIGBUS。单独重编及随后完整回归通过，未能确定该次编译器退出的原因。
+
+修复凭据路径后，单独复跑 `./validation/run-im-regression.sh --nats --full`，使用本地明文代理和临时 SQLite。双 Worker 两个方向各 100 条样本，Raw → WSS 的 P50、P99 为 2.482、8.595 ms，WSS → Raw 为 1.554、4.586 ms。静默流在 60,009 ms 取消，活跃流在 120,004 ms 内收到 5 帧。两次代理停止期间的写入均在 1 ms 内明确失败，代理恢复后新消息完成发送、推送和历史读取分别耗时 1,015、1,022 ms。独立凭据测试使用双向 TLS 和 JWT，浏览器回归使用演示脚本的本机配置。
+
+以上是单机验证。Core NATS 没有持久化和自动补发保证，跨主机网络分区、远程 Linux 运行及生产规模负载仍未验收。

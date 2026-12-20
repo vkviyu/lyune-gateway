@@ -39,7 +39,7 @@
 | 4 | `src/quic/`、`src/wss/` | 两种 binding 的适配、逻辑流映射、队列和取消语义 | 待审计 |
 | 5 | `worker.zig`、`data_plane.zig`、`bindings.zig`、`connection.zig`、`ingress/`、`auth.zig` | 连接上下文、realm、认证和客户端输入 | 待审计 |
 | 6 | `inflight.zig`、`responses.zig`、`egress.zig`、`delivery/`、`lifecycle.zig` | Exchange、响应回程、push、presence 和回收 | 待审计 |
-| 7 | `src/backend/` | `ScopedRoute`、DirectTransport、连接池、接收槽位和故障隔离 | 待审计 |
+| 7 | `src/backend/` | `ScopedRoute`、DirectTransport、连接池、接收槽位，以及 [NATS](nats_transport.md) 的回程地址、队列、过期代次和故障隔离 | 待审计 |
 | 8 | `src/io/`、`src/control/`、集群相关 Worker 模块 | CID、handoff、SWIM、forward tunnel、peer link | 待审计 |
 | 9 | reload、drain、shutdown 与故障路径 | 部分初始化、重复关闭、超时和进程退出不变量 | 待审计 |
 | 10 | `src/client/`、`bindings/node/`、`validation/sdk/`、`validation/reactor/` | C ABI、事件寿命、流读写状态、取消及库与示例的边界 | 待审计 |
@@ -140,3 +140,9 @@
 | AUDIT-008 | 系统停顿后客户端请求可能先于后端的超时回调 | [Direct 回环回归](../src/backend/integration_test.zig) 将空闲超时设为 150 ms，暂停 500 ms。旧路径错误地返回流句柄。修复后先处理到期连接，流号未消耗，只有一次故障通知。恢复后新请求取得新代次的流 0。 |
 | AUDIT-009 | 网关多个 Worker 可同时首次初始化 picoquic 的全局 TLS provider 表 | 将原生客户端已有的 `pthread_once` 保护移到 [QUIC 公共入口](../src/quic/tls_init.c)。网关和客户端的两个 `picoquic_create` 调用点先完成初始化。另用计数替身验证 32 个线程共 32,000 次调用只执行一次初始化，配合四 Worker 冷启动验证真实握手。没有把旧超时归因于此风险。 |
 | AUDIT-010 | 内置 [QUIC 客户端](../src/quic/client.zig) 在创建 TLS 上下文失败后没有释放回调存储 | 对分配成功后的失败路径使用 `errdefer`。以不存在的证书和密钥验证明确失败和测试分配器无泄漏。 |
+
+### 2026-12-21 NATS 凭据
+
+| 编号 | 触发条件 | 修复及验证 |
+| --- | --- | --- |
+| AUDIT-011 | 仅启用 mTLS 时连接成功，配置用户 .creds 后首次握手会在 nats.c 3.15.0 的 `crypto.c` 触发负数左移检查，Debug 与 ReleaseSafe 进程均退出 | [构建配置](../build/nats.zig) 保留 nats.c 的凭据解析，使用[已有 OpenSSL](../src/backend/nats/credentials.c) 签署代理质询，保留运行时安全检查。两种构建模式下分别验证 mTLS、JWT 权限及重连，见[回归记录](validation.md#core-nats-后端回归)。 |

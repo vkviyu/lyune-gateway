@@ -1,17 +1,21 @@
 #!/usr/bin/env node
 
-// 自包含的 WSS 进程故障门禁。脚本独立启动 Reactor/Gateway，保留一条真实 WSS 会话
-// 穿过 Reactor 停止与恢复，再强杀 Gateway、重启并重新登录；SQLite 与 Reactor 进程
-// 在 Gateway 重启期间保留，用来验证 conn_token incarnation 不会碰撞。
+// The same WSS session must survive service and broker outages. Only a
+// gateway process restart requires the client to reconnect and authenticate.
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { writeIMConfig } from './im-config.mjs'
 import { WssValidationClient, GatewayError, GatewayReset } from './wss-smoke.mjs'
 
+const mode = process.argv[2] ?? '--direct'
+if (!['--direct', '--nats'].includes(mode)) throw new Error('Expected --direct or --nats')
+const viaNats = mode === '--nats'
+const reactorReady = viaNats ? 'NATS subscriptions ready' : 'QUIC server listening'
 const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const reactorRoot = path.resolve(gatewayRoot, 'validation/reactor/examples/im-sqlite')
 const gatewayBinary = path.join(gatewayRoot, 'zig-out/bin/lyune_gateway')
@@ -26,19 +30,10 @@ const databasePath = path.join(work, 'im.sqlite')
 if (!fs.existsSync(gatewayBinary)) throw new Error(`missing Gateway binary: ${gatewayBinary}`)
 if (!fs.existsSync(reactorBinary)) throw new Error(`missing Reactor binary: ${reactorBinary}; run ./run-im-demo.sh once or set LYUNE_REACTOR_BINARY`)
 
-const baseConfig = JSON.parse(fs.readFileSync(path.join(gatewayRoot, 'config/validation-im-macos.json'), 'utf8'))
-baseConfig.runtime.workers = 1
-for (const key of ['certificate_file', 'private_key_file']) {
-  baseConfig.listeners.tls[key] = path.resolve(gatewayRoot, 'config', baseConfig.listeners.tls[key])
-}
-fs.writeFileSync(configPath, JSON.stringify(baseConfig, null, 2))
-
-const reactorConfig = path.join(work, 'reactor.json')
-fs.writeFileSync(reactorConfig, JSON.stringify({
-  ...baseConfig.listeners.tls, listen: '127.0.0.1:9443', database_path: databasePath,
-  echo_delay: '0s', presence_lease: '45s',
-}))
-
+const reactorConfig = writeIMConfig({ gatewayFile: configPath, database: databasePath, nats: viaNats })
+const brokerBinary = viaNats ? execFileSync('bash', [path.join(gatewayRoot, 'validation/nats-server.sh'), work],
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim() : null
+let brokerLog = ''
 const children = new Set()
 let reactorLog = ''
 let gatewayLog = ''
@@ -50,6 +45,14 @@ function capture(child, sink) {
   child.stderr.on('data', (chunk) => sink(chunk.toString()))
   children.add(child)
   child.once('exit', () => children.delete(child))
+  return child
+}
+
+async function startBroker() {
+  const offset = brokerLog.length
+  const child = capture(spawn(brokerBinary, ['-a', '127.0.0.1', '-p', '4222'],
+    { stdio: ['ignore', 'pipe', 'pipe'] }), (text) => { brokerLog += text })
+  await waitForMarker(() => brokerLog.slice(offset), 'Server is ready', child)
   return child
 }
 
@@ -116,13 +119,29 @@ function onlineTokens(log, destID) {
   return [...log.matchAll(pattern)].map((match) => match[1].toLowerCase())
 }
 
+// Arbitrary decoder failures and client timeouts are not valid rejections.
+async function expectUnavailable(action) {
+  const start = Date.now()
+  try {
+    await action()
+  } catch (error) {
+    const rejected = error instanceof GatewayError &&
+      ['backend unavailable', 'backend connection failed'].includes(error.message)
+    if (!rejected && !(error instanceof GatewayReset)) throw error
+    return { failure: error.message, request_failure_ms: Date.now() - start }
+  }
+  throw new Error('request succeeded while its backend was unavailable')
+}
+
+let broker = null
 let reactor = null
 let gateway = null
 let activeClient = null
 
 try {
+  if (viaNats) broker = await startBroker()
   reactor = startReactor()
-  await waitForMarker(() => reactorLog, 'QUIC server listening', reactor)
+  await waitForMarker(() => reactorLog, reactorReady, reactor)
   gateway = startGateway()
   await waitForMarker(() => gatewayLog, '[BACKEND] transport ready', gateway)
   await waitForMarker(() => gatewayLog, '[WSS] listener started', gateway)
@@ -141,35 +160,56 @@ try {
   for (let cycle = 1; cycle <= 3; cycle += 1) {
     const stoppedAt = Date.now()
     await stop(reactor)
-    const failureStarted = Date.now()
-    let failure = null
-    try {
-      await activeClient.command(activeSession.token, { type: 'list_groups' })
-    } catch (error) {
-      // An arbitrary decoder error or a client-side timeout does not prove
-      // that the Gateway promptly rejected an unavailable backend.
-      const rejected = error instanceof GatewayError &&
-        ['backend unavailable', 'backend connection failed'].includes(error.message)
-      if (!rejected && !(error instanceof GatewayReset)) throw error
-      failure = error.message
-    }
-    const failureMS = Date.now() - failureStarted
+    const rejection = await expectUnavailable(() => activeClient.command(activeSession.token, { type: 'list_groups' }))
     const stopToFailureMS = Date.now() - stoppedAt
-    if (!failure) throw new Error(`cycle ${cycle}: request falsely succeeded while Reactor was stopped`)
 
     const oldReactorLogLength = reactorLog.length
     const recoveryStarted = Date.now()
     reactor = startReactor()
-    await waitForMarker(() => reactorLog.slice(oldReactorLogLength), 'QUIC server listening', reactor)
+    await waitForMarker(() => reactorLog.slice(oldReactorLogLength), reactorReady, reactor)
     await retry(() => activeClient.command(activeSession.token, { type: 'list_groups' }), 20000)
     const recoveryMS = Date.now() - recoveryStarted
     reactorCycles.push({
       cycle,
       stop_to_failure_ms: stopToFailureMS,
-      request_failure_ms: failureMS,
-      failure,
+      ...rejection,
       recovery_ms: recoveryMS,
     })
+  }
+
+  const brokerCycles = []
+  if (viaNats) {
+    const command = (request) => activeClient.command(activeSession.token, request)
+    const { group } = await command({ type: 'create_group', name: 'broker-recovery-' + suffix })
+    const send = (text) => command({ type: 'send_message', group_id: group.id, text })
+    // Keep both the browser session and the SQLite service alive across broker restarts.
+    for (let cycle = 1; cycle <= 2; cycle++) {
+      const gatewayOffset = gatewayLog.length
+      const reactorOffset = reactorLog.length
+      await stop(broker)
+      await waitForMarker(() => gatewayLog.slice(gatewayOffset), '[NATS] reactor disconnected', gateway)
+      const rejection = await expectUnavailable(() => send('offline-' + cycle))
+
+      const started = Date.now()
+      broker = await startBroker()
+      await waitForMarker(() => gatewayLog.slice(gatewayOffset), '[NATS] reactor ready', gateway)
+      await waitForMarker(() => reactorLog.slice(reactorOffset), reactorReady, reactor)
+      const text = 'restored-' + cycle
+      // Retry only read operations. A mutation is attempted exactly once.
+      await retry(() => command({ type: 'list_groups' }))
+      const [push, response] = await Promise.all([
+        activeClient.waitForPush((event) => event.payload?.message?.text === text),
+        send(text),
+      ])
+      const history = await command({ type: 'history', group_id: group.id })
+      const id = response.message?.id
+      if (!id || push.payload.message.id !== id || history.messages?.length !== cycle ||
+          !history.messages.some((entry) => entry.id === id && entry.text === text) ||
+          history.messages.some((entry) => entry.text.startsWith('offline-'))) {
+        throw new Error('unexpected push or SQLite history after broker recovery')
+      }
+      brokerCycles.push({ cycle, ...rejection, recovery_ms: Date.now() - started, persisted: history.messages.length })
+    }
   }
 
   const gatewayCycles = []
@@ -209,7 +249,9 @@ try {
     ok: true,
     username,
     dest_id: activeSession.destID.toString(),
+    backend: viaNats ? 'nats' : 'quic',
     reactor_cycles: reactorCycles,
+    broker_cycles: brokerCycles,
     gateway_cycles: gatewayCycles,
     conn_token_incarnations: new Set(tokens).size,
   }))
@@ -218,6 +260,7 @@ try {
   await sleep(50)
   await stop(gateway).catch(() => undefined)
   await stop(reactor).catch(() => undefined)
+  await stop(broker).catch(() => undefined)
   for (const child of children) child.kill('SIGKILL')
   fs.rmSync(work, { recursive: true, force: true })
 }

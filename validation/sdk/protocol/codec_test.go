@@ -55,3 +55,23 @@ func TestTruncationAtEveryByte(t *testing.T) {
 		}
 	}
 }
+
+func TestUnmarshalFrameRequiresExactMessage(t *testing.T) {
+	f, err := NewOpen(DestService, 1, 2, ResponseRequired, FlagEOF, []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := MarshalFrame(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := UnmarshalFrame(encoded)
+	if err != nil || got.Header != f.Header || !bytes.Equal(got.Body, f.Body) {
+		t.Fatalf("round trip: %+v, %v", got, err)
+	}
+	for _, bad := range [][]byte{nil, encoded[:len(encoded)-1], append(bytes.Clone(encoded), 0), append(bytes.Clone(encoded), encoded...)} {
+		if _, err := UnmarshalFrame(bad); err == nil {
+			t.Fatalf("accepted %x", bad)
+		}
+	}
+}

@@ -1,4 +1,4 @@
-//! 路由声明及工厂共享的直连配置。所有字符串和副本列表均借用自进程配置。
+//! 路由声明及工厂共享的后端配置。所有字符串和副本列表均借用自进程配置。
 const quic = @import("../quic/mod.zig");
 
 /// 后端服务的一个实例地址。
@@ -35,4 +35,26 @@ pub const DirectConfig = struct {
     idle_timeout_ms: u64 = 30_000,
     /// QUIC 拥塞控制算法
     congestion_algorithm: quic.config.Config.CongestionAlgorithm = .bbr,
+};
+
+/// Every route referencing the same name shares a broker connection on its Worker.
+pub const NatsConfig = struct {
+    name: []const u8,
+    servers: []const [:0]const u8,
+    prefix: []const u8,
+    root_cert_file: ?[:0]const u8 = null,
+    cert_file: ?[:0]const u8 = null,
+    key_file: ?[:0]const u8 = null,
+    credentials_file: ?[:0]const u8 = null,
+    connect_timeout_ms: u32,
+    reconnect_wait_ms: u32,
+    idle_timeout_ms: u64,
+    max_pending_messages: u32,
+    max_pending_bytes: u32,
+    max_inflight: u32,
+};
+
+pub const BackendConfig = union(enum) {
+    quic: DirectConfig,
+    nats: NatsConfig,
 };

@@ -1,6 +1,6 @@
 # Go SDK 与可嵌入 Reactor
 
-`validation/sdk` 是客户端与网关后端共享的 Go module。网关通过 QUIC 连接后端。浏览器经 client-agent 使用 Raw QUIC 时，agent 在另一条连接上扮演客户端。
+`validation/sdk` 是客户端与网关后端共享的 Go module。网关可以直连 QUIC 服务，也可以通过 Core NATS 访问同一个处理器。浏览器经 client-agent 使用 Raw QUIC 时，agent 在另一条连接上扮演客户端。
 
 | 包 | 职责 |
 | --- | --- |
@@ -8,6 +8,7 @@
 | `sdk/internal/sequence` | 只在 SDK 内部使用。客户端和后端复用同一套 OPEN 首帧与 DATA 续帧读取检查。 |
 | `sdk/client` | 建立客户端会话，处理认证、交换、推送与流半关闭。 |
 | `sdk/backend` | 接受网关连接，为每个交换提供独立的请求读取、响应写入和停止上传能力。 |
+| `sdk/backend/nats` | 按路由订阅 Core NATS，管理副本绑定、双向收尾、背压与推送报告。 |
 | `reactor` | 将认证、业务路由、流式处理和生命周期事件分派给调用方注册的函数。 |
 | `reactor/examples/im-sqlite` | 以独立 Go module 提供可运行的 IM 示例，拥有用户名密码、SQLite、群授权和历史记录。 |
 
@@ -22,7 +23,7 @@ Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/
 - [frame.go](../validation/sdk/protocol/frame.go) 构造并验证帧，保留位错误在构造时返回。`codec.go` 负责读写。`body.go` 与 `targets.go` 维护准入、生命周期和目标列表等前缀。
 - [客户端](../validation/sdk/client) 的 `dial.go` 配置连接，`control.go` 处理认证和 Ping，`request.go` 选择请求接口，`stream.go` 处理上传、取消、超时和响应，`push.go` 读取网关主动流。客户端 context 被取消时，在阻塞的读写上也会生效。
 - [后端](../validation/sdk/backend) 的 `server.go` 负责监听与连接寿命。`exchange.go` 独立维护请求与响应状态。`handler.go` 在处理器返回时收尾。要求响应却未发送首帧时，SDK 返回通用错误。已发送部分响应后失败时，仅重置该流。
-- [Peer.Push](../validation/sdk/backend/peer.go) 将 `[]uint64` 的目标列表和业务字节组成 `.peer` 单帧推送。调用成功表示写入网关连接。业务需要送达确认时应单独定义确认机制。
+- [Peer.Push](../validation/sdk/backend/peer.go) 将 `[]uint64` 的目标列表和业务字节组成 `.peer` 单帧推送。调用成功只表示传输层接纳了这次写入。业务需要送达确认时应单独定义确认机制。
 - [可嵌入 Reactor](../validation/reactor) 的 `reactor.go` 注册并分派路由，`control.go` 处理认证与生命周期。该模块不依赖 SQLite 或 IM 示例。
 
 ## QUIC 拨号与房间 DATAGRAM
@@ -72,6 +73,40 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 ```
 
 `Respond(..., true)` 当场发送最后一帧并关闭响应方向。业务可继续读取上传或用 `StopReading()` 停止上传。一次交换可同时有一个读取者和一个写入者，处理器返回前应等待两者结束。取消传给 `Serve` 的 context 后，服务会关闭连接并等待处理器退出。
+
+## 使用 Core NATS
+
+把上面注册好处理器的 `app` 交给适配器。示例引入 `natsbackend "github.com/vkviyu/lyune-gateway/validation/sdk/backend/nats"`。给定 realm 7、认证路由 1/1、业务路由 1/2，两条路由都指向前缀为 `lyune.office` 的后端，服务可按下面的方式启动。
+
+```go
+cfg := natsbackend.Config{
+    URL:           "nats://127.0.0.1:4222",
+    SubjectPrefix: "lyune.office",
+    Queue:         "reactor",
+    Routes: []natsbackend.Route{
+        {Realm: 7, Group: 1, RouteKey: 1},
+        {Realm: 7, Group: 1, RouteKey: 2},
+    },
+}
+return natsbackend.Serve(ctx, cfg, app.Handler())
+```
+
+同一服务的副本使用同一个队列组。`natsbackend.RouteFromContext(ctx)` 返回精确的订阅路由。普通请求走同一个 `backend.Exchange`，可以使用 `Respond`、`ReadData` 和 `StopReading`。需要独立推送时调用 `Peer.Push` 或 `Peer.JoinGroup`。`Peer.SendFrames(ctx, open, data...)` 负责完整下行流，OPEN 设置 `protocol.FlagReport` 时返回一帧 DATA 诊断结果。建议为等待报告的调用设置截止时间。
+
+`Peer` 可在请求结束后继续用于独立推送。它绑定到接收请求的网关连接和路由。网关更换连接或服务副本重连后，从新请求取得新的 `Peer`。旧地址上的单向发送即使被本地库接纳，也不能证明存在活跃订阅者。
+
+生产者和消费者共用 `protocol.MarshalFrame` 和 `protocol.UnmarshalFrame`。后者要求一个载荷恰好包含一帧。`backend.Stream` 和 `backend.ServeExchange` 供适配器接入，业务代码只依赖 Handler。示例使用本地明文。远程部署时可引入 `github.com/nats-io/nats.go`，在调用 `Serve` 前配置 TLS 和副本自己的用户凭据。根据代理要求选用客户端证书或用户凭据，以下示例同时启用两者。
+
+```go
+cfg.URL = "tls://nats-a.internal:4222,tls://nats-b.internal:4222"
+cfg.Options = []nats.Option{
+    nats.RootCAs("ca.pem"),
+    nats.ClientCert("reactor.pem", "reactor.key"),
+    nats.UserCredentials("reactor.creds"),
+}
+```
+
+首次连接失败时 `Serve` 返回错误。运行期间失联会取消对应的 context 并重新建连。业务需要响应取消，避免遗留阻塞的处理器。默认每副本 4096 个交换，每流最多 64 个排队 DATA，全局 DATA 队列默认限制 1024 条消息和 8 MiB 载荷。另对每个库内订阅设置同等积压上限。队列不足时重置受影响的流，底层订阅已丢消息时重建连接。主题、空 FIN、失败与重放边界见 [NATS 传输](nats_transport.md)。
 
 ## 在本地使用
 

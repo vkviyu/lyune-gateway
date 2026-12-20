@@ -1,22 +1,20 @@
 //! 后端传输接口抽象
 //!
 //! 本模块定义了网关与后端服务通信的统一接口。
-//! 通过接口抽象，使网关核心逻辑与具体中间件实现解耦：
-//! - 中继模式：可接入 NATS、RabbitMQ 等消息中间件
-//! - 直连模式：可接入服务发现（etcd/Consul）直连后端
+//! Worker 按 ScopedRoute 获取实例。Direct 通过 QUIC 连接后端，Relay 经 Core NATS 连接服务副本。
 //!
 //! ## 使用方式
 //!
 //! ```zig
 //! // 获取 Transport 实例
-//! const transport = registry.find(route_id) orelse return error.RouteNotFound;
+//! const transport = registry.find(scope) orelse return error.RouteNotFound;
 //!
 //! // 发送已经编码好的数据到后端（上行），返回后端 stream_id
-//! const backend_stream_id = try transport.send(route_id, frame_data);
+//! const backend_stream_id = try transport.send(scope.route, frame_data);
 //!
 //! // 接收后端响应（下行）
 //! if (try transport.receive()) |event| {
-//!     defer event.deinit(allocator);
+//!     defer transport.releaseRecv(event);
 //!     // 根据 event.stream_id / event.is_fin 处理后端响应
 //! }
 //! ```
@@ -71,16 +69,17 @@ pub const RecvKind = enum {
     data,
     stream_reset,
     stop_sending,
+    /// Request failed before any response bytes were delivered (e.g. no responder).
+    unavailable,
 };
 
 /// 后端传输接收事件。
 ///
-/// `data` 是对 transport 内部接收缓冲的**借用**，不是调用方拥有的内存：处理完必须
-/// 调用 `BackendTransport.releaseRecv` 把槽位还回去，否则接收池会被占满并导致
-/// 后续响应被拒。改成借用是为了让接收路径上不再有每分片的堆分配。
+/// `data` 借用传输层的接收内存。处理完必须调用 `BackendTransport.releaseRecv`，
+/// 让 Direct 归还接收槽位或让 Relay 释放消息并归还接收额度。
 ///
-/// `stream_id` 是后端连接上的 QUIC stream id，用于上层把后端响应关联回客户端 stream。
-/// `token` 对调用方不透明，由实现用来定位要归还的槽位，必须原样回传。
+/// `stream_id` 是传输实例内的流句柄，与 transport 身份一起标识回程。
+/// `token` 仅供传输层定位接收资源，必须原样回传。
 pub const TransportRecv = struct {
     stream_id: u64,
     data: []const u8,

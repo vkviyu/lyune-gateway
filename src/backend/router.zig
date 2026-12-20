@@ -1,10 +1,11 @@
-//! Each worker owns a registry. Direct routes borrow the process catalog and the
+//! Each worker owns a registry. Each route borrows the process catalog and its
 //! worker-local factory. Only the owner thread creates transports or polls them.
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
 const BackendPool = @import("pool.zig").BackendPool;
 const DirectFactory = @import("factory.zig").DirectFactory;
+const NatsFactory = @import("nats/factory.zig");
 const registry = @import("registry.zig");
 const transport = @import("transport.zig");
 
@@ -12,23 +13,35 @@ const transport = @import("transport.zig");
 /// recovers idle routes without waiting for a new request to trigger a retry.
 const maintenance_interval_us = std.time.us_per_s;
 
-const DirectRoutes = struct {
+pub const Routes = struct {
     catalog: *const catalog.RouteCatalog,
-    factory: *DirectFactory,
+    direct: *DirectFactory,
+    nats: *NatsFactory,
 
     /// Both eager and lazy registration must return a failed slot to the factory.
-    fn install(self: DirectRoutes, table: *registry.TransportRegistry, entry: catalog.RouteEntry) !transport.BackendTransport {
-        const instance = try self.factory.create(entry);
-        errdefer self.factory.discardLast(instance);
-        const result = instance.asTransport();
-        try table.register(.direct, entry.route, result);
-        return result;
+    fn install(self: Routes, table: *registry.TransportRegistry, entry: catalog.RouteEntry) !transport.BackendTransport {
+        switch (entry.config) {
+            .quic => {
+                const instance = try self.direct.create(entry);
+                errdefer self.direct.discardLast(instance);
+                const result = instance.asTransport();
+                try table.register(.direct, entry.route, result);
+                return result;
+            },
+            .nats => |cfg| {
+                const instance = try self.nats.create(entry.route, cfg);
+                errdefer self.nats.discard(instance);
+                const result = instance.asTransport();
+                try table.register(.relay, entry.route, result);
+                return result;
+            },
+        }
     }
 };
 
 pub const Router = struct {
     registry: registry.TransportRegistry,
-    direct: ?DirectRoutes = null,
+    routes: ?Routes = null,
     last_maintenance_us: ?u64 = null,
 
     pub fn deinit(self: *Router) void {
@@ -37,20 +50,19 @@ pub const Router = struct {
     }
 
     /// Call once at startup. Failure aborts worker construction.
-    pub fn attachDirect(self: *Router, declarations: *const catalog.RouteCatalog, factory: *DirectFactory) !void {
-        std.debug.assert(self.direct == null);
-        const direct = DirectRoutes{ .catalog = declarations, .factory = factory };
-        for (declarations.entries()) |entry| _ = try direct.install(&self.registry, entry);
-        self.direct = direct;
+    pub fn attach(self: *Router, routes: Routes) !void {
+        std.debug.assert(self.routes == null);
+        for (routes.catalog.entries()) |entry| _ = try routes.install(&self.registry, entry);
+        self.routes = routes;
     }
 
     /// A reload only publishes declarations. Materialize a new route on the
     /// worker that needs it. Continuations use their original transport instead.
     pub fn find(self: *Router, scope: registry.ScopedRoute) ?transport.BackendTransport {
         if (self.registry.find(scope)) |found| return found;
-        const direct = self.direct orelse return null;
-        const entry = direct.catalog.find(scope) orelse return null;
-        const instance = direct.install(&self.registry, entry) catch |err| {
+        const routes = self.routes orelse return null;
+        const entry = routes.catalog.find(scope) orelse return null;
+        const instance = routes.install(&self.registry, entry) catch |err| {
             std.log.warn("[ROUTE] cannot install realm={} group=0x{x} route=0x{x}: {s}", .{
                 scope.realm, scope.route.group, scope.route.route_key, @errorName(err),
             });
@@ -75,13 +87,18 @@ pub const Router = struct {
     }
 
     pub fn poolStats(self: *const Router) BackendPool.Stats {
-        const routes = self.direct orelse return .{
+        const routes = self.routes orelse return .{
             .connections = 0,
             .recv_slots_used = 0,
             .recv_slots_capacity = 0,
             .pending_failures = 0,
         };
-        return routes.factory.pool.stats();
+        return routes.direct.pool.stats();
+    }
+
+    pub fn relayStats(self: *const Router) NatsFactory.Stats {
+        const routes = self.routes orelse return .{};
+        return routes.nats.stats();
     }
 
     pub fn start(self: *Router) void {
@@ -96,6 +113,7 @@ pub const Router = struct {
         // Registering a fresh callback on each tick would grow the wait list
         // while a replica is connecting.
         self.resolveRegistered(null);
+        if (self.routes) |routes| routes.nats.maintain();
     }
 
     fn resolveRegistered(self: *Router, callback: ?transport.ResolveCallback) void {
@@ -109,8 +127,8 @@ pub const Router = struct {
 
     /// The direct pool has no information about relay traffic.
     pub fn idle(self: *const Router) bool {
-        const direct = self.direct orelse return false;
-        return self.registry.getCount(.relay) == 0 and direct.factory.pool.idle();
+        const routes = self.routes orelse return false;
+        return routes.nats.pending_routes == 0 and routes.direct.pool.idle();
     }
 };
 

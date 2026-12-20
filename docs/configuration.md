@@ -55,8 +55,9 @@
 ## 监听、后端与容量
 
 - `listeners.tls` 供 Raw QUIC 和 WSS 共用。省略 `listeners.wss` 即关闭 TCP 入口，启用时应配置浏览器 Origin 白名单。当前 QUIC 监听和出站 UDP 使用 IPv4。
-- 每个 backend 的 `endpoints` 声明同一服务的副本。各 backend 独立配置 `alpn`、`idle_timeout_ms`、`congestion_control` 和 `tls`。后端默认校验证书，需要提供 `root_certificate_file`。mTLS 还需配对填写 `client_certificate_file` 和 `client_private_key_file`。示例关闭后端证书验证以运行本地开发服务。
-- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的全部后端连接共享。
+- `transport: "quic"` 的 `endpoints` 声明服务副本。`alpn` 默认 `lyune/2`，`congestion_control` 默认 `bbr`。默认校验证书，需要提供 `tls.root_certificate_file`。mTLS 需成对填写 `client_certificate_file` 和 `client_private_key_file`。上例关闭证书验证，仅供本地开发。
+- `transport: "nats"` 的 `endpoints` 声明代理地址。该模式必须指定 `nats.subject_prefix`，默认验证 CA 和主机名，可使用 mTLS 或 `nats.credentials_file`。明文回环测试需要显式设置 `tls.enabled = false`。网关根据实际路由生成主题，客户端的 group 与 route_key 保持原样。[混合配置与全部默认值](nats_transport.md#路由和配置)
+- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的 Direct 连接共享。每个具名 NATS 后端另有独立的队列与在途限额。
 - `runtime.backend_poll_interval_ms` 沿用原配置名，默认 10 毫秒且必须大于 0。它控制停机检查、租约、超时回收、重连检查等维护工作的调度频率。后端应答、认证和推送在本轮 I/O 回调结束时立即处理。调低该值会增加维护唤醒次数，正常收发无需设为 1 毫秒。
 - `runtime.realm_capacity` 默认 256，限制 SNI 登记数，每个别名占一项，默认域部署至少需要一个槽位。`runtime.route_capacity` 默认 256，限制所有域的路由总数。realm ID 可以稀疏分配到 65535。
 - 单机可省略 `cluster`。`runtime.node_id` 默认 1，集群参数及 seed 配置见[集群设计](cluster_design.md)。
@@ -65,4 +66,4 @@
 
 网关重新解析整个文件，校验通过后先发布新路由，再发布新 SNI。可以追加 backend、命名 realm、域名别名和普通路由。已有 realm 的认证模式、控制路由、已有路由的 backend 引用和既有 backend 的 TLS、超时、副本列表等变更需要重启。监听、Worker 数、容量和集群参数的变更也需要重启。无效加载保留上一次成功配置。
 
-发布完成表示路由已经可以查到。对于新增路由，每个 Worker 首次使用时才创建 transport 并发起后端握手。在首个副本就绪前，请求可能收到后端暂不可用。启动时已声明的路由由各 Worker 提前建连。
+发布完成表示路由已经可以查到。每个 Worker 在第一次访问新增路由时才创建 transport。若引用已就绪的 NATS 后端，可以直接复用连接。需要新建 Direct 或 NATS 连接时，握手或订阅完成前的请求会收到后端暂不可用。启动时已声明的路由由各 Worker 提前建连。

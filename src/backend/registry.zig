@@ -1,5 +1,5 @@
 //! Worker 本地的路由注册表。realm、group、route_key 一起确定一条路由。
-//! 查找优先 direct，relay 是注册表层的扩展点。实例所有权留在工厂。
+//! Direct 与 Relay 使用独立的索引，实例所有权留在各自的工厂。
 //! 迭代时可按需追加新路由，下一轮再处理这些条目。
 
 const std = @import("std");

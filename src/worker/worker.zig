@@ -270,9 +270,9 @@ pub const GatewayWorker = struct {
         if (self.peer_driver) |*driver| driver.stop();
     }
 
-    /// Both the catalog and the factory outlive the event loop.
-    pub fn attachDirect(self: *Self, routes: *const backend.RouteCatalog, factory: *backend.DirectFactory) !void {
-        try self.plane.backends.attachDirect(routes, factory);
+    /// Catalog and factories remain alive until the Worker stops.
+    pub fn attachRoutes(self: *Self, routes: backend.Routes) !void {
+        try self.plane.backends.attach(routes);
     }
 
     /// 挂上与本 Worker 同线程的外部客户端监听器。所有权仍在 app；必须在 run 前调用。
@@ -356,7 +356,7 @@ pub const GatewayWorker = struct {
     }
 
     /// 每分钟一条稳定、低基数的资源快照，供 soak 与现场诊断判断状态是否在请求结束后
-    /// 回到基线。它只读取当前 Worker 的线程本地计数，不需要锁，也不暴露管理端口。
+    /// 回到基线。直连指标只读线程本地计数，中继队列在低频采样时取快照。
     fn logMetrics(self: *Self, now: u64) void {
         if (self.last_metrics_at_us != 0 and now -| self.last_metrics_at_us < metrics_interval_us) return;
         self.last_metrics_at_us = now;
@@ -381,6 +381,11 @@ pub const GatewayWorker = struct {
                 udp.peak,
                 udp.rejected,
             },
+        );
+        const relay = self.plane.backends.relayStats();
+        if (relay.links > 0) std.log.info(
+            "[NATS_METRICS] worker={} ready={}/{} streams={} waiting={} incoming={} outgoing={} rejected={} no_responders={} reconnects={}",
+            .{ self.plane.conn_manager.workerId(), relay.ready, relay.links, relay.active, relay.waiting, relay.incoming, relay.outgoing, relay.rejected, relay.no_responders, relay.reconnects },
         );
     }
 

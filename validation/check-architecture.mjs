@@ -83,6 +83,7 @@ function checkGo() {
     'sdk/internal/sequence': ['sdk/protocol'],
     'sdk/client': transport,
     'sdk/backend': transport,
+    'sdk/backend/nats': ['sdk/backend', 'sdk/protocol', 'github.com/nats-io/nats.go'],
     reactor: ['sdk/protocol', 'sdk/backend'],
   }
   const output = execFileSync('go', ['list', '-f', '{{.ImportPath}} {{join .Imports " "}}', './sdk/...', './reactor/...'],

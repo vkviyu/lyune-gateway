@@ -86,7 +86,7 @@ pub const DirectFactory = struct {
         const slot = &self.slots[self.live];
         slot.* = DirectTransport.init(
             self.allocator,
-            entry.config,
+            entry.config.quic,
             self.resolver,
             entry.route.realm,
             self.pool,
@@ -98,7 +98,7 @@ pub const DirectFactory = struct {
     /// 回滚刚刚创建、但没能登记进路由注册表的实例。
     ///
     /// 只允许回滚最后一个槽位：更早的实例地址可能已经存进注册表，移动或销毁它都会
-    /// 留下悬空指针。`DirectRoutes.install` 在 create 后立即 register，失败时正好
+    /// 留下悬空指针。`Routes.install` 在 create 后立即 register，失败时正好
     /// 满足这个约束；回滚后同一路由下一次请求仍可重试，不会慢慢吃光工厂容量。
     pub fn discardLast(self: *DirectFactory, instance: *DirectTransport) void {
         std.debug.assert(self.live > 0);
@@ -133,8 +133,8 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     defer factory.deinit();
 
     const endpoints = [_]direct.Endpoint{.{ .host = "127.0.0.1", .port = 9000 }};
-    const first = try factory.create(.{ .route = registry.ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = &endpoints } });
-    const second = try factory.create(.{ .route = registry.ScopedRoute.init(2, 0, 0), .config = .{ .endpoints = &endpoints } });
+    const first = try factory.create(.{ .route = registry.ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } });
+    const second = try factory.create(.{ .route = registry.ScopedRoute.init(2, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } });
     try std.testing.expect(first != second);
     // realm 随路由传进实例：它决定这条连接占用的共享接收槽位算在谁头上。
     try std.testing.expectEqual(@as(u16, 1), first.context.realm);
@@ -142,10 +142,10 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
 
     try std.testing.expectError(
         Error.TooManyRoutes,
-        factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .endpoints = &endpoints } }),
+        factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } }),
     );
 
     factory.discardLast(second);
-    const replacement = try factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .endpoints = &endpoints } });
+    const replacement = try factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } });
     try std.testing.expectEqual(second, replacement);
 }

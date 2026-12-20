@@ -41,13 +41,13 @@ node bindings/node/build.mjs
 
 C 头文件在 `zig-out/include`，动态库和 `lyune_client.node` 在 `zig-out/lib`。构建脚本从当前 Node 安装目录找 `node_api.h`，也接受 `NODE_INCLUDE_DIR`。macOS 默认以 13.0 为最低部署目标，可通过 `MACOSX_DEPLOYMENT_TARGET` 覆盖。打包 Electron 时，把 `client.mjs`、`.node` 和同架构的动态库放在同一实际目录（例如应用 resources 下），主进程从该目录导入。addon 按相邻路径加载动态库。
 
-构建脚本同时生成本机的 `bindings/node/compile_commands.json`，供 clangd 解析 `addon.c`。切换 Node 安装或调整 `NODE_INCLUDE_DIR` 后，重新运行 `node bindings/node/build.mjs` 即可刷新。
+构建脚本同时生成本机的 `bindings/node/compile_commands.json`，供 clangd 解析 `addon.c`。移动网关仓库、切换 Node 安装或调整 `NODE_INCLUDE_DIR` 后，重新运行 `node bindings/node/build.mjs` 即可刷新。
 
-在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL、sqlite3，以及仓库内的 `validation/reactor/examples/im-sqlite`。下面第二条命令使用本工作区的 Electron，启动真正的 Electron 主进程。两条都可以独立运行。
+在 Mac 上复验完整链路需要 Node、Go、Zig、C 编译器、OpenSSL、sqlite3，以及仓库内的 `validation/reactor/examples/im-sqlite`。下面的第二条命令用本机 `$HOME/work/liky` 中的 Electron 启动主进程。其他机器按 Electron 的实际位置设置 `ELECTRON_BIN`。两条都可以独立运行。
 
 ```bash
 ./validation/run-client-sdk-im.sh
-ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron" \
+ELECTRON_BIN="$HOME/work/liky/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron" \
   ./validation/run-client-sdk-im.sh
 ```
 

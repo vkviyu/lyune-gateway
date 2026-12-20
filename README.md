@@ -2,7 +2,7 @@
 
 Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负责 Raw QUIC/WSS 连接接入、流分发、在线推送和后端转发，只解析网关帧协议，不解析业务 Body。
 
-项目处于源码审计和 Mac 单机验证阶段，尚未发布版本。Raw QUIC 和 WSS 共用一套认证、路由和推送逻辑。仓库内提供 Go 客户端与后端 SDK、可嵌入 Reactor、Zig 原生客户端和 Node/Electron 绑定。用两个浏览器窗口即可体验基于 SQLite 的真实群聊。
+项目处于源码审计和 Mac 单机验证阶段，尚未发布版本。Raw QUIC 和 WSS 共用一套认证、路由和推送逻辑。后端路由可以在同一网关上混用直连 QUIC 和 [Core NATS](docs/nats_transport.md)。仓库内提供 Go 客户端与后端 SDK、可嵌入 Reactor、Zig 原生客户端和 Node/Electron 绑定。用两个浏览器窗口即可体验基于 SQLite 的真实群聊。
 
 - 想跑通 IM，先看 [本机运行](#配置与运行)。
 - 想逐行读代码，从 [目录与所有权](docs/directory_design.md) 和 [运行时执行流](docs/execution_flow.md) 开始。
@@ -12,7 +12,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 
 已经实现的主路径包括：
 
-- Zig 0.16.0、picoquic/picotls/OpenSSL 3.5.10、libxev 与 c-ares 的构建集成；
+- Zig 0.16.0、picoquic/picotls/OpenSSL 3.5.10、libxev、c-ares 与 nats.c 3.15.0 的构建集成；
 - 类型擦除 `TransportSession` 客户端接入边界、保持 `lyune/2` 行为的 Raw QUIC adapter，以及 TLS/TCP 上的 `lyune.v2` WSS adapter；
 - Thread-per-Core Worker、Linux `SO_REUSEPORT` cBPF 分流和有界跨 Worker 交接；
 - ALPN `lyune/2`、OPEN/DATA/CONTROL/DATAGRAM 帧协议，以及 OPEN 上显式的 required/none 响应模式；
@@ -21,7 +21,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 128 位进程隔离 `conn_token`、严格递增 lifecycle sequence 和可续期的连接级 presence 租约；
 - `.peer`、`.multicast`、流式推送与 QUIC DATAGRAM；
 - SNI → realm、多 realm 命名空间隔离和共享资源的 realm 级公平准入；
-- `BackendTransport`、`DirectTransport`、按 `ScopedRoute` 隔离的路由实例，以及每 Worker 共享的后端 QUIC 设施；
+- `BackendTransport` 按 `ScopedRoute` 隔离直连和中继实例。每个 Worker 共享 Direct 的 QUIC 设施，同一具名 NATS 后端的各条路由共用一个代理连接。
 - SWIM membership、anti-entropy、Lifeguard、HMAC 双密钥和真实 UDP runner；
 - CID v1、跨 Worker 原始包交接、跨节点 forward tunnel；
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
@@ -50,8 +50,8 @@ Browser / TCP fallback -> WSS TLS/TCP listener ───────────
   GatewayWorker (one event loop per worker)
   -> frame ingress / auth / routing
   -> ScopedRoute(realm, group, route_key)
-  -> DirectTransport
-  -> backend QUIC service
+  -> DirectTransport -> QUIC -> Reactor
+  -> NATS transport  -> Core NATS -> Reactor queue group
 
 cluster side paths:
   SWIM UDP/HMAC        -> membership and failure detection
@@ -107,7 +107,7 @@ zig build run -- server --config config/gateway.json
 ./zig-out/bin/lyune_gateway server [--config PATH]
 ```
 
-配置覆盖 Worker 数量、客户端 QUIC、后端直连、认证、realm、热加载容量和集群参数。JSON 使用严格解析，未知字段与非法组合会在启动时拒绝。
+配置覆盖 Worker 数量、客户端接入、后端传输、认证、realm、热加载容量和集群参数。JSON 使用严格解析，未知字段与非法组合会在启动时拒绝。
 
 在 `backends` 中声明具名服务及其副本、TLS 参数，在 `realms[].routes` 中通过 `backend` 引用服务。每个 realm 独立选择 `auth` 模式，并在本域路由上标记 `handles: ["auth"]` 或 `["lifecycle"]`。单域示例和跨域复用规则见[网关配置](docs/configuration.md)。
 
@@ -125,19 +125,29 @@ npm --prefix validation/web-client run dev
 
 浏览器打开 `http://127.0.0.1:5173`，可注册两个用户、建群、凭邀请码入群并实时互发消息。页面默认直接使用 `wss://localhost:8444/lyune/v2`，也可以切换为经 client-agent 建立的真实 `lyune/2` Raw QUIC，用于对照两种 binding 的业务语义。完整的 Reactor 命令、密码/成员授权判据、M0–M18 验收矩阵和逐次证据见 [两阶段真实环境验证](docs/validation.md)。
 
-Mac 上也可以从本项目根目录一键启动全部四个进程：
+Mac 上可以从项目根目录一键启动。两条命令使用相同的端口和默认数据库，每次选一条。
 
 ```bash
-./run-im-demo.sh
+./run-im-demo.sh           # Gateway → QUIC → Reactor
+./run-im-demo.sh --nats    # Gateway → Core NATS → Reactor
 ```
 
+`--nats` 会在 `127.0.0.1:4222` 启动独立的本地代理。脚本优先使用 `LYUNE_NATS_SERVER` 或 PATH 里的 `nats-server`，缺少时用 Go 1.27+ 构建固定正式版到运行目录。网关内置静态 [nats.c](https://github.com/nats-io/nats.c/releases/tag/v3.15.0) 并复用 OpenSSL。Direct 启动无需安装代理。配置示例、队列语义、权限和故障诊断见 [NATS 后端传输](docs/nats_transport.md)。
+
 脚本自动构建、检查 UDP 8443/TCP 8444 等端口、按依赖顺序启动并打开浏览器；日志写入 `/private/tmp/lyune-im-demo/`，消息持久化到 `/private/tmp/lyune-im-demo.sqlite`，按 `Ctrl+C` 会有序停止全部子进程。需要全新数据时使用 `./run-im-demo.sh --reset`，不希望自动打开浏览器时增加 `--no-open`；Mac 多 Worker/reuseport 门禁使用 `./run-im-demo.sh --workers 2`。
+
+复跑 NATS 验证前，先停止演示进程。下面两条命令分别覆盖传输集成和完整 IM 场景。
+
+```bash
+./validation/run-nats-regression.sh
+./validation/run-im-regression.sh --nats --full
+```
 
 `server.crt` 是只覆盖 `localhost` 与 `127.0.0.1` 的自签名开发证书。首次使用浏览器 WSS 前，需要在 macOS“钥匙串访问”中导入它并仅对本地开发设为信任，然后重新打开页面；浏览器不能通过 JavaScript 绕过证书校验。Raw QUIC 对照不依赖浏览器的证书信任。
 
 ## 客户端和服务端 SDK
 
-Go 客户端和后端共用 `validation/sdk/protocol`。服务端可在 `validation/reactor` 注册自己的认证、路由和生命周期处理器。仓库内的 IM 示例提供独立的 SQLite 实现。[Go SDK 与 Reactor](docs/go_sdk.md)
+Go 客户端和后端共用 `validation/sdk/protocol`。Direct 与 `validation/sdk/backend/nats` 都调用 `backend.Handler`。服务端可在 `validation/reactor` 注册自己的认证、路由和生命周期处理器。仓库内的 IM 示例提供独立的 SQLite 实现。[Go SDK 与 Reactor](docs/go_sdk.md)
 
 桌面和移动宿主可通过 C ABI 调用 `src/client/` 的 Zig 客户端核心。现有 Node-API addon 已接入 Electron 主进程，支持 Raw QUIC、WSS、认证、服务请求与实时推送。构建、主进程调用示例及独立 SQLite 群聊验收见[原生客户端 SDK](docs/client_sdk.md)。
 

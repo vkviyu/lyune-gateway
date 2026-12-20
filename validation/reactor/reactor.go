@@ -70,6 +70,9 @@ func (a *App) HandleService(group, key uint8, h ServiceHandler) {
 	})
 }
 
+// Handler exposes the same application dispatcher to other backend transports.
+func (a *App) Handler() backend.Handler { return a.dispatch }
+
 // Serve runs the application until the context is canceled.
 func (a *App) Serve(ctx context.Context, cfg backend.Config) error {
 	return backend.Serve(ctx, cfg, a.dispatch)

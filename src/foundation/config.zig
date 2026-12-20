@@ -46,18 +46,85 @@ pub const GatewayConfig = struct {
         },
         wss: ?Wss = null,
     };
+    pub const Nats = struct {
+        subject_prefix: []const u8,
+        credentials_file: ?[]const u8 = null,
+        connect_timeout_ms: u32 = 2_000,
+        reconnect_wait_ms: u32 = 1_000,
+        max_pending_messages: u32 = 1024,
+        max_pending_bytes: u32 = 8 * 1024 * 1024,
+        max_inflight: u32 = 4096,
+
+        fn validate(self: Nats) ConfigError!void {
+            if (self.subject_prefix.len == 0 or self.subject_prefix.len > 64 or
+                self.connect_timeout_ms == 0 or self.connect_timeout_ms > 60_000 or
+                self.reconnect_wait_ms == 0 or self.reconnect_wait_ms > 60_000 or
+                self.max_pending_messages == 0 or self.max_pending_messages > std.math.maxInt(i32) or
+                self.max_pending_bytes == 0 or self.max_pending_bytes > std.math.maxInt(i32) or
+                self.max_inflight == 0) return error.InvalidBackendConfig;
+            var parts = std.mem.splitScalar(u8, self.subject_prefix, '.');
+            while (parts.next()) |part| {
+                if (part.len == 0) return error.InvalidBackendConfig;
+                for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidBackendConfig;
+            }
+            if (self.credentials_file) |path| {
+                if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidBackendConfig;
+            }
+        }
+    };
+
     pub const Backend = struct {
-        transport: enum { quic },
+        transport: enum { quic, nats },
         endpoints: []const struct { host: []const u8, port: u16 },
         tls: struct {
+            enabled: bool = true,
             verify_certificate: bool = true,
             root_certificate_file: ?[]const u8 = null,
             client_certificate_file: ?[]const u8 = null,
             client_private_key_file: ?[]const u8 = null,
         } = .{},
         idle_timeout_ms: u64 = 30000,
-        alpn: []const u8 = "lyune/2",
-        congestion_control: []const u8 = "bbr",
+        alpn: ?[]const u8 = null,
+        congestion_control: ?[]const u8 = null,
+        nats: ?Nats = null,
+
+        fn validate(self: Backend) ConfigError!void {
+            if (self.endpoints.len == 0 or self.idle_timeout_ms == 0 or
+                self.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms) return error.InvalidBackendConfig;
+            const tls = self.tls;
+            if (tls.enabled and tls.verify_certificate and tls.root_certificate_file == null) return error.InvalidBackendConfig;
+            if ((tls.client_certificate_file == null) != (tls.client_private_key_file == null)) return error.InvalidBackendConfig;
+            inline for (.{ tls.root_certificate_file, tls.client_certificate_file, tls.client_private_key_file }) |opt| {
+                if (opt) |path| {
+                    if (!tls.enabled or path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidBackendConfig;
+                }
+            }
+            switch (self.transport) {
+                .quic => {
+                    if (!tls.enabled or self.nats != null) return error.InvalidBackendConfig;
+                    const alpn = self.alpn orelse "lyune/2";
+                    if (alpn.len == 0 or alpn.len > 255) return error.InvalidBackendConfig;
+                    _ = parseCongestionControl(self.congestion_control orelse "bbr") catch return error.InvalidBackendConfig;
+                },
+                .nats => {
+                    if (!tls.verify_certificate or self.alpn != null or self.congestion_control != null) return error.InvalidBackendConfig;
+                    const opts = self.nats orelse return error.InvalidBackendConfig;
+                    try opts.validate();
+                },
+            }
+            for (self.endpoints) |ep| {
+                if (ep.host.len == 0 or ep.port == 0 or std.mem.indexOfScalar(u8, ep.host, 0) != null) return error.InvalidBackendConfig;
+                if (self.transport == .nats) {
+                    // Only bare host names or IPs. URL components and embedded credentials are never accepted.
+                    if (ep.host.len > 253) return error.InvalidBackendConfig;
+                    if (std.mem.indexOfScalar(u8, ep.host, ':') != null) {
+                        _ = std.Io.net.Ip6Address.parse(ep.host, ep.port) catch return error.InvalidBackendConfig;
+                    } else {
+                        for (ep.host) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.' and c != '_') return error.InvalidBackendConfig;
+                    }
+                }
+            }
+        }
     };
     pub const Realm = struct {
         id: u16,
@@ -262,19 +329,8 @@ pub const GatewayConfig = struct {
 
     fn validateBackends(self: GatewayConfig) ConfigError!void {
         for (self.backends.map.keys(), self.backends.map.values()) |name, service| {
-            if (name.len == 0 or service.endpoints.len == 0 or service.idle_timeout_ms == 0 or
-                service.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms or
-                service.alpn.len == 0 or service.alpn.len > 255) return error.InvalidBackendConfig;
-            _ = parseCongestionControl(service.congestion_control) catch return error.InvalidBackendConfig;
-            const tls = service.tls;
-            if (tls.verify_certificate and tls.root_certificate_file == null) return error.InvalidBackendConfig;
-            if ((tls.client_certificate_file == null) != (tls.client_private_key_file == null)) return error.InvalidBackendConfig;
-            inline for (.{ tls.root_certificate_file, tls.client_certificate_file, tls.client_private_key_file }) |path| {
-                if (path != null and path.?.len == 0) return error.InvalidBackendConfig;
-            }
-            for (service.endpoints) |ep| {
-                if (ep.host.len == 0 or ep.port == 0) return error.InvalidBackendConfig;
-            }
+            if (name.len == 0) return error.InvalidBackendConfig;
+            try service.validate();
         }
     }
 
@@ -535,4 +591,69 @@ test "backend TLS requires a trust root and paired client credentials" {
 
 test "legacy root fields are rejected by the JSON parser" {
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(GatewayConfig, std.testing.allocator, "{\"server\":{}}", .{}));
+}
+
+test "NATS requires explicit secure or plaintext policy and a concrete prefix" {
+    const t = std.testing;
+    var svc = GatewayConfig.Backend{
+        .transport = .nats,
+        .endpoints = &.{.{ .host = "localhost", .port = 4222 }},
+    };
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc.nats = .{ .subject_prefix = "lyune.office" };
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc.tls.root_certificate_file = "ca.pem";
+    try svc.validate();
+    svc.tls.verify_certificate = false;
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc.tls = .{ .enabled = false, .root_certificate_file = "unused.pem" };
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc.tls = .{ .enabled = false };
+    try svc.validate();
+    for ([_][]const u8{ "", "x.", ".y", "x..y", "*", "x.>", "$SYS", "x y", "x\x00y", "x" ** 65 }) |prefix| {
+        svc.nats.?.subject_prefix = prefix;
+        try t.expectError(error.InvalidBackendConfig, svc.validate());
+    }
+    svc.nats.?.subject_prefix = "tenant_2.im-eu";
+    svc.endpoints = &.{.{ .host = "::1", .port = 4222 }};
+    try svc.validate();
+    for ([_][]const u8{ "nats://example.com", "host:4222", "user@host", "a,b", "a/b", "a\nb", "a\x00b" }) |host| {
+        svc.endpoints = &.{.{ .host = host, .port = 4222 }};
+        try t.expectError(error.InvalidBackendConfig, svc.validate());
+    }
+}
+
+test "transport-specific fields and unsafe queue limits are rejected during loading" {
+    const t = std.testing;
+    const config = GatewayConfig.Backend{
+        .transport = .nats,
+        .tls = .{ .enabled = false },
+        .endpoints = &.{.{ .host = "127.0.0.1", .port = 4222 }},
+        .nats = .{ .subject_prefix = "office" },
+    };
+    inline for (.{ "connect_timeout_ms", "reconnect_wait_ms", "max_pending_messages", "max_pending_bytes", "max_inflight" }) |field| {
+        var svc = config;
+        @field(svc.nats.?, field) = 0;
+        try t.expectError(error.InvalidBackendConfig, svc.validate());
+    }
+    var svc = config;
+    svc.nats.?.max_pending_bytes = std.math.maxInt(u32);
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc = config;
+    svc.nats.?.credentials_file = "creds\x00invalid";
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc = config;
+    svc.alpn = "lyune/2";
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc = config;
+    svc.congestion_control = "bbr";
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc = config;
+    svc.transport = .quic;
+    svc.tls = .{ .verify_certificate = false };
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
+    svc.nats = null;
+    try svc.validate();
+    svc.tls.enabled = false;
+    try t.expectError(error.InvalidBackendConfig, svc.validate());
 }

@@ -32,6 +32,10 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .nats_c = .{
+            .url = "https://github.com/nats-io/nats.c/archive/refs/tags/v3.15.0.tar.gz",
+            .hash = "N-V-__8AAKFhrwD9hVkLRnM93A6e4k2PL3VHA7GRLqiZ7F-X",
+        },
         .libxev = .{
             .url = "https://github.com/mitchellh/libxev/archive/9ce8e8e6ff89e583258a7f8e7adeeeaeae8611bf.tar.gz",
             .hash = "libxev-0.0.0-86vtczdYFwBVBJw2hy9CDgYcV7P4Y7xgUhnSvQFbg9WZ",
@@ -50,6 +54,7 @@
         "build.zig.zon",
         "build/macos.zig",
         "build/native.zig",
+        "build/nats.zig",
         "build/sources.zig",
         "build/openssl.zig",
         "build/openssl.sh",

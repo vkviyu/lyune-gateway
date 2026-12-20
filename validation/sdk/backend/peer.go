@@ -2,19 +2,52 @@ package backend
 
 import (
 	"context"
+	"errors"
 
-	"github.com/quic-go/quic-go"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
-// Peer is the Gateway connection on which the request arrived.
-type Peer struct{ conn *quic.Conn }
+// Peer represents a return path to the gateway that received the request.
+// It can be retained for independent pushes while the path is live.
+type Peer struct {
+	address string
+	write   func(context.Context, []*protocol.Frame) (*protocol.Frame, error)
+}
 
-// RemoteAddr returns the address of the connected gateway.
-func (p *Peer) RemoteAddr() string { return p.conn.RemoteAddr().String() }
+// NewPeer is for transport adapters. write sends one push stream and returns
+// its optional delivery report. It must support concurrent calls.
+func NewPeer(address string, write func(context.Context, []*protocol.Frame) (*protocol.Frame, error)) *Peer {
+	return &Peer{address: address, write: write}
+}
 
-// Push sends one no-response .peer OPEN. Success means it was written to the
-// Gateway connection. Individual client delivery is asynchronous.
+// RemoteAddr returns the gateway endpoint or the NATS gateway session.
+func (p *Peer) RemoteAddr() string { return p.address }
+
+// SendFrames sends an OPEN and its DATA continuations. A push with FlagReport
+// returns one DATA frame containing the gateway's delivery diagnostics.
+// Supply a context deadline when waiting for a report.
+func (p *Peer) SendFrames(ctx context.Context, frames ...*protocol.Frame) (*protocol.Frame, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(frames) == 0 || frames[0] == nil {
+		return nil, errors.New("push requires OPEN")
+	}
+	h := frames[0].Header
+	if h.Type != protocol.FrameOpen || h.Response != protocol.ResponseNone ||
+		(h.DestKind != protocol.DestPeer && h.DestKind != protocol.DestMulticast && h.DestKind != protocol.DestGateway) {
+		return nil, errors.New("invalid push OPEN")
+	}
+	for i, f := range frames {
+		if f == nil || (i != 0 && f.Header.Type != protocol.FrameData) || f.Header.Flags.IsEOF() != (i == len(frames)-1) {
+			return nil, errors.New("push requires OPEN, optional DATA and one final EOF")
+		}
+	}
+	return p.write(ctx, frames)
+}
+
+// Push sends one no-response .peer OPEN. Success means the transport accepted
+// the write. Both gateway processing and client delivery are asynchronous.
 func (p *Peer) Push(ctx context.Context, targets []uint64, payload []byte) error {
 	body, err := protocol.BuildTargetList(targets, payload)
 	if err != nil {
@@ -38,19 +71,6 @@ func (p *Peer) send(ctx context.Context, dest protocol.DestKind, route uint8, bo
 	if err != nil {
 		return err
 	}
-	stream, err := p.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return err
-	}
-	defer stream.CancelRead(0)
-	cancelWrite := context.AfterFunc(ctx, func() { stream.CancelWrite(1) })
-	defer cancelWrite()
-	if err := protocol.WriteFrame(stream, frame); err != nil {
-		stream.CancelWrite(1)
-		return err
-	}
-	if !cancelWrite() {
-		return ctx.Err()
-	}
-	return stream.Close()
+	_, err = p.SendFrames(ctx, frame)
+	return err
 }

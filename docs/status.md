@@ -1,12 +1,15 @@
 # 当前实现状态
 
-> 2026-12-20 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
+> 2026-12-21 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
 
 原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本次组件化重构保持 `lyune/2`、`lyune.v2`、C ABI v1 和 Go 公开 API。所有者逐行审计仍在进行，远程 Linux 阶段待决定。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
 
 ## 1. 已形成闭环的能力
 
 ### 客户端与后端数据面
+
+- [Core NATS](nats_transport.md) 和直连 QUIC 可按具名后端组合。NATS 的队列组选择请求副本，绑定后的 DATA、取消、独立下行与投递报告有各自的回程。丢失连接后网关终止旧交换，恢复订阅后只接收新请求。
+- 需要应答的请求若尚未收到响应，后端不可用会返回明确错误。部分响应之后失败或超时会重置流，避免追加第二个 OPEN。
 
 - Raw QUIC、Direct 后端和节点间链路复用同一套发包调度。套接字阻塞时暂停取包，每个套接字最多保留 1,024 个数据报，客户端队列记录深度、峰值和拒绝数。见[调度审计](game_regression.md)。
 - Direct 在写入前推进已到期的 QUIC 连接。过期副本退出就绪状态。新请求可选其他就绪副本，进行中的流不会跨连接重放。
@@ -58,9 +61,11 @@
 - 配额计数完整覆盖 `RealmId` 的 0–65535，稀疏高编号与热加载新增 realm 同样参与统计；每份计数表 256 KiB，当前六份配额合计每 Worker 1.5 MiB；
 - 后端和 peer link 客户端证书能力；
 - SIGHUP 重读配置，支持追加具名 backend、realm、SNI 别名和路由，已有绑定或策略变更需要重启；
-- 新路由的 Worker-local DirectTransport 惰性创建。
+- 新路由按 Worker 惰性安装。NATS 按具名后端复用连接，注册表按作用域分别保存传输实例。
 
 ## 2. 已验证范围
+
+[Core NATS 后端回归](validation.md#core-nats-后端回归) 在 Mac 上覆盖双向 TLS、JWT 用户凭据与主题权限、两副本流亲和、跨域隔离、热加载、连接失效和 SQLite IM。使用两种客户端接入与两类后端的组合，远程 Linux 运行尚未验收。
 
 [2026-12-20 调度回归](game_regression.md) 覆盖单 Worker 和四 Worker 共 10,000 次入场、真实房间广播、三人群聊、250 ms 维护周期、节点间 mTLS 和空闲边界。网关使用的 OpenSSL 版本、SDK 导出检查及交叉构建范围见[验证记录](validation.md)。
 
@@ -123,7 +128,7 @@
 
 ## 4. 当前不包含的能力
 
-- NATS/RabbitMQ 等 relay transport；
+- JetStream 持久消费、RabbitMQ 等其他中继和业务操作自动重放。
 - etcd/Consul 后端服务发现 transport；
 - 通用 CLI 客户端、移动端语言绑定以及独立发布的 SDK 安装包；
 - 网关核心内的消息持久化、业务幂等和好友或房间权威状态。IM 示例在服务端维护账号、群与消息历史。

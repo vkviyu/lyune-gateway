@@ -4,17 +4,20 @@ import (
 	"errors"
 	"io"
 
-	"github.com/quic-go/quic-go"
-	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/sequence"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
-// A request and its response share one QUIC stream but have independent
-// lifetimes. Only the reader touches input, and only the writer touches output.
-type exchangeStream interface {
-	io.ReadWriteCloser
-	CancelRead(quic.StreamErrorCode)
-	CancelWrite(quic.StreamErrorCode)
+// Stream adapts one transport exchange to the common handler. ReadData returns
+// one validated DATA frame or an error. Close finishes only the response.
+// FinishRead consumes a trailing transport FIN when the transport has one.
+// Cancellation is directional and must not block an unrelated exchange.
+type Stream interface {
+	ReadData() (*protocol.Frame, error)
+	WriteFrame(*protocol.Frame) error
+	Close() error
+	FinishRead()
+	CancelRead(code uint64)
+	CancelWrite(code uint64)
 }
 
 type inputState uint8
@@ -39,23 +42,17 @@ const (
 type Exchange struct {
 	Open   *protocol.Frame
 	Peer   *Peer
-	stream exchangeStream
+	stream Stream
 	input  inputState
 	output outputState
 }
 
-func openExchange(p *Peer, stream exchangeStream) (*Exchange, error) {
-	first, err := sequence.ReadOpen(stream)
-	if err != nil {
-		stream.CancelRead(1)
-		stream.CancelWrite(1)
-		return nil, err
-	}
+func startExchange(p *Peer, first *protocol.Frame, stream Stream) *Exchange {
 	x := &Exchange{Open: first, Peer: p, stream: stream}
 	if first.Header.Flags.IsEOF() {
 		x.input = receivedEOF
 	}
-	return x, nil
+	return x
 }
 
 // ReadData returns subsequent DATA frames, then io.EOF after the application's EOF.
@@ -63,7 +60,7 @@ func (x *Exchange) ReadData() (*protocol.Frame, error) {
 	if x.input != receiving {
 		return nil, io.EOF
 	}
-	frame, err := sequence.ReadData(x.stream)
+	frame, err := x.stream.ReadData()
 	if err != nil {
 		x.stream.CancelRead(1)
 		x.input = stopped
@@ -121,7 +118,7 @@ func (x *Exchange) WriteFrame(f *protocol.Frame) error {
 	if f == nil || f.Header.Type != expected {
 		return errors.New("expected response OPEN followed by DATA")
 	}
-	if err := protocol.WriteFrame(x.stream, f); err != nil {
+	if err := x.stream.WriteFrame(f); err != nil {
 		x.stream.CancelWrite(1)
 		x.output = closed
 		return err

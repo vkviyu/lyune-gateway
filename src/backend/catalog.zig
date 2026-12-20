@@ -1,4 +1,4 @@
-//! 直连路由目录
+//! 后端路由目录
 //!
 //! 回答一个问题：**`ScopedRoute(realm, group, route_key)` 对应哪些后端实例地址。**
 //! 它是"配置里声明了什么"，而 `TransportRegistry` 是"这个 Worker 已经建好了什么"——
@@ -39,13 +39,13 @@ pub const Error = error{
     DuplicateRoute,
 };
 
-/// 一条直连路由的声明。
+/// 一条后端路由的声明。
 pub const RouteEntry = struct {
     route: ScopedRoute = .{},
-    config: direct.DirectConfig = .{ .endpoints = &.{} },
+    config: direct.BackendConfig = .{ .quic = .{ .endpoints = &.{} } },
 };
 
-/// 进程级共享的直连路由目录。
+/// 进程级共享的后端路由目录。
 pub const RouteCatalog = struct {
     /// 定容槽位；下标小于 `len` 的部分只读。
     slots: []RouteEntry = &.{},
@@ -93,7 +93,7 @@ test "a route can be found by its scoped key" {
     var slots: [4]RouteEntry = @splat(.{});
     var catalog = RouteCatalog{ .slots = &slots };
 
-    try catalog.register(.{ .route = ScopedRoute.init(1, 2, 3), .config = .{ .endpoints = testEndpoints() } });
+    try catalog.register(.{ .route = ScopedRoute.init(1, 2, 3), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
     try std.testing.expect(catalog.find(ScopedRoute.init(1, 2, 3)) != null);
 
     // realm 参与键：同样的 (group, route_key) 在别的 realm 里是另一条路由，
@@ -105,17 +105,17 @@ test "the catalog refuses duplicates and reports exhaustion" {
     var slots: [2]RouteEntry = @splat(.{});
     var catalog = RouteCatalog{ .slots = &slots };
 
-    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = testEndpoints() } });
+    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
     // 重复登记会让 find 命中哪条取决于插入顺序——把一个配置错误变成一次随机的错投。
     try std.testing.expectError(
         Error.DuplicateRoute,
-        catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = testEndpoints() } }),
+        catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } }),
     );
 
-    try catalog.register(.{ .route = ScopedRoute.init(2, 0, 0), .config = .{ .endpoints = testEndpoints() } });
+    try catalog.register(.{ .route = ScopedRoute.init(2, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
     try std.testing.expectError(
         Error.CatalogFull,
-        catalog.register(.{ .route = ScopedRoute.init(3, 0, 0), .config = .{ .endpoints = testEndpoints() } }),
+        catalog.register(.{ .route = ScopedRoute.init(3, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } }),
     );
 }
 
@@ -125,15 +125,15 @@ test "appending never disturbs what is already registered" {
     var slots: [8]RouteEntry = @splat(.{});
     var catalog = RouteCatalog{ .slots = &slots };
 
-    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .endpoints = testEndpoints() } });
+    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
     const first = catalog.find(ScopedRoute.init(1, 0, 0)).?;
 
     var i: u8 = 2;
     while (i < 8) : (i += 1) {
-        try catalog.register(.{ .route = ScopedRoute.init(i, 0, 0), .config = .{ .endpoints = testEndpoints() } });
+        try catalog.register(.{ .route = ScopedRoute.init(i, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
     }
 
     const again = catalog.find(ScopedRoute.init(1, 0, 0)).?;
-    try std.testing.expectEqual(first.config.endpoints.ptr, again.config.endpoints.ptr);
+    try std.testing.expectEqual(first.config.quic.endpoints.ptr, again.config.quic.endpoints.ptr);
     try std.testing.expectEqual(@as(usize, 7), catalog.entries().len);
 }

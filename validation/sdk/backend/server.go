@@ -74,7 +74,7 @@ func ServeConn(parent context.Context, conn *quic.Conn, handler Handler) {
 		conn.CloseWithError(0, "backend closed")
 		streams.Wait()
 	}()
-	peer := &Peer{conn: conn}
+	peer := directPeer(conn)
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {
@@ -83,7 +83,9 @@ func ServeConn(parent context.Context, conn *quic.Conn, handler Handler) {
 		streams.Add(1)
 		go func() {
 			defer streams.Done()
-			serveStream(ctx, peer, stream, handler)
+			if x, err := openExchange(peer, stream); err == nil {
+				serve(ctx, x, handler)
+			}
 		}()
 	}
 }

@@ -82,6 +82,7 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
     // 必须在拉起任何线程之前屏蔽 SIGHUP：屏蔽字会被后续线程继承，漏掉这一步就会有
     // 别的线程抢到这个信号并按默认动作终止进程。
     reload.blockSignal();
+    defer backend.shutdownRelay();
 
     var coordinator = try control.Coordinator.init(io_iface, allocator, config.cluster);
     defer coordinator.deinit();
@@ -171,7 +172,7 @@ fn runGatedWorker(context: *const WorkerStartContext) void {
     };
 }
 
-/// 组装并运行单个 Worker：Worker 本体 + 异步 DNS + 直连后端传输。
+/// 组装并运行单个 Worker：Worker 本体 + 异步 DNS + 后端传输。
 fn runSingleWorker(
     allocator: std.mem.Allocator,
     thread_id: u8,
@@ -220,7 +221,9 @@ fn runSingleWorker(
     );
     defer direct_factory.deinit();
     // Router uses the same installation path here and after a catalog reload.
-    try worker.attachDirect(&config.routes, &direct_factory);
+    var nats_factory = backend.NatsFactory{ .allocator = allocator, .io = coordinator.io, .loop = worker.event_loop };
+    defer nats_factory.deinit();
+    try worker.attachRoutes(.{ .catalog = &config.routes, .direct = &direct_factory, .nats = &nats_factory });
 
     // 放在所有后端设施之后构造，使下面的 defer 最先执行：WSS 会话下线可能发布
     // session_offline，届时 DirectTransport 与 BackendPool 必须仍然存活。

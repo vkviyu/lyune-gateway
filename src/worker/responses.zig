@@ -13,7 +13,7 @@ const egress = @import("egress.zig");
 const Recv = backend.transport.TransportRecv;
 
 /// Run after an I/O turn, outside the callbacks that own the receive slots.
-/// An idle direct pool skips the registry traversal entirely.
+/// Skip registry traversal when all transports are idle.
 pub fn drainReady(plane: *DataPlane) void {
     if (plane.backends.idle()) return;
     var it = plane.backends.entries();
@@ -69,7 +69,7 @@ fn forwardResponse(plane: *DataPlane, key: inflight.StreamKey, route: inflight.R
         plane.inflight.finishResponse(key, plane.nowUs());
         if (route.request_done) retireStoppedInput(plane, route);
     } else {
-        _ = plane.inflight.touchRoute(key, plane.nowUs());
+        plane.inflight.responseProgress(key, plane.nowUs());
     }
 }
 
@@ -77,9 +77,11 @@ fn handleControl(plane: *DataPlane, key: inflight.StreamKey, event: Recv) void {
     // Auth requests are submitted in full. STOP only closes that direction.
     if (event.kind == .stop_sending and plane.inflight.hasAuth(key)) return;
     if (plane.inflight.takeAuth(key)) |pending| {
-        return auth.reject(plane, .{ .key = key, .pending = pending }, "backend reset stream");
+        const reason = if (event.kind == .unavailable) "authentication backend unavailable" else "backend reset stream";
+        return auth.reject(plane, .{ .key = key, .pending = pending }, reason);
     }
     if (plane.inflight.lookupRoute(key)) |route| {
+        if (event.kind == .unavailable) return failRoute(plane, key, "backend unavailable");
         if (event.kind == .stream_reset) return failRoute(plane, key, null);
         if (!route.request_done) {
             stopRequest(plane, route);
@@ -133,8 +135,8 @@ fn rejectRoute(plane: *DataPlane, item: inflight.DetachedRoute, message: ?[]cons
     const route = item.route;
     switch (route.target) {
         .client => |target| if (!route.response_done) {
-            if (message) |text| {
-                plane.replyControl(target.session, target.stream_id, .gateway_error, text);
+            if (message != null and !route.response_started) {
+                plane.replyControl(target.session, target.stream_id, .gateway_error, message.?);
             } else if (plane.conn_manager.getByHandle(target.session)) |ctx| {
                 ctx.resetOpenResponse(target.stream_id);
             }

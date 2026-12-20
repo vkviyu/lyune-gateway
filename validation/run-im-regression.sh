@@ -4,12 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 full=false
-case "${1:-}" in
-    --full) full=true ;;
-    "") ;;
-    *) echo "Usage: $0 [--full]" >&2; exit 2 ;;
-esac
-if (( $# > 1 )); then echo "Usage: $0 [--full]" >&2; exit 2; fi
+mode=direct
+for flag in "$@"; do
+    case "$flag" in
+        --full) full=true ;;
+        --nats) mode=nats ;;
+        *) echo "Usage: $0 [--full] [--nats]" >&2; exit 2 ;;
+    esac
+done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/lyune-im-regression.XXXXXX")
 demo_pid=
@@ -35,12 +37,19 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [[ "$mode" == nats ]]; then
+    LYUNE_NATS_SERVER="$(bash validation/nats-server.sh "$work")"
+    export LYUNE_NATS_SERVER
+fi
+
 start_demo() {
     local workers=$1
     local log="$work/demo-$workers.log"
+    local -a args=(--no-open --workers "$workers")
+    if [[ "$mode" == nats ]]; then args+=(--nats); fi
     echo "Starting local IM on $workers worker(s) with logs in $work"
     LYUNE_IM_RUN_DIR="$work/run-$workers" LYUNE_IM_DATABASE="$work/im-$workers.sqlite" \
-        ./run-im-demo.sh --no-open --workers "$workers" > "$log" 2>&1 &
+        ./run-im-demo.sh "${args[@]}" > "$log" 2>&1 &
     demo_pid=$!
     # First-time native dependency builds can take several minutes.
     for ((i=0; i<1800; i++)); do
@@ -58,10 +67,10 @@ probe() {
     for name in "$@"; do
         echo "Running WSS $name"
         if [[ "$name" == mixed-im && "$full" == true ]]; then
-        node validation/wss-mixed-im.mjs --latency
-    else
-        node "validation/wss-$name.mjs"
-    fi
+            node validation/wss-mixed-im.mjs --latency
+        else
+            node "validation/wss-$name.mjs"
+        fi
     done
 }
 
@@ -91,11 +100,11 @@ stop_demo
 
 if [[ "$full" == true ]]; then
     # The recovery probe owns separate Gateway and Reactor processes on the same ports.
-    LYUNE_REACTOR_BINARY="$work/run-2/lyune-reactor" node validation/wss-fault-recovery.mjs
+    LYUNE_REACTOR_BINARY="$work/run-2/lyune-reactor" node validation/wss-fault-recovery.mjs "--$mode"
 fi
 # Inspect after shutdown so failures in final session_offline writes are visible.
 if grep -F -e 'invalid state in submission queue' -e '[LIFECYCLE] cannot send event' \
     "$work/run-1/gateway.log" "$work/run-2/gateway.log" >&2; then
     exit 1
 fi
-echo "IM regression passed"
+echo "IM regression passed ($mode)"

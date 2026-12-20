@@ -1157,10 +1157,9 @@ reuseport 选择，Raw 首次连接或不支持 hint 的客户端也可落在别
 协议只表达"目的地是哪个服务"，不表达"用哪条传输路径"。路径由服务端注册关系决定：
 
 - `TransportPath.direct` —— 网关直连后端，性能优先
-- `TransportPath.relay` —— 经中继扇出（尚未实现）
+- `TransportPath.relay` 使用 [Core NATS](nats_transport.md)。主题携带网关确定的 realm 和服务路由，每个非空载荷是一帧原始 `lyune/2`。
 
-需要注意的区分：`relay` 解决的是**上行侧**扇出（一条上行发布到多个后端/topic），
-它**不解决** `.multicast` 的下行扇出。后者必须在网关实现，与 transport 选型无关。
+队列组对上行 OPEN 选择服务副本。DATA 与取消走该副本返回的专属地址，普通订阅者可接收单向事件。`.peer` 和 `.multicast` 的下行扇出继续由网关执行。消息完成、取消和投递报告的封装仅用于网关与服务之间。
 
 ---
 

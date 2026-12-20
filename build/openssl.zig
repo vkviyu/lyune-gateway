@@ -1,4 +1,4 @@
-//! One static, target-specific OpenSSL build for picoquic, WSS and the SDK.
+//! One static, target-specific OpenSSL build for picoquic, WSS, NATS and the SDK.
 const std = @import("std");
 const OpenSSL = @This();
 

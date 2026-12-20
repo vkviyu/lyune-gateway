@@ -10,7 +10,7 @@
 //!   - replica：单个目标的 DNS、连接代际与控制事件；
 //!   - direct：直连 QUIC 后端的实现（一个实例对应一条路由/一个逻辑服务，内部连接池管理其副本连接）。
 //!
-//! 未来的中继实现（NATS 等）只需新增一个实现文件并在此导出，Worker 无需改动。
+//!   - nats：每个具名中继后端共享一条 Core NATS 连接，按路由独立管理流和回程。
 
 pub const transport = @import("transport.zig");
 pub const registry = @import("registry.zig");
@@ -19,6 +19,8 @@ pub const catalog = @import("catalog.zig");
 pub const factory = @import("factory.zig");
 pub const direct = @import("direct.zig");
 
+pub const Routes = @import("router.zig").Routes;
+pub const shutdownRelay = @import("nats/client.zig").shutdownLibrary;
 pub const Router = @import("router.zig").Router;
 pub const BackendTransport = transport.BackendTransport;
 pub const TransportError = transport.TransportError;
@@ -30,9 +32,12 @@ pub const RealmId = registry.RealmId;
 pub const BackendPool = pool.BackendPool;
 pub const RouteCatalog = catalog.RouteCatalog;
 pub const RouteEntry = catalog.RouteEntry;
+pub const NatsFactory = @import("nats/factory.zig");
 pub const DirectFactory = factory.DirectFactory;
 pub const DirectTransport = direct.DirectTransport;
 pub const DirectConfig = direct.DirectConfig;
+pub const BackendConfig = @import("config.zig").BackendConfig;
+pub const NatsConfig = @import("config.zig").NatsConfig;
 
 test {
     @import("std").testing.refAllDecls(@This());

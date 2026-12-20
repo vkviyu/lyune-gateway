@@ -22,7 +22,7 @@ pub const RuntimeConfig = struct {
     /// `require_client_auth`，而面向客户端的那份**绝不能**开——共用一个结构体就意味着
     /// 一个字段控制两个端口的语义，改错一次就是要求所有客户端带证书。
     peer_quic: ?quic.config.QUICConfig,
-    /// 直连路由目录：注册表按此建立 ScopedRoute → Transport 实例的一一映射。
+    /// 后端路由目录：注册表按此建立 ScopedRoute → Transport 实例的一一映射。
     ///
     /// 槽位按 `route_capacity` 一次分配好，启动期只填已声明的路由，剩下的空位
     /// 留给运行期追加（设计文档 §12.5）。追加靠原子长度发布，见 backend/catalog.zig。
@@ -34,7 +34,7 @@ pub const RuntimeConfig = struct {
     backend_poll_interval_ms: u64,
     /// 每 Worker 一份的后端传输设施容量（见 backend/pool.zig）。
     ///
-    /// 所有具名后端共享 runtime.backend_receive_slots_per_worker 个接收槽位。
+    /// 所有直连后端共享 runtime.backend_receive_slots_per_worker 个接收槽位。
     backend_pool: backend.pool.Config,
     cluster: control.coordinator.Config,
 
@@ -69,19 +69,44 @@ fn optionalPath(allocator: std.mem.Allocator, config_path: []const u8, path: ?[]
     return if (path) |p| try certPath(allocator, config_path, p) else null;
 }
 
-fn compileBackend(allocator: std.mem.Allocator, path: []const u8, raw: GatewayConfig.Backend) !backend.DirectConfig {
+fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const u8, raw: GatewayConfig.Backend) !backend.BackendConfig {
+    if (raw.transport == .nats) {
+        const opts = raw.nats.?;
+        const urls = try allocator.alloc([:0]const u8, raw.endpoints.len);
+        for (raw.endpoints, urls) |ep, *url| {
+            const ipv6 = std.mem.indexOfScalar(u8, ep.host, ':') != null;
+            url.* = try std.fmt.allocPrintSentinel(allocator, "nats://{s}{s}{s}:{}", .{
+                if (ipv6) "[" else "", ep.host, if (ipv6) "]" else "", ep.port,
+            }, 0);
+        }
+        return .{ .nats = .{
+            .name = try allocator.dupe(u8, name),
+            .servers = urls,
+            .prefix = try allocator.dupe(u8, opts.subject_prefix),
+            .credentials_file = try optionalPath(allocator, path, opts.credentials_file),
+            .root_cert_file = try optionalPath(allocator, path, raw.tls.root_certificate_file),
+            .cert_file = try optionalPath(allocator, path, raw.tls.client_certificate_file),
+            .key_file = try optionalPath(allocator, path, raw.tls.client_private_key_file),
+            .connect_timeout_ms = opts.connect_timeout_ms,
+            .reconnect_wait_ms = opts.reconnect_wait_ms,
+            .idle_timeout_ms = raw.idle_timeout_ms,
+            .max_pending_messages = opts.max_pending_messages,
+            .max_pending_bytes = opts.max_pending_bytes,
+            .max_inflight = opts.max_inflight,
+        } };
+    }
     const endpoints = try allocator.alloc(backend.direct.Endpoint, raw.endpoints.len);
     for (raw.endpoints, endpoints) |ep, *out| out.* = .{ .host = try allocator.dupeSentinel(u8, ep.host, 0), .port = ep.port };
-    return .{
+    return .{ .quic = .{
         .endpoints = endpoints,
         .verify_cert = raw.tls.verify_certificate,
         .root_cert_file = try optionalPath(allocator, path, raw.tls.root_certificate_file),
         .cert_file = try optionalPath(allocator, path, raw.tls.client_certificate_file),
         .key_file = try optionalPath(allocator, path, raw.tls.client_private_key_file),
         .idle_timeout_ms = raw.idle_timeout_ms,
-        .alpn = try allocator.dupeSentinel(u8, raw.alpn, 0),
-        .congestion_algorithm = mapCongestionControl(raw.congestion_control),
-    };
+        .alpn = try allocator.dupeSentinel(u8, raw.alpn orelse "lyune/2", 0),
+        .congestion_algorithm = mapCongestionControl(raw.congestion_control orelse "bbr"),
+    } };
 }
 
 pub const Additions = struct { names_added: usize, routes_added: usize };
@@ -93,7 +118,7 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
     const old_routes = routes.entries().len;
     var names = old_names;
     var count = old_routes;
-    var profiles: std.StringHashMapUnmanaged(backend.DirectConfig) = .empty;
+    var profiles: std.StringHashMapUnmanaged(backend.BackendConfig) = .empty;
     defer profiles.deinit(arena);
     for (config.realms) |realm| {
         const policy = try realm.policy();
@@ -102,7 +127,7 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
             if (routes.find(scope) != null) continue;
             if (count == routes.slots.len) return error.CatalogFull;
             const profile = try profiles.getOrPut(arena, route.backend);
-            if (!profile.found_existing) profile.value_ptr.* = try compileBackend(arena, path, config.backends.map.get(route.backend).?);
+            if (!profile.found_existing) profile.value_ptr.* = try compileBackend(arena, path, route.backend, config.backends.map.get(route.backend).?);
             routes.slots[count] = .{ .route = scope, .config = profile.value_ptr.* };
             count += 1;
         }
@@ -235,4 +260,26 @@ fn mapCongestionControl(value: []const u8) quic.config.Config.CongestionAlgorith
         .reno => .reno,
         .fast => .fast,
     };
+}
+
+test "NATS backend compilation owns all URLs, subjects and credential paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const profile = try compileBackend(arena.allocator(), "/etc/lyune/main.json", "office", .{
+        .transport = .nats,
+        .endpoints = &.{
+            .{ .host = "localhost", .port = 4222 },
+            .{ .host = "::1", .port = 5222 },
+        },
+        .tls = .{ .root_certificate_file = "ca.pem", .client_certificate_file = "gw.pem", .client_private_key_file = "/keys/gw.key" },
+        .nats = .{ .subject_prefix = "lyune.dev", .credentials_file = "worker.creds" },
+    });
+    try std.testing.expectEqualStrings("office", profile.nats.name);
+    try std.testing.expectEqualStrings("lyune.dev", profile.nats.prefix);
+    try std.testing.expectEqualStrings("nats://localhost:4222", profile.nats.servers[0]);
+    try std.testing.expectEqualStrings("nats://[::1]:5222", profile.nats.servers[1]);
+    try std.testing.expectEqualStrings("/etc/lyune/ca.pem", profile.nats.root_cert_file.?);
+    try std.testing.expectEqualStrings("/etc/lyune/gw.pem", profile.nats.cert_file.?);
+    try std.testing.expectEqualStrings("/keys/gw.key", profile.nats.key_file.?);
+    try std.testing.expectEqualStrings("/etc/lyune/worker.creds", profile.nats.credentials_file.?);
 }

@@ -10,6 +10,10 @@ if (( $# > 1 )) || [[ "$mode" != Debug && "$mode" != ReleaseSafe ]]; then
 fi
 
 node validation/check-architecture.mjs
+# A workspace can hide missing per-module go.sum entries from downstream builds.
+for module in sdk reactor reactor/examples/im-sqlite client-agent; do
+    GOWORK=off go -C "validation/$module" list -mod=readonly -deps -test ./... >/dev/null
+done
 work=$(mktemp -d "${TMPDIR:-/tmp}/lyune-core.XXXXXX")
 reactor_pid=
 stop_reactor() {
