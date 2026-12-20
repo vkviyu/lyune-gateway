@@ -23,27 +23,40 @@ func Serve(ctx context.Context, cfg Config, handle backend.Handler) error {
 	if err := cfg.defaults(); err != nil {
 		return err
 	}
-	started := false
-	for ctx.Err() == nil {
-		connected, err := serveSession(ctx, cfg, handle)
+	for first := true; ctx.Err() == nil; first = false {
+		if !first {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(cfg.ReconnectWait):
+			}
+		}
+		s, err := connectSession(ctx, cfg, handle)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if first {
+				return err
+			}
+			continue
+		}
+		err = s.run()
 		if ctx.Err() != nil {
 			return nil
 		}
-		started = started || connected
-		if !started || (err != nil && !errors.Is(err, nats.ErrConnectionClosed) && connected) {
+		if !errors.Is(err, nats.ErrConnectionClosed) {
 			return err
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(cfg.ReconnectWait):
 		}
 	}
 	return nil
 }
 
+// One connection generation owns its private inbox, handlers and reports.
+// Reconnection always constructs a fresh server.
 type server struct {
 	ctx    context.Context
+	cancel context.CancelCauseFunc
 	nc     *nats.Conn
 	cfg    Config
 	handle backend.Handler
@@ -52,61 +65,65 @@ type server struct {
 	mu             sync.Mutex
 	closing        bool
 	streams        map[string]*stream
-	reports        map[string]chan *protocol.Frame
+	reports        map[string]deliveryReport
 	pending, bytes int
 	handlers       sync.WaitGroup
 }
 
-func serveSession(parent context.Context, cfg Config, handle backend.Handler) (bool, error) {
+func connectSession(parent context.Context, cfg Config, handle backend.Handler) (*server, error) {
 	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
 	options := append([]nats.Option{nats.Name("lyune-reactor")}, cfg.Options...)
-	// A reconnect buffer could publish stale data to another generation.
+	// Apply our lifecycle policy last. Letting the library reconnect could
+	// publish buffered data to a different generation.
 	options = append(options, nats.NoReconnect(), nats.RetryOnFailedConnect(false), nats.ReconnectBufSize(0),
 		nats.ClosedHandler(func(*nats.Conn) { cancel(nats.ErrConnectionClosed) }),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
-			// Never continue a stream after losing chunks to a slow consumer.
+			// Losing even a single chunk invalidates the entire session.
 			if errors.Is(err, nats.ErrSlowConsumer) {
-				cancel(nats.ErrConnectionClosed)
-				return
+				err = nats.ErrConnectionClosed
 			}
 			cancel(err)
 		}))
 	nc, err := nats.Connect(cfg.URL, options...)
 	if err != nil {
-		return false, err
+		cancel(err)
+		return nil, err
 	}
-	s := &server{ctx: ctx, nc: nc, cfg: cfg, handle: handle,
+	s := &server{
+		ctx: ctx, cancel: cancel, nc: nc, cfg: cfg, handle: handle,
 		inbox:   cfg.SubjectPrefix + ".in." + token() + ".",
-		streams: make(map[string]*stream), reports: make(map[string]chan *protocol.Frame)}
-	defer func() {
-		s.mu.Lock()
-		s.closing = true
-		s.mu.Unlock()
-		cancel(nil)
-		nc.Close()
-		s.handlers.Wait()
-	}()
+		streams: make(map[string]*stream),
+		reports: make(map[string]deliveryReport),
+	}
 	if err := s.subscribe(); err != nil {
-		return false, err
+		s.close()
+		return nil, err
 	}
-	if err := nc.FlushTimeout(3 * time.Second); err != nil {
-		return false, err
+	return s, nil
+}
+
+func (s *server) run() error {
+	defer s.close()
+	if s.cfg.Ready != nil {
+		s.cfg.Ready()
 	}
-	if ctx.Err() != nil {
-		return false, context.Cause(ctx)
-	}
-	if cfg.Ready != nil {
-		cfg.Ready()
-	}
-	<-ctx.Done()
-	return true, context.Cause(ctx)
+	<-s.ctx.Done()
+	return context.Cause(s.ctx)
+}
+
+func (s *server) close() {
+	// Admission and Add hold the same mutex. No handler can join after Wait starts.
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	s.cancel(nil)
+	s.nc.Close()
+	s.handlers.Wait()
 }
 
 func (s *server) subscribe() error {
 	cfg := s.cfg
-	// Register the private inbox first. A frame published immediately after
-	// the binding must always have a live subscriber on the selected replica.
+	// Install the private inbox first. DATA may arrive immediately after binding.
 	sub, err := s.nc.Subscribe(s.inbox+"*", s.continueStream)
 	if err != nil {
 		return err
@@ -123,11 +140,14 @@ func (s *server) subscribe() error {
 			return err
 		}
 	}
-	return nil
+	if err := s.nc.FlushTimeout(3 * time.Second); err != nil {
+		return err
+	}
+	return context.Cause(s.ctx)
 }
 
 func (s *server) open(route Route, m *nats.Msg) {
-	base, ok := gatewayBase(s.cfg.SubjectPrefix, m.Reply)
+	addr, ok := parseGatewayAddress(s.cfg.SubjectPrefix, m.Reply)
 	if !ok {
 		return
 	}
@@ -136,67 +156,24 @@ func (s *server) open(route Route, m *nats.Msg) {
 		_ = s.nc.Publish(m.Reply+".reset", nil)
 		return
 	}
-
-	s.mu.Lock()
-	if s.closing || len(s.streams) >= s.cfg.MaxInFlight {
-		s.mu.Unlock()
+	x := s.admit(route, m.Reply, first.Header.Flags.IsEOF())
+	if x == nil {
 		_ = s.nc.Publish(m.Reply+".reset", nil)
 		return
 	}
-	ctx, cancel := context.WithCancelCause(context.WithValue(s.ctx, routeKey{}, route))
-	x := &stream{server: s, ctx: ctx, cancel: cancel, reply: m.Reply, target: s.inbox + token(), receivedEOF: first.Header.Flags.IsEOF()}
-	if !x.receivedEOF {
-		x.input = make(chan *protocol.Frame, s.cfg.MaxBufferedFrames)
-	}
-	x.timer = time.AfterFunc(s.cfg.IdleTimeout, func() { x.abort(context.DeadlineExceeded) })
-	s.streams[x.target] = x
-	s.handlers.Add(1)
-	s.mu.Unlock()
-
-	go func() {
-		defer s.handlers.Done()
-		defer x.finish()
-		if !first.Header.Flags.IsEOF() || first.Header.Response == protocol.ResponseRequired {
-			if err := s.nc.PublishRequest(x.reply, x.target, nil); err != nil {
-				return
-			}
-		}
-		backend.ServeExchange(ctx, s.peer(base), first, x, s.handle)
-	}()
+	go x.serve(addr, first)
 }
 
+// The private inbox carries upload continuations, cancellation and delivery
+// reports. The subscription dispatcher never waits for application code.
 func (s *server) continueStream(m *nats.Msg) {
 	s.mu.Lock()
 	x, report := s.streams[m.Subject], s.reports[m.Subject]
 	s.mu.Unlock()
-	if x == nil {
-		if report != nil && m.Reply == "" {
-			f, err := protocol.UnmarshalFrame(m.Data)
-			if err != nil || f.Header.Type != protocol.FrameData || !f.Header.Flags.IsEOF() {
-				f = nil
-			}
-			select {
-			case report <- f:
-			default:
-			}
-		}
-		return
-	}
-	if len(m.Data) == 0 && m.Reply == "" {
-		x.cancel(context.Canceled)
-		return
-	}
-	if m.Reply != x.reply {
-		return
-	}
-	if len(m.Data) == 0 {
-		if !x.enqueue(nil) {
-			x.abort(errors.New("invalid or over-limit FIN"))
-		}
-		return
-	}
-	f, err := protocol.UnmarshalFrame(m.Data)
-	if err != nil || f.Header.Type != protocol.FrameData || !x.enqueue(f) {
-		x.abort(errors.New("invalid or over-limit DATA"))
+	switch {
+	case x != nil:
+		x.receive(m.Reply, m.Data)
+	case report != nil && m.Reply == "":
+		report.deliver(m.Data)
 	}
 }

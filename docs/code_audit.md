@@ -146,3 +146,10 @@
 | 编号 | 触发条件 | 修复及验证 |
 | --- | --- | --- |
 | AUDIT-011 | 仅启用 mTLS 时连接成功，配置用户 .creds 后首次握手会在 nats.c 3.15.0 的 `crypto.c` 触发负数左移检查，Debug 与 ReleaseSafe 进程均退出 | [构建配置](../build/nats.zig) 保留 nats.c 的凭据解析，使用[已有 OpenSSL](../src/backend/nats/credentials.c) 签署代理质询，保留运行时安全检查。两种构建模式下分别验证 mTLS、JWT 权限及重连，见[回归记录](validation.md#core-nats-后端回归)。 |
+
+### 2026-12-21 NATS 请求准入与回收
+
+| 编号 | 触发条件 | 修复及验证 |
+| --- | --- | --- |
+| AUDIT-012 | 单向 OPEN 已进入发布队列，随后分配本地 FIN 所需空间失败。故障注入复现了调用方收到内存错误但队列仍有 1 条消息的情况，调用方重试可能重复执行业务。 | [Transport.open](../src/backend/nats/transport.zig) 在发布前预留完成通知容量。取消请求时同步删掉待处理的 FIN。[分配失败与批量取消测试](../src/backend/nats/transport_test.zig) 逐次注入内存不足，检查所有拒绝路径都没有遗留发布、在途额度或待处理路由。 |
+| AUDIT-013 | Go 服务端超时回调已经排队后，上传或响应刷新了空闲期限。旧回调仍可能误取消活跃流。 | [stream.go](../validation/sdk/backend/nats/stream.go) 在锁内核对当前期限和取消状态，过早触发时重新设置剩余时间，退出锁后才发送 RESET。[回归用例](../validation/sdk/backend/nats/adapter_test.go) 在刷新期限及回收流之后主动调用过期回调，另验证退出期间的准入和迟到回报。 |

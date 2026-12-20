@@ -8,8 +8,8 @@ const reactor = @import("../reactor/mod.zig");
 
 const backend_mod = @import("transport.zig");
 const TransportError = backend_mod.TransportError;
-const RouteId = backend_mod.RouteId;
 const protocol = @import("../protocol/mod.zig");
+const RouteId = protocol.frame.RouteId;
 
 const QUICConnection = quic.connection.Connection;
 
@@ -61,8 +61,7 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     }, resolver.asResolver(), foundation.realm.default_realm, &shared);
     defer transport.deinit();
     const api = transport.asTransport();
-    const route = RouteId.init(1, 0);
-    api.resolve(route, null, null);
+    api.resolve(null, null);
     const conn = transport.conns.items[0];
     var attempts: usize = 0;
     while (!conn.isReady() and attempts < 5000) : (attempts += 1) {
@@ -72,9 +71,9 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expect(conn.isReady());
     const raw = conn.cnx.?;
     const client_conn = QUICConnection.fromRaw(raw);
-    const stopped = try api.sendStream(route, null, "request", false);
-    const sibling = try api.sendStream(route, null, "sibling", false);
-    const finished = try api.sendStream(route, null, "done", true);
+    const stopped = try api.sendStream(null, "request", false);
+    const sibling = try api.sendStream(null, "sibling", false);
+    const finished = try api.sendStream(null, "done", true);
     // Put data ahead of STOP to prove classification does not drain/reorder it.
     try std.testing.expect(conn.enqueueRecv(0, "prior response", false));
     attempts = 0;
@@ -88,16 +87,16 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     // Exercise the actual linked C API as well as the transport vtable.
     try std.testing.expectEqual(@as(c_int, -1), quic.c.c.picoquic_add_to_stream(raw, 0, "late", 4, 0));
     try std.testing.expectEqual(@as(c_int, -1), quic.c.c.picoquic_add_to_stream(raw, 0, null, 0, 1));
-    try std.testing.expectError(error.RequestStopped, api.sendStream(route, stopped, "late", false));
-    try std.testing.expectError(error.RequestStopped, api.sendStream(route, stopped, &.{}, true));
+    try std.testing.expectError(error.RequestStopped, api.sendStream(stopped, "late", false));
+    try std.testing.expectError(error.RequestStopped, api.sendStream(stopped, &.{}, true));
     try std.testing.expectEqual(@as(usize, 2), conn.queue.count);
-    try std.testing.expectEqual(sibling, try api.sendStream(route, sibling, "more", false));
+    try std.testing.expectEqual(sibling, try api.sendStream(sibling, "more", false));
     // An unrelated failed write must not inherit the sibling's STOP.
-    try std.testing.expectError(error.SendFailed, api.sendStream(route, finished, "late", true));
+    try std.testing.expectError(error.SendFailed, api.sendStream(finished, "late", true));
     const old = Handle.encode(conn.id, conn.generation - 1, Handle.decode(finished).stream);
     try std.testing.expect(shared.receive.enqueueControl(&conn.queue, old, .stop_sending));
-    try std.testing.expectError(error.SendFailed, api.sendStream(route, finished, "late", true));
-    try std.testing.expectError(error.Closed, api.sendStream(route, old, "late", false));
+    try std.testing.expectError(error.SendFailed, api.sendStream(finished, "late", true));
+    try std.testing.expectError(error.Closed, api.sendStream(old, "late", false));
     try std.testing.expect(conn.isReady());
     try std.testing.expect(client_conn.isConnected());
     try std.testing.expectEqual(raw, conn.cnx.?);
@@ -111,7 +110,7 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expectEqual(backend_mod.RecvKind.stop_sending, stop.kind);
     try std.testing.expectEqual(stopped, stop.stream_id);
     // Once polled, even a borrowed STOP slot must no longer classify a failure.
-    try std.testing.expectError(error.SendFailed, api.sendStream(route, stopped, &.{}, true));
+    try std.testing.expectError(error.SendFailed, api.sendStream(stopped, &.{}, true));
     api.releaseRecv(stop);
     const old_stop = (try api.receive()).?;
     try std.testing.expectEqual(old, old_stop.stream_id);
@@ -172,7 +171,7 @@ test "DirectTransport sends a complete exchange to an external Reactor" {
     const api = transport.asTransport();
     const route = RouteId.init(1, 0);
     var resolution = Resolution{};
-    api.resolve(route, Resolution.complete, &resolution);
+    api.resolve(Resolution.complete, &resolution);
     for (0..600) |_| {
         try loop.run(.no_wait);
         if (resolution.done) break;
@@ -183,7 +182,7 @@ test "DirectTransport sends a complete exchange to an external Reactor" {
     var buf: [128]u8 = undefined;
     var encoder = protocol.codec.FrameEncoder.init(&buf);
     const request = try encoder.encodeOpen(.service, route, .required, protocol.frame.Flags.last(), "Hello from Zig Client!");
-    const stream = try api.send(route, request);
+    const stream = try api.send(request);
 
     // A complete frame and the remote FIN may arrive separately. Collect only
     // this stream's bytes, release every borrow, then assert the entire response.
@@ -237,8 +236,7 @@ test "the first request after an idle pause must not open a stream on an expired
     }, resolver.asResolver(), foundation.realm.default_realm, &pool);
     defer transport.deinit();
     const api = transport.asTransport();
-    const route = RouteId.init(1, 0);
-    api.resolve(route, null, null);
+    api.resolve(null, null);
     const replica = transport.conns.items[0];
     for (0..2000) |_| {
         try loop.run(.no_wait);
@@ -250,7 +248,7 @@ test "the first request after an idle pause must not open a stream on an expired
     // Both loops were suspended. A new client callback may run before the
     // backend's overdue timer, for example on wake from system sleep.
     try std.Io.sleep(t.io, .fromMilliseconds(500), .awake);
-    try t.expectError(error.ConnectionFailed, api.sendStream(route, null, "not replayable", true));
+    try t.expectError(error.ConnectionFailed, api.sendStream(null, "not replayable", true));
     try t.expect(!replica.isReady());
     try t.expectEqual(0, replica.next_bidi_stream_id);
     try t.expectEqual(1, replica.failure_count);
@@ -266,7 +264,7 @@ test "the first request after an idle pause must not open a stream on an expired
         try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
     }
     try t.expect(replica.isReady());
-    const fresh = Handle.decode(try api.sendStream(route, null, "new request", true));
+    const fresh = Handle.decode(try api.sendStream(null, "new request", true));
     try t.expectEqual(0, fresh.stream);
     try t.expect(fresh.generation != generation);
 }

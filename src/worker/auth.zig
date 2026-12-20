@@ -115,7 +115,7 @@ pub fn delegateAuth(self: *DataPlane, ctx: *ConnectionContext, client_stream_id:
             return;
         },
     }
-    const backend_stream_id = transport.send(scope.route, forwarded) catch |err| {
+    const backend_stream_id = transport.send(forwarded) catch |err| {
         err_handler.reportError(.session, "Failed to forward auth request", err);
         self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication service unavailable");
         return;

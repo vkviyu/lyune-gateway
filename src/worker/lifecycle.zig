@@ -101,7 +101,7 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
         return;
     };
 
-    const stream_id = transport.send(scope.route, frame_bytes) catch |err| {
+    const stream_id = transport.send(frame_bytes) catch |err| {
         std.log.warn("[LIFECYCLE] cannot send event: {}", .{err});
         return;
     };

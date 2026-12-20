@@ -15,7 +15,6 @@ const BackendTransport = backend_mod.BackendTransport;
 const TransportError = backend_mod.TransportError;
 const ResolveCallback = backend_mod.ResolveCallback;
 const TransportRecv = backend_mod.TransportRecv;
-const RouteId = backend_mod.RouteId;
 
 const Resolver = foundation.resolver.Resolver;
 
@@ -91,15 +90,11 @@ pub const DirectTransport = struct {
     ///
     /// 发起连接但不等待，连接结果通过 on_ready 回调通知。
     /// 如果连接已就绪，立即调用回调返回成功。
-    /// route 参数仅为接口契约：注册表已按 RouteId 选中本实例，无需二次路由。
     pub fn resolveImpl(
         self: *Self,
-        route: RouteId,
         on_ready: ?ResolveCallback,
         ctx: ?*anyopaque,
     ) void {
-        _ = route;
-
         if (self.context.closed) {
             if (on_ready) |cb| cb(ctx, TransportError.Closed);
             return;
@@ -134,12 +129,10 @@ pub const DirectTransport = struct {
     /// 不做任何副本选择，也不做故障转移：连接已断则报错，由上层终止这条流式请求。
     pub fn sendStreamImpl(
         self: *Self,
-        route: RouteId,
         handle: ?u64,
         data: []const u8,
         is_fin: bool,
     ) TransportError!u64 {
-        _ = route;
         if (self.context.closed) return TransportError.Closed;
         if (self.conns.items.len == 0) return TransportError.RouteNotFound;
 
@@ -241,11 +234,6 @@ pub const DirectTransport = struct {
     /// 已出队的槽位由调用方独占，即使所属连接已断开也必须归还。
     pub fn releaseRecvImpl(self: *Self, recv: TransportRecv) void {
         self.context.pool.receive.release(@intCast(recv.token));
-    }
-
-    /// 关闭
-    pub fn closeImpl(self: *Self) void {
-        self.deinit();
     }
 
     /// 转换为接口
@@ -409,13 +397,13 @@ test "DirectTransport prepares every configured replica" {
     defer transport.deinit();
 
     // 全部副本都要进入连接池：只连第一个会让 endpoints[1..] 成为死配置。
-    transport.resolveImpl(RouteId.init(1, 0), null, null);
+    transport.resolveImpl(null, null);
     try std.testing.expectEqual(@as(usize, 2), transport.conns.items.len);
     try std.testing.expectEqualStrings("svc-a.internal", transport.conns.items[0].host);
     try std.testing.expectEqualStrings("svc-b.internal", transport.conns.items[1].host);
 
     // 重复 resolve 按 host:port 去重，不会重复建连。
-    transport.resolveImpl(RouteId.init(1, 0), null, null);
+    transport.resolveImpl(null, null);
     try std.testing.expectEqual(@as(usize, 2), transport.conns.items.len);
 
     // 没有配置任何副本的服务无法建连，resolve 直接报错。
@@ -432,7 +420,7 @@ test "DirectTransport prepares every configured replica" {
         .endpoints = &.{},
     }, static_resolver.asResolver(), foundation.realm.default_realm, &shared);
     defer empty_transport.deinit();
-    empty_transport.resolveImpl(RouteId.init(1, 0), Probe.onReady, &probe);
+    empty_transport.resolveImpl(Probe.onReady, &probe);
     try std.testing.expectEqual(TransportError.RouteNotFound, probe.err.?);
     try std.testing.expectEqual(@as(usize, 0), empty_transport.conns.items.len);
 }
@@ -463,11 +451,11 @@ test "DirectTransport closed state logic" {
     };
 
     var test_ctx = TestCtx{};
-    transport.resolveImpl(RouteId.init(1, 0), TestCtx.onReady, &test_ctx);
+    transport.resolveImpl(TestCtx.onReady, &test_ctx);
     try std.testing.expect(test_ctx.error_received != null);
     try std.testing.expect(test_ctx.error_received.? == TransportError.Closed);
 
-    try std.testing.expectError(TransportError.Closed, transport.sendStreamImpl(RouteId.init(1, 0), null, "test", true));
+    try std.testing.expectError(TransportError.Closed, transport.sendStreamImpl(null, "test", true));
     try std.testing.expectError(TransportError.Closed, transport.receiveImpl());
 }
 

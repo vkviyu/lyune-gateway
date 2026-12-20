@@ -1,10 +1,7 @@
 const std = @import("std");
 const foundation = @import("../../foundation/mod.zig");
 const protocol = @import("../../protocol/mod.zig");
-const backend = @import("../../backend/mod.zig");
 const quic = @import("../../quic/mod.zig");
-const BackendTransport = backend.BackendTransport;
-const TransportRegistry = backend.TransportRegistry;
 const connection = @import("../connection.zig");
 const egress = @import("../egress.zig");
 const push_session = @import("../push_session.zig");
@@ -16,7 +13,6 @@ const testWorker = fixture.testWorker;
 const testCoordinator = fixture.testCoordinator;
 const test_route = fixture.test_route;
 const test_realm = fixture.test_realm;
-const test_scope = fixture.test_scope;
 const testPushFrame = fixture.testPushFrame;
 const testControlFrame = fixture.testControlFrame;
 const testPushEvent = fixture.testPushEvent;
@@ -35,11 +31,8 @@ test "a push to offline targets reports them back on the backend stream" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -77,11 +70,8 @@ test "a push without the report flag writes nothing back" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -107,11 +97,8 @@ test "a streaming push settles its report at OPEN and closes the session on eof"
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -154,11 +141,8 @@ test "a streaming push beyond the target cap is refused outright" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var targets: [push_session.max_list_targets + 1]u64 = undefined;
@@ -186,11 +170,8 @@ test "a push stream that ends without eof voids its session" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -216,11 +197,8 @@ test "a kick reports every target it could not reach" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     // 两个 token：一个指向别的节点（跨节点通路尚未建），一个槽位号根本不存在。
@@ -262,11 +240,8 @@ test "a control type outside the backend whitelist is refused" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -300,11 +275,8 @@ test "a kick from another realm is refused and leaves the target admitted" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     // 目标连接属于 realm 7；本用例不会解引用这个句柄——kick 在 realm 校验处就返回了。
@@ -350,11 +322,8 @@ test "a backend push addressed at a service is rejected" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -373,7 +342,7 @@ test "a handed-off kick with tokens on several workers stays local" {
     defer coordinator.deinit();
     try coordinator.start();
     defer coordinator.stop();
-    var plane = try testWorker(allocator, &coordinator, TransportRegistry.init(allocator));
+    var plane = try testWorker(allocator, &coordinator, null);
     defer plane.deinit();
 
     const here = connection.ConnToken{ .node_id = 1, .worker_id = 0, .slot = 42, .generation = 1 };
@@ -384,7 +353,7 @@ test "a handed-off kick with tokens on several workers stays local" {
 
     // Only the originating backend may perform the cross-worker fanout.
     var recorder = StreamRecorder{};
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
+    const transport = recorder.transport();
     egress.handlePush(&plane, transport, test_realm, testPushEvent(0x25, kick));
     const forwarded = coordinator.messageRouter().pop(1) orelse return error.ExpectedHandoff;
     try std.testing.expectEqualSlices(u8, kick, forwarded.bytes());

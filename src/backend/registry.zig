@@ -1,494 +1,162 @@
-//! Worker 本地的路由注册表。realm、group、route_key 一起确定一条路由。
-//! Direct 与 Relay 使用独立的索引，实例所有权留在各自的工厂。
-//! 迭代时可按需追加新路由，下一轮再处理这些条目。
-
+//! 每个 Worker 只有一份追加式路由索引。传输方式在创建实例时已确定。
+//! 注册表借用工厂持有的实例，不关闭连接，也不提供跨 realm 的默认出口。
 const std = @import("std");
-const foundation = @import("../foundation/mod.zig");
-const client = @import("transport.zig");
-const BackendTransport = client.BackendTransport;
-const TransportError = client.TransportError;
-const TransportRecv = client.TransportRecv;
-const ResolveCallback = client.ResolveCallback;
-pub const RouteId = client.RouteId;
-pub const RealmId = foundation.realm.RealmId;
+const api = @import("transport.zig");
+const BackendTransport = api.BackendTransport;
+pub const RouteId = @import("../protocol/mod.zig").frame.RouteId;
+pub const RealmId = @import("../foundation/mod.zig").realm.RealmId;
 
-// ============================================================================
-// 注册表键
-// ============================================================================
-
-/// 注册表的查找键：隔离域 + 路由键。
-///
-/// 客户端只在帧头里给出 `(group, route_key)`，realm 由网关从这条连接的 SNI 解析
-/// 后补上（见 foundation/realm.zig）。因此客户端无法把请求送进别人的 realm——
-/// 它没有任何字段能影响键的高 16 位。
+/// realm 来自连接，客户端只能提供 group 和 route_key。
 pub const ScopedRoute = packed struct(u32) {
     route: RouteId = .{},
-    realm: RealmId = foundation.realm.default_realm,
+    realm: RealmId = @import("../foundation/mod.zig").realm.default_realm,
 
     pub fn init(realm: RealmId, group: u8, route_key: u8) ScopedRoute {
-        return .{ .realm = realm, .route = RouteId.init(group, route_key) };
+        return scoped(realm, .init(group, route_key));
     }
 
-    /// 把客户端给出的路由键放进某个 realm 的命名空间。
     pub fn scoped(realm: RealmId, route: RouteId) ScopedRoute {
         return .{ .realm = realm, .route = route };
     }
 };
 
-// ============================================================================
-// 传输路径类型
-// ============================================================================
-
-/// 传输路径类型
-///
-/// 服务端的部署决策：一个服务注册在哪条路径下，决定网关用哪种方式触达它。
-/// 客户端帧头不携带路径信息，路径由 RouteId 的注册关系查表得出。
-pub const TransportPath = enum(u8) {
-    /// 中继模式（通过消息中间件）
-    relay = 0,
-    /// 直连模式（通过服务发现直连）
-    direct = 1,
-
-    /// 路径类型数量
-    pub const count: usize = 2;
-};
-
-// ============================================================================
-// 单路径注册表
-// ============================================================================
-
-/// 单路径注册表
-///
-/// 管理单个 TransportPath 下的 ScopedRoute -> Transport 映射。
-const RouteTable = struct {
-    /// ScopedRoute -> Transport 映射
-    allocator: std.mem.Allocator,
-    transports: std.array_hash_map.Auto(ScopedRoute, BackendTransport) = .empty,
-    /// 默认 Transport
-    default_transport: ?BackendTransport,
-
-    fn init(allocator: std.mem.Allocator) RouteTable {
-        return .{
-            .allocator = allocator,
-            .default_transport = null,
-        };
-    }
-
-    fn deinit(self: *RouteTable) void {
-        self.transports.deinit(self.allocator);
-    }
-
-    fn register(self: *RouteTable, route: ScopedRoute, transport: BackendTransport) !void {
-        try self.transports.put(self.allocator, route, transport);
-    }
-
-    fn unregister(self: *RouteTable, route: ScopedRoute) void {
-        _ = self.transports.swapRemove(route);
-    }
-
-    fn get(self: *const RouteTable, route: ScopedRoute) ?BackendTransport {
-        return self.transports.get(route) orelse self.default_transport;
-    }
-
-    fn getExact(self: *const RouteTable, route: ScopedRoute) ?BackendTransport {
-        return self.transports.get(route);
-    }
-
-    fn count(self: *const RouteTable) usize {
-        return self.transports.count();
-    }
-
-    fn clear(self: *RouteTable) void {
-        self.transports.clearRetainingCapacity();
-        self.default_transport = null;
-    }
-};
-
-// ============================================================================
-// 传输注册表
-// ============================================================================
-
-/// 传输注册表
-///
-/// 管理 TransportPath + ScopedRoute 到 BackendTransport 的映射关系。
-///
-/// ## 设计要点
-///
-/// 1. 按 TransportPath（relay/direct）分组存储
-/// 2. 不同路径下的 ScopedRoute 可以相同但映射不同 Transport
-/// 3. 每个路径可设置独立的默认 Transport
 pub const TransportRegistry = struct {
-    /// 按路径分组的路由表
-    tables: [TransportPath.count]RouteTable,
+    allocator: std.mem.Allocator,
+    bindings: std.array_hash_map.Auto(ScopedRoute, BackendTransport) = .empty,
 
-    /// 初始化注册表
     pub fn init(allocator: std.mem.Allocator) TransportRegistry {
-        var tables: [TransportPath.count]RouteTable = undefined;
-        for (&tables) |*table| table.* = RouteTable.init(allocator);
-        return .{ .tables = tables };
+        return .{ .allocator = allocator };
     }
 
-    /// 释放注册表
     pub fn deinit(self: *TransportRegistry) void {
-        for (&self.tables) |*table| table.deinit();
+        self.bindings.deinit(self.allocator);
     }
 
-    /// 注册 Transport
-    ///
-    /// 将 BackendTransport 实例与指定的 路径+ScopedRoute 关联。
-    pub fn register(self: *TransportRegistry, path: TransportPath, route: ScopedRoute, transport: BackendTransport) !void {
-        try self.tables[@intFromEnum(path)].register(route, transport);
+    /// 绑定后禁止替换。已有请求的 DATA、取消和回程仍依赖该实例的身份。
+    pub fn register(self: *TransportRegistry, scope: ScopedRoute, transport: BackendTransport) !void {
+        const slot = try self.bindings.getOrPut(self.allocator, scope);
+        if (slot.found_existing) return error.DuplicateRoute;
+        slot.value_ptr.* = transport;
     }
 
-    /// 注销 Transport
-    pub fn unregister(self: *TransportRegistry, path: TransportPath, route: ScopedRoute) void {
-        self.tables[@intFromEnum(path)].unregister(route);
+    pub fn find(self: *const TransportRegistry, scope: ScopedRoute) ?BackendTransport {
+        return self.bindings.get(scope);
     }
 
-    /// 获取 Transport
-    ///
-    /// 根据 路径+ScopedRoute 获取对应的 Transport。
-    /// 如果未注册，返回该路径的默认 Transport。
-    pub fn get(self: *const TransportRegistry, path: TransportPath, route: ScopedRoute) ?BackendTransport {
-        return self.tables[@intFromEnum(path)].get(route);
-    }
-
-    /// 获取 Transport（严格模式）
-    ///
-    /// 仅返回精确匹配的 Transport，不使用默认值。
-    pub fn getExact(self: *const TransportRegistry, path: TransportPath, route: ScopedRoute) ?BackendTransport {
-        return self.tables[@intFromEnum(path)].getExact(route);
-    }
-
-    /// 按 ScopedRoute 组合键查找 Transport（路径无关）
-    ///
-    /// 传输路径由注册关系决定：客户端只指定 Group + RouteKey，realm 由网关按 SNI
-    /// 补上，网关依次在 direct、relay 表中精确查找，最后回退到各路径的默认 Transport。
-    /// 同一 ScopedRoute 不应同时注册在两条路径上（direct 优先生效）。
-    ///
-    /// 默认 Transport 是**全 realm 共享**的，因此只应在单 realm 部署里使用：
-    /// 多 realm 部署必须把 fallback 留空，否则一个拼错的路由键会落进别人的后端。
-    pub fn find(self: *const TransportRegistry, route: ScopedRoute) ?BackendTransport {
-        if (self.tables[@intFromEnum(TransportPath.direct)].getExact(route)) |transport| return transport;
-        if (self.tables[@intFromEnum(TransportPath.relay)].getExact(route)) |transport| return transport;
-        if (self.tables[@intFromEnum(TransportPath.direct)].default_transport) |transport| return transport;
-        return self.tables[@intFromEnum(TransportPath.relay)].default_transport;
-    }
-
-    /// 用 BackendTransport.id() 反查实例。只用于故障/超时路径，热路径仍按 ScopedRoute
-    /// 查找；O(路由数) 扫描换取 inflight 条目不持有可悬空的实现指针。
+    /// 只供超时和取消反查。在途条目保存 ID，无须持有可解引用的实现指针。
     pub fn findById(self: *const TransportRegistry, id: usize) ?BackendTransport {
-        for (&self.tables) |*table| {
-            for (table.transports.values()) |transport| {
-                if (transport.id() == id) return transport;
-            }
-            if (table.default_transport) |transport| {
-                if (transport.id() == id) return transport;
-            }
+        for (self.bindings.values()) |transport| {
+            if (transport.id() == id) return transport;
         }
         return null;
-    }
-
-    /// 设置默认 Transport
-    ///
-    /// 为指定路径设置默认 Transport。
-    pub fn setDefault(self: *TransportRegistry, path: TransportPath, transport: BackendTransport) void {
-        self.tables[@intFromEnum(path)].default_transport = transport;
-    }
-
-    /// 清除默认 Transport
-    pub fn clearDefault(self: *TransportRegistry, path: TransportPath) void {
-        self.tables[@intFromEnum(path)].default_transport = null;
-    }
-
-    /// 检查是否已注册
-    pub fn contains(self: *const TransportRegistry, path: TransportPath, route: ScopedRoute) bool {
-        return self.tables[@intFromEnum(path)].getExact(route) != null;
-    }
-
-    /// 获取指定路径的注册数量
-    pub fn getCount(self: *const TransportRegistry, path: TransportPath) usize {
-        return self.tables[@intFromEnum(path)].count();
-    }
-
-    /// 获取总注册数量
-    pub fn getTotalCount(self: *const TransportRegistry) usize {
-        var total: usize = 0;
-        for (&self.tables) |*table| {
-            total += table.count();
-        }
-        return total;
     }
 
     pub const Entry = struct { scope: ScopedRoute, transport: BackendTransport };
 
-    /// A response callback may lazily register another route. Hold only the
-    /// table address and an index, never a pointer into relocatable storage.
-    /// Removals are only allowed outside the poll loop.
-    const Cursor = struct {
-        table: *const RouteTable,
+    /// 回程处理可能按需安装新路由，导致数组搬迁。只快照长度，每次按值
+    /// 取得条目，追加的路由留给下一轮。已登记的行不能在遍历中删除或重排。
+    pub const Iterator = struct {
+        registry: *const TransportRegistry,
         end: usize,
         index: usize = 0,
 
-        fn next(self: *Cursor) ?Entry {
+        pub fn next(self: *Iterator) ?Entry {
             if (self.index == self.end) return null;
-            const entries = &self.table.transports;
-            std.debug.assert(entries.count() >= self.end);
+            const bindings = &self.registry.bindings;
+            std.debug.assert(bindings.count() >= self.end);
             defer self.index += 1;
             return .{
-                .scope = entries.keys()[self.index],
-                .transport = entries.values()[self.index],
+                .scope = bindings.keys()[self.index],
+                .transport = bindings.values()[self.index],
             };
         }
     };
 
-    pub const Iterator = struct {
-        direct: Cursor,
-        relay: Cursor,
-
-        pub fn next(self: *Iterator) ?Entry {
-            return self.direct.next() orelse self.relay.next();
-        }
-    };
-
-    fn cursor(self: *const TransportRegistry, path: TransportPath) Cursor {
-        const table = &self.tables[@intFromEnum(path)];
-        return .{ .table = table, .end = table.count() };
-    }
-
     pub fn iterator(self: *const TransportRegistry) Iterator {
-        return .{ .direct = self.cursor(.direct), .relay = self.cursor(.relay) };
-    }
-
-    /// 清空指定路径的所有注册
-    pub fn clearPath(self: *TransportRegistry, path: TransportPath) void {
-        self.tables[@intFromEnum(path)].clear();
-    }
-
-    /// 清空所有注册
-    pub fn clear(self: *TransportRegistry) void {
-        for (&self.tables) |*table| {
-            table.clear();
-        }
+        return .{ .registry = self, .end = self.bindings.count() };
     }
 };
 
-// ============================================================================
-// 测试
-// ============================================================================
+const Stub = struct {
+    // Non-zero size gives each stub a distinct transport identity.
+    byte: u8 = 0,
 
-const TestTransport = struct {
-    id: u8 = 0,
+    fn transport(self: *Stub) BackendTransport {
+        return BackendTransport.init(Stub, self);
+    }
 
-    pub fn resolveImpl(_: *@This(), _: RouteId, _: ?ResolveCallback, _: ?*anyopaque) void {}
-    pub fn sendStreamImpl(_: *@This(), _: RouteId, handle: ?u64, _: []const u8, _: bool) TransportError!u64 {
+    pub fn resolveImpl(_: *Stub, _: ?api.ResolveCallback, _: ?*anyopaque) void {}
+    pub fn sendStreamImpl(_: *Stub, handle: ?u64, _: []const u8, _: bool) api.TransportError!u64 {
         return handle orelse 0;
     }
-    pub fn receiveImpl(_: *@This()) TransportError!?TransportRecv {
+    pub fn receiveImpl(_: *Stub) api.TransportError!?api.TransportRecv {
         return null;
     }
-    pub fn releaseRecvImpl(_: *@This(), _: TransportRecv) void {}
-    pub fn closeImpl(_: *@This()) void {}
+    pub fn releaseRecvImpl(_: *Stub, _: api.TransportRecv) void {}
 };
 
-test "TransportRegistry basic operations" {
-    var impl1 = TestTransport{ .id = 1 };
-    var impl2 = TestTransport{ .id = 2 };
-    const transport1 = BackendTransport.init(TestTransport, &impl1);
-    const transport2 = BackendTransport.init(TestTransport, &impl2);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
+test "a scoped route requires an exact match on all three fields" {
+    const t = std.testing;
+    var registry = TransportRegistry.init(t.allocator);
     defer registry.deinit();
-
-    // 测试注册（relay 路径）
-    try registry.register(.relay, ScopedRoute.init(0, 0x01, 0x00), transport1);
-    try registry.register(.relay, ScopedRoute.init(0, 0x02, 0x00), transport2);
-    try std.testing.expectEqual(@as(usize, 2), registry.getCount(.relay));
-
-    // 测试获取
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x01, 0x00)) != null);
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x02, 0x00)) != null);
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x03, 0x00)) == null);
-
-    // 测试 contains
-    try std.testing.expect(registry.contains(.relay, ScopedRoute.init(0, 0x01, 0x00)));
-    try std.testing.expect(!registry.contains(.relay, ScopedRoute.init(0, 0x03, 0x00)));
-
-    // 测试注销
-    registry.unregister(.relay, ScopedRoute.init(0, 0x01, 0x00));
-    try std.testing.expectEqual(@as(usize, 1), registry.getCount(.relay));
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x01, 0x00)) == null);
+    var a = Stub{};
+    var b = Stub{};
+    try registry.register(.init(7, 1, 0), a.transport());
+    try registry.register(.init(7, 1, 1), b.transport());
+    try t.expectEqual(a.transport().id(), registry.find(.init(7, 1, 0)).?.id());
+    try t.expectEqual(b.transport().id(), registry.find(.init(7, 1, 1)).?.id());
+    try t.expect(registry.find(.init(7, 1, 2)) == null);
+    try t.expect(registry.find(.init(7, 2, 0)) == null);
+    try t.expect(registry.find(.init(0, 1, 0)) == null);
 }
 
-test "TransportRegistry combined group and route_key routing" {
-    var impl_a = TestTransport{ .id = 1 };
-    var impl_b = TestTransport{ .id = 2 };
-    const transport_a = BackendTransport.init(TestTransport, &impl_a);
-    const transport_b = BackendTransport.init(TestTransport, &impl_b);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
+test "the same route in different realms resolves independently with no fallback" {
+    const t = std.testing;
+    var registry = TransportRegistry.init(t.allocator);
     defer registry.deinit();
-
-    // 同一 group 下不同 route_key 是不同的路由
-    try registry.register(.direct, ScopedRoute.init(0, 0x01, 0x00), transport_a);
-    try registry.register(.direct, ScopedRoute.init(0, 0x01, 0x01), transport_b);
-
-    try std.testing.expectEqual(@intFromPtr(&impl_a), @intFromPtr(registry.find(ScopedRoute.init(0, 0x01, 0x00)).?.ptr));
-    try std.testing.expectEqual(@intFromPtr(&impl_b), @intFromPtr(registry.find(ScopedRoute.init(0, 0x01, 0x01)).?.ptr));
-    // 组合键任一分量不匹配都视为未注册
-    try std.testing.expect(registry.find(ScopedRoute.init(0, 0x01, 0x02)) == null);
-    try std.testing.expect(registry.find(ScopedRoute.init(0, 0x02, 0x00)) == null);
+    var a = Stub{};
+    var b = Stub{};
+    try registry.register(.init(0, 255, 255), a.transport());
+    try registry.register(.init(65535, 255, 255), b.transport());
+    try t.expectEqual(a.transport().id(), registry.find(.init(0, 255, 255)).?.id());
+    try t.expectEqual(b.transport().id(), registry.find(.init(65535, 255, 255)).?.id());
+    try t.expect(registry.find(.init(8, 255, 255)) == null);
 }
 
-test "TransportRegistry different paths same RouteId" {
-    var relay_impl = TestTransport{ .id = 1 };
-    var direct_impl = TestTransport{ .id = 2 };
-    const relay_transport = BackendTransport.init(TestTransport, &relay_impl);
-    const direct_transport = BackendTransport.init(TestTransport, &direct_impl);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
+test "duplicate registration preserves both forward and reverse lookup" {
+    const t = std.testing;
+    var registry = TransportRegistry.init(t.allocator);
     defer registry.deinit();
-
-    // 相同 RouteId 注册到不同路径
-    try registry.register(.relay, ScopedRoute.init(0, 0x01, 0x00), relay_transport);
-    try registry.register(.direct, ScopedRoute.init(0, 0x01, 0x00), direct_transport);
-
-    // 各路径独立计数
-    try std.testing.expectEqual(@as(usize, 1), registry.getCount(.relay));
-    try std.testing.expectEqual(@as(usize, 1), registry.getCount(.direct));
-    try std.testing.expectEqual(@as(usize, 2), registry.getTotalCount());
-
-    // 各路径独立获取
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x01, 0x00)) != null);
-    try std.testing.expect(registry.get(.direct, ScopedRoute.init(0, 0x01, 0x00)) != null);
-
-    // 验证是不同的 Transport（通过 ptr 地址）
-    const relay_t = registry.get(.relay, ScopedRoute.init(0, 0x01, 0x00)).?;
-    const direct_t = registry.get(.direct, ScopedRoute.init(0, 0x01, 0x00)).?;
-    try std.testing.expect(relay_t.ptr != direct_t.ptr);
+    var a = Stub{};
+    var b = Stub{};
+    const key = ScopedRoute.init(1, 2, 3);
+    try registry.register(key, a.transport());
+    try t.expectError(error.DuplicateRoute, registry.register(key, b.transport()));
+    try t.expectEqual(a.transport().id(), registry.find(key).?.id());
+    try t.expectEqual(a.transport().id(), registry.findById(a.transport().id()).?.id());
+    try t.expect(registry.findById(b.transport().id()) == null);
+    try t.expectEqual(1, registry.bindings.count());
 }
 
-test "TransportRegistry default transport per path" {
-    var relay_default = TestTransport{ .id = 0 };
-    var direct_default = TestTransport{ .id = 1 };
-    const relay_transport = BackendTransport.init(TestTransport, &relay_default);
-    const direct_transport = BackendTransport.init(TestTransport, &direct_default);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
+test "registration during a poll can reallocate storage without changing the current pass" {
+    const t = std.testing;
+    var registry = TransportRegistry.init(t.allocator);
     defer registry.deinit();
-
-    // 未注册且无默认值
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x01, 0x00)) == null);
-    try std.testing.expect(registry.get(.direct, ScopedRoute.init(0, 0x01, 0x00)) == null);
-
-    // 为各路径设置默认值
-    registry.setDefault(.relay, relay_transport);
-    registry.setDefault(.direct, direct_transport);
-
-    // 各路径返回各自的默认值
-    try std.testing.expect(registry.get(.relay, ScopedRoute.init(0, 0x01, 0x00)) != null);
-    try std.testing.expect(registry.get(.direct, ScopedRoute.init(0, 0x01, 0x00)) != null);
-
-    // getExact 不使用默认值
-    try std.testing.expect(registry.getExact(.relay, ScopedRoute.init(0, 0x01, 0x00)) == null);
-    try std.testing.expect(registry.getExact(.direct, ScopedRoute.init(0, 0x01, 0x00)) == null);
-}
-
-test "TransportRegistry clear" {
-    var impl = TestTransport{};
-    const transport = BackendTransport.init(TestTransport, &impl);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
-    defer registry.deinit();
-
-    try registry.register(.relay, ScopedRoute.init(0, 0x01, 0x00), transport);
-    try registry.register(.direct, ScopedRoute.init(0, 0x01, 0x00), transport);
-    registry.setDefault(.relay, transport);
-
-    try std.testing.expectEqual(@as(usize, 2), registry.getTotalCount());
-
-    // 清空单个路径
-    registry.clearPath(.relay);
-    try std.testing.expectEqual(@as(usize, 0), registry.getCount(.relay));
-    try std.testing.expectEqual(@as(usize, 1), registry.getCount(.direct));
-
-    // 清空全部
-    registry.clear();
-    try std.testing.expectEqual(@as(usize, 0), registry.getTotalCount());
-}
-
-test "TransportRegistry find resolves path by registration" {
-    var direct_impl = TestTransport{ .id = 1 };
-    var relay_impl = TestTransport{ .id = 2 };
-    const direct_transport = BackendTransport.init(TestTransport, &direct_impl);
-    const relay_transport = BackendTransport.init(TestTransport, &relay_impl);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
-    defer registry.deinit();
-
-    try registry.register(.direct, ScopedRoute.init(0, 0x01, 0x00), direct_transport);
-    try registry.register(.relay, ScopedRoute.init(0, 0x02, 0x00), relay_transport);
-
-    // 路径由注册关系决定，调用方无需指定
-    try std.testing.expectEqual(@intFromPtr(&direct_impl), @intFromPtr(registry.find(ScopedRoute.init(0, 0x01, 0x00)).?.ptr));
-    try std.testing.expectEqual(@intFromPtr(&relay_impl), @intFromPtr(registry.find(ScopedRoute.init(0, 0x02, 0x00)).?.ptr));
-    try std.testing.expect(registry.find(ScopedRoute.init(0, 0x03, 0x00)) == null);
-
-    // 同一 ScopedRoute 意外双注册时 direct 优先
-    try registry.register(.relay, ScopedRoute.init(0, 0x01, 0x00), relay_transport);
-    try std.testing.expectEqual(@intFromPtr(&direct_impl), @intFromPtr(registry.find(ScopedRoute.init(0, 0x01, 0x00)).?.ptr));
-}
-
-test "the same route key in two realms resolves to two different transports" {
-    // §12.2 的核心回归：两个接入方各自把 (0x01, 0x00) 当作自己的消息服务是常态。
-    // 键里不带 realm 时后注册的会顶掉前一个，A 的客户端就把消息发进了 B 的后端。
-    var realm_a_impl = TestTransport{ .id = 1 };
-    var realm_b_impl = TestTransport{ .id = 2 };
-    const realm_a = BackendTransport.init(TestTransport, &realm_a_impl);
-    const realm_b = BackendTransport.init(TestTransport, &realm_b_impl);
-
-    var registry = TransportRegistry.init(std.testing.allocator);
-    defer registry.deinit();
-
-    try registry.register(.direct, ScopedRoute.init(7, 0x01, 0x00), realm_a);
-    try registry.register(.direct, ScopedRoute.init(9, 0x01, 0x00), realm_b);
-
-    try std.testing.expectEqual(@as(usize, 2), registry.getCount(.direct));
-    try std.testing.expectEqual(@intFromPtr(&realm_a_impl), @intFromPtr(registry.find(ScopedRoute.init(7, 0x01, 0x00)).?.ptr));
-    try std.testing.expectEqual(@intFromPtr(&realm_b_impl), @intFromPtr(registry.find(ScopedRoute.init(9, 0x01, 0x00)).?.ptr));
-
-    // 没登记过这条路由的 realm 查不到任何东西，不会回落到别人的 transport。
-    try std.testing.expect(registry.find(ScopedRoute.init(8, 0x01, 0x00)) == null);
-
-    // 注销只影响本 realm。
-    registry.unregister(.direct, ScopedRoute.init(7, 0x01, 0x00));
-    try std.testing.expect(registry.find(ScopedRoute.init(7, 0x01, 0x00)) == null);
-    try std.testing.expect(registry.find(ScopedRoute.init(9, 0x01, 0x00)) != null);
-}
-
-test "registration during a poll can grow both tables without changing the current pass" {
-    var impl = TestTransport{};
-    const transport = BackendTransport.init(TestTransport, &impl);
-    var registry = TransportRegistry.init(std.testing.allocator);
-    defer registry.deinit();
-    try registry.register(.direct, .init(1, 1, 0), transport);
-    try registry.register(.direct, .init(2, 1, 0), transport);
-    try registry.register(.relay, .init(3, 1, 0), transport);
-
+    var stub = Stub{};
+    const transport = stub.transport();
+    try registry.register(.init(1, 1, 0), transport);
+    try registry.register(.init(2, 1, 0), transport);
     var poll = registry.iterator();
-    try std.testing.expectEqual(1, poll.next().?.scope.realm);
-    for (4..260) |i| {
-        try registry.register(if (i % 2 == 0) .direct else .relay, .init(@intCast(i), 1, 0), transport);
-    }
-    try std.testing.expectEqual(2, poll.next().?.scope.realm);
-    try std.testing.expectEqual(3, poll.next().?.scope.realm);
-    try std.testing.expect(poll.next() == null);
+    try t.expectEqual(1, poll.next().?.scope.realm);
+    for (3..260) |i| try registry.register(.init(@intCast(i), 1, 0), transport);
+    try t.expectEqual(2, poll.next().?.scope.realm);
+    try t.expect(poll.next() == null);
 
     var next_poll = registry.iterator();
-    var count: usize = 0;
-    while (next_poll.next()) |entry| {
-        try std.testing.expectEqual(transport.id(), entry.transport.id());
-        count += 1;
+    for (1..260) |i| {
+        const entry = next_poll.next().?;
+        try t.expectEqual(i, entry.scope.realm);
+        try t.expectEqual(transport.id(), entry.transport.id());
     }
-    try std.testing.expectEqual(259, count);
+    try t.expect(next_poll.next() == null);
 }

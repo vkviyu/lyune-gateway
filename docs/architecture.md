@@ -180,45 +180,35 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 这是网关路由最核心的语义拆分，所有路由相关的设计与实现都必须遵守，避免跑题。
 
-### 5.1 两层语义，一个交汇点
+### 5.1 从配置声明到路由实例
 
-路由涉及两层彼此独立的语义：
+客户端的服务帧携带 `RouteId = (group, route_key)`。网关用连接建立时确定的 realm 补齐 `ScopedRoute = (realm, group, route_key)`。认证和生命周期事件使用对应 realm 配置的控制路由。
 
-- **Transport 实现类型 = 传输方式的语义**，只回答"数据怎么传"。
-  `BackendTransport` 的 vtable 隔离连接就绪、双向发送、接收借用、取消和关闭。`DirectTransport` 与 [NATS Transport](../src/backend/nats/transport.zig) 共用这份契约。
-- **RouteId = 使用场景的语义**，只回答"哪个业务、哪个场景"。
-  `RouteId = Group（业务组）+ RouteKey（组内场景）`，是帧头携带的复合路由键；网关
-  再加上握手确定的 realm 得到 `ScopedRoute`。
+[配置装配](../src/app/config.zig) 把每个路由引用解析成具体的 `BackendConfig`，写入进程共享的 [RouteCatalog](../src/backend/catalog.zig)。[Router](../src/backend/router.zig) 在安装路由时根据 `quic` 或 `nats` 选择工厂。两种工厂都负责创建和销毁自己的实例，若注册失败则立即回收尚未发布的实例。
 
-两层语义的**唯一交汇点**是 `TransportRegistry`：维护
-`ScopedRoute → Transport 实例` 的一一映射。交汇只发生在这一处，两边可以独立演化。
+### 5.2 每个 Worker 的路由索引
 
-### 5.2 ScopedRoute 对应"实例"，而不是"实现类型"
+[TransportRegistry](../src/backend/registry.zig) 只保存 `ScopedRoute → BackendTransport` 的精确映射。每个 Worker 独立持有这张表。相同的 `group` 和 `route_key` 可以出现在不同 realm，各自指向不同的逻辑实例。
 
-- 在**同一个 Worker 内**，相同 realm、相同 RouteId 命中同一个 `ScopedRoute`，因而命中同一个 Transport 实例；不同 realm 不共享这个逻辑实例。不同 Worker 各自拥有线程私有实例，不跨线程共享 transport 状态。
-- 不同 `ScopedRoute` 即使都采用直连方式（同为 DirectTransport 这一实现类型），也各自对应**独立的 Worker-local 实例**。例如同一 realm 内 RouteId 1+0（聊天）与 2+0（支付）都走直连，但它们是两个逻辑服务，各有独立的 DirectTransport 实例、后端副本集合、连接状态与接收队列；同一 Worker 内只共享 BackendPool 的底层 QUIC 设施。
-- 因此实现类型是可多次实例化的"类"；每个 Worker 的实例数量由 realm 与 RouteId 的有效组合决定，与实现类型的种类无关。
+- 启动时安装已有声明。热加载追加声明后，首次使用新路由的 Worker 在自己的线程上创建实例。目录中也没有对应声明时，查找失败。
+- 已注册的映射保持稳定。回程轮询按注册顺序遍历，只处理本轮开始时已存在的条目。轮询中新增的路由留给下一轮。
+- [BackendTransport](../src/backend/transport.zig) 是借用引用，提供连接就绪、双向发送、接收与归还、故障范围和流取消接口。`resolve`、`send` 和 `sendStream` 都已绑定路由。流的身份由 `(transport.id(), stream_id)` 共同确定。
 
-### 5.3 实例内部是黑盒
+### 5.3 连接共享与副本选择
 
-一个 DirectTransport 实例 = 一个逻辑服务的直连出口：
-
-- 实例的配置就是该服务的全部后端副本（endpoints 列表），内部按 host:port 去重管理本路由的 `Replica`；
-- 如何寻址、建连、选副本、复用连接，全部是实现的私事，注册表和 Worker 不感知、不参与；
-- 路由语义不进入实现内部：resolve / send 的 route 参数只是接口契约，实现内不用它做二次分流。
+每个 [DirectTransport](../src/backend/direct.zig) 管理本路由的 `Replica`。同一个 Worker 的直连实例共享 `BackendPool` 中的 QUIC 设施，分别管理副本状态与接收队列。新流在就绪副本间轮询，后续写入和取消都沿原句柄回到同一连接代际。
 
 [NATS 实现](nats_transport.md) 将每条路由编译成一个固定的请求主题。一个 Worker 内引用同名 backend 的路由共享一条 NATS 连接。每条路由仍有独立的随机回程标识、流表、推送状态和 `BackendTransport.id()`。服务端通过队列组选中初始副本。后续 DATA 和取消只能送往该副本返回的地址。
 
 ### 5.4 与集群服务发现的边界
 
-控制面（Coordinator）层面的"服务发现"指网关**集群本身**的节点成员与生命周期管理；"实例内部寻址后端副本"是 Transport 实现的内部行为。两者是不同层级的概念，互不相干。etcd / Consul 等后端寻址方式将来以新的 Transport 实现类型接入，不进入控制面。
+控制面 `Coordinator` 管理网关集群的节点成员和生命周期。寻址后端副本由相应的传输实现负责。
 
 ### 5.5 演化规则
 
-- 新增一个业务场景：在目标 realm 下配置 RouteId 和具名 backend 引用，装配时注册一个新的 `ScopedRoute` 实例，不改任何传输代码；
-- 新增一种传输方式：加一个实现类型，不改路由逻辑；
-- 当前热加载允许新增 backend、realm、SNI 别名和 route；修改既有 RouteId 的绑定、参数或 endpoint 会整次拒绝。
-  将来若扩展为完整动态配置，仍应通过注册表与 Transport 实例边界实现，不把部署策略写入帧协议。
+- 新业务场景只需在目标 realm 下配置 RouteId 和具名 backend 引用。
+- 新传输需要增加配置校验、装配、工厂和接口实现。Worker 继续使用同一份路由索引和流接口。
+- 热加载允许新增 backend、realm、SNI 别名和 route。修改已有绑定、参数或 endpoint 会使整次重载失败。
 
 ## 6. 连接管理策略
 

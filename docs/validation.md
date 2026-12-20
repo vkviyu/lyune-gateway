@@ -597,3 +597,34 @@ export ELECTRON_BIN="$HOME/work/liky/node_modules/electron/dist/Electron.app/Con
 修复凭据路径后，单独复跑 `./validation/run-im-regression.sh --nats --full`，使用本地明文代理和临时 SQLite。双 Worker 两个方向各 100 条样本，Raw → WSS 的 P50、P99 为 2.482、8.595 ms，WSS → Raw 为 1.554、4.586 ms。静默流在 60,009 ms 取消，活跃流在 120,004 ms 内收到 5 帧。两次代理停止期间的写入均在 1 ms 内明确失败，代理恢复后新消息完成发送、推送和历史读取分别耗时 1,015、1,022 ms。独立凭据测试使用双向 TLS 和 JWT，浏览器回归使用演示脚本的本机配置。
 
 以上是单机验证。Core NATS 没有持久化和自动补发保证，跨主机网络分区、远程 Linux 运行及生产规模负载仍未验收。
+
+## 2026-12-21 后端路由与 NATS 重构复核
+
+以 `433a9e7` 为基线，在同一台 Apple Silicon Mac 上使用 Zig 0.16.0、Go 1.27.4、Node 24.22.3 和 nats-server 2.15.4。核心测试和联调入口见[上节命令](#core-nats-后端回归)。对外帧格式、协议版本、JSON 键和 Go SDK 公开 API 保持不变。内部 `BackendTransport` 已经绑定路由，调用时无需再次提供 RouteId。
+
+| 检查 | 结果 |
+| --- | --- |
+| 组件边界 | 149 个 Zig 文件、6 个 Go 包通过。用临时文件分别验证架构检查会拒绝业务层直接包含 `nats.h` 和绕过客户端引用 `broker.zig`。 |
+| 核心与 SDK | Debug、ReleaseSafe 各 375/375 项 Zig 测试通过，均包含外部 Reactor。Go 集成竞态检查通过。另设 `GOWORK=off`，四个模块各自通过 `go vet -mod=readonly` 和 `go test -mod=readonly -race`。 |
+| 中继 | 两个构建模式各跑 10 轮真实代理回归。每轮都覆盖 mTLS 和 mTLS 加 JWT、混合路由、流亲和、无订阅者、过载、重载、取消和断线重连。 |
+| 资源回收 | 一次失联清理 1,024 条请求与推送，每条句柄恰好收到一个终止事件。逐次分配失败、取消后的本地 FIN、过期回调与迟到回报见[审计记录](code_audit.md#2026-12-21-nats-请求准入与回收)。 |
+| 原生客户端 | Node 加载本地插件，双向推送、错误密码、证书拒绝和 UDP 回退通过。realm 7、65535、8 的独立认证路由和数据库、跨域密码拒绝、未知 SNI、追加及拒绝热加载均通过。 |
+| 游戏 DATAGRAM | 单独运行 20 人、60 Hz 房间。集中发送与错峰发送各核对 228,000 次投递。两组均无缺失、迟到、乱序或重复。 |
+| 交叉构建 | 在 Mac 上交叉编译 `x86_64-macos.13.0`、`x86_64-linux-musl` 和 `aarch64-linux-musl`。两份 Linux 网关均为静态 ELF。含本机 arm64 在内的四套客户端库均只导出头文件声明的 10 个函数。未在远端 Linux 上运行。 |
+
+本轮第一次并行构建时，ReleaseSafe 的 `zig test` 编译进程收到 SIGBUS。当次网关和客户端库编译成功。单独重编测试程序成功。重新启动外部 Reactor 后完整回归通过。最终另设空的 `ZIG_LOCAL_CACHE_DIR`，从 OpenSSL 和 picoquic 开始重新构建并运行全套 ReleaseSafe 核心测试，未复现 SIGBUS。尚未确认首次异常的根因。
+
+### 最终 IM 复测
+
+按顺序运行 NATS 和 Direct 的完整 IM 场景。原有 Electron 路径已不可用。此次在临时目录适配了 [React 页面验收脚本](../validation/web-client-im.cjs) 的窗口驱动，使用 Playwright 启动本机 Chrome 138 的两个隔离会话，沿用原有页面操作和断言。仓库内的脚本仍使用 `ELECTRON_BIN`。本轮没有验证 Electron 宿主。
+
+两种后端均通过注册、同群双向实时推送、错误密码拒绝、重新登录、历史恢复、在线状态、慢消费者和长流测试。活跃流持续约 120 秒，完整收到 5 帧，静默流在约 60 秒独立取消。两组各完成 3 次 Reactor 恢复与 2 次网关重启，NATS 另通过 2 次代理中断和恢复。
+
+下表为本机双 Worker 的混合群聊样本，每个方向 100 条。长流等待期间同时进行了交叉构建，采样期间没有运行交叉构建。数值用于本地回归，不代表公网时延。
+
+| 后端 | 方向 | P50（ms） | P95（ms） | P99（ms） |
+| --- | --- | ---: | ---: | ---: |
+| NATS | Raw → WSS | 1.497 | 2.782 | 3.199 |
+| NATS | WSS → Raw | 1.000 | 1.743 | 3.927 |
+| Direct | Raw → WSS | 1.157 | 2.170 | 2.609 |
+| Direct | WSS → Raw | 0.702 | 1.017 | 1.161 |

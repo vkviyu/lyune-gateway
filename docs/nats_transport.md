@@ -106,17 +106,27 @@ G、R、S、X 均为 32 个小写十六进制字符，I 是 16 个小写十六�
 
 每个 Worker 对每个用到的具名 NATS 后端只建立一条连接和一个回程通配订阅。独立 I/O 线程执行连接、TLS、发布与重连。回调只移交消息并唤醒 libxev，所有流状态由原 Worker 修改。不同路由共享连接和限额，保留各自的 transport 身份与 inflight 索引。SIGHUP 新增路由沿用按需安装流程。
 
-发送、接收、等待绑定的缓存和流表都有上限。未就绪或发送容量耗尽时不接受新请求。对需要响应的请求，支持 no responders 的代理会在无人订阅时返回 503，网关将它映射为当前流的 `backend unavailable`。服务已经收到了请求但未应答时，仍需要等待超时。单向空 FIN 只表示网关已接纳，不能保证有订阅者。接收溢出可能破坏任意流的帧顺序，网关会断开对应的具名连接，防止把丢失中间帧的结果当作成功。连接丢失会使本代映射失效，丢弃未发布队列并唤醒 Worker，其他后端继续工作。重新连接必须完成新订阅的 flush 才能接单。正常退出时先停止接收新任务，在连接仍然健康时限时发送已排队的消息并等待代理 flush，随后等待回调和 I/O 线程退出，再释放 Worker 内存。收尾使用 `connect_timeout_ms` 作为排队发送与最后一次 flush 的时间预算，单次在途写入也有独立期限。代理确认无法证明业务处理器已经执行。
+发送、接收、等待绑定的缓存和流表都有上限。未就绪或发送容量耗尽时不接受新请求。对需要响应的请求，支持 no responders 的代理会在无人订阅时返回 503，网关将它映射为当前流的 `backend unavailable`。服务已经收到了请求但未应答时，仍需要等待超时。单向空 FIN 只表示网关已接纳，不能保证有订阅者。网关在发布 OPEN 之前为本地 FIN 预留空间，避免发布后才因通知分配失败而拒绝请求。取消时一并回收待处理的本地通知。接收溢出可能破坏任意流的帧顺序，网关会断开对应的具名连接，防止把丢失中间帧的结果当作成功。连接丢失会使本代映射失效，丢弃未发布队列并唤醒 Worker，其他后端继续工作。重新连接必须完成新订阅的 flush 才能接单。正常退出时先停止接收新任务，在连接仍然健康时限时发送已排队的消息并等待代理 flush，随后等待回调和 I/O 线程退出，再释放 Worker 内存。收尾使用 `connect_timeout_ms` 作为排队发送与最后一次 flush 的时间预算，单次在途写入也有独立期限。代理确认无法证明业务处理器已经执行。
 
 Go 服务端通过 `backend.Handler`、`Exchange` 和 `Peer` 复用 Direct 的业务处理器，适配层负责订阅、流亲和、取消和背压。验证使用真实 nats-server、Go 服务、网关和客户端，覆盖混合路由、认证、双向流、单向事件、独立推送、服务缺失、过载和重连。
 
 ## 读代码和定位故障
 
-1. [配置装配](../src/app/config.zig) 生成带传输类型的路由目录。[Router](../src/backend/router.zig) 在启动和 SIGHUP 后复用同一安装路径。
-2. [工厂](../src/backend/nats/factory.zig) 按后端名称共享连接，按随机路由标识分发消息。[客户端](../src/backend/nats/client.zig) 封装 [nats.c v3.15.0](https://github.com/nats-io/nats.c/releases/tag/v3.15.0)。网关和该 C 库链接同一套静态 OpenSSL。nats.c 读取 .creds 文件并解析 NKey，[credentials.c](../src/backend/nats/credentials.c) 调用 [OpenSSL EVP](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-ED25519/) 完成代理随机质询的 Ed25519 签名。原生客户端库没有引入 NATS。
-3. [传输](../src/backend/nats/transport.zig) 管每条路由的请求状态，绑定前 DATA 的所有权见 [channel.zig](../src/backend/nats/channel.zig)。[wire.zig](../src/backend/nats/wire.zig) 只处理主题，[push.zig](../src/backend/nats/push.zig) 管独立下行，业务帧继续走 [codec.zig](../src/protocol/codec.zig)。
-4. [Go SDK](../validation/sdk/backend/nats) 使用 [nats.go v1.53.0](https://github.com/nats-io/nats.go/releases/tag/v1.53.0)，保持 SDK 的 Go 1.25.1 基线。服务入口和处理器示例见 [Go SDK](go_sdk.md)。连接丢失时服务端取消本代处理器的 context，重连后建立新订阅。业务函数应监听 context。网关默认在请求空闲 60 秒后取消，Go 端默认 90 秒清理没有收到取消信号的交换。
-5. 网关日志的 `[NATS_METRICS]` 按 Worker 汇总。`ready` 表示就绪连接数与具名连接总数。`streams` 是在途数量，`waiting` 是等待副本绑定的 DATA 数，`incoming` 和 `outgoing` 是接收与发送队列中的消息数。`rejected` 统计本地限额和接收失败，`no_responders` 统计代理返回的无人订阅通知，`reconnects` 统计成功恢复次数。原 `[METRICS]` 内的 `backend_connections` 和 `recv_slots` 只统计 Direct。
+| 要追踪的行为 | 代码入口 | 所有权和检查点 |
+| --- | --- | --- |
+| 加载与安装 | [校验](../src/foundation/transport_config.zig) → [装配](../src/app/config.zig) → [Router](../src/backend/router.zig) | 后端配置在加载时解析。Worker 按 `ScopedRoute` 精确查找，工厂持有实例。 |
+| 连接与回调 | [broker.zig](../src/backend/nats/broker.zig) → [client.zig](../src/backend/nats/client.zig) | 前者封装 [nats.c v3.15.0](https://github.com/nats-io/nats.c/releases/tag/v3.15.0)，后者负责订阅就绪、发布队列、断线和等待回调退出。 |
+| 跨路由共享 | [factory.zig](../src/backend/nats/factory.zig) → [channel.zig](../src/backend/nats/channel.zig) | 同一 Worker 中同名后端共享连接、在途额度与待绑定缓存额度。不同路由的流表相互独立。 |
+| 请求、续写与回程 | [transport.zig](../src/backend/nats/transport.zig) → [request.zig](../src/backend/nats/request.zig) | 每条请求持有自己的绑定地址和 FIFO。响应状态为 `none`、`awaiting_open`、`streaming` 或 `finished`，上传方向独立关闭。 |
+| 推送与回报 | [push.zig](../src/backend/nats/push.zig) ↔ [peer.go](../validation/sdk/backend/nats/peer.go) | 独立的推送标识关联 DATA。回报地址只在处理对应 OPEN 时有效。过期扫描按条目倒序继续。 |
+| 主题与帧 | [wire.zig](../src/backend/nats/wire.zig) ↔ [wire.go](../validation/sdk/backend/nats/wire.go) | 两端分别验证专属地址，Go 处理器只看到连接标识。业务帧复用 [codec.zig](../src/protocol/codec.zig) 和 [Go 协议包](../validation/sdk/protocol)。 |
+| 服务端生命周期 | [server.go](../validation/sdk/backend/nats/server.go) → [stream.go](../validation/sdk/backend/nats/stream.go) | 启动失败返回给调用者。已就绪的连接断开后取消本代处理器，等待退出，再为新连接建立订阅。 |
+
+网关和该 C 库链接同一套静态 OpenSSL。nats.c 读取 .creds 文件并解析 NKey，[credentials.c](../src/backend/nats/credentials.c) 调用 [OpenSSL EVP](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-ED25519/) 完成代理随机质询的 Ed25519 签名。原生客户端库没有引入 NATS。
+
+[Go SDK](../validation/sdk/backend/nats) 使用 [nats.go v1.53.0](https://github.com/nats-io/nats.go/releases/tag/v1.53.0)，保持 SDK 的 Go 1.25.1 基线。服务入口和处理器示例见 [Go SDK](go_sdk.md)。处理器应监听传入的 context，收到取消信号后尽快返回。网关默认在请求空闲 60 秒后取消，Go 端默认 90 秒清理没有收到取消信号的交换。
+
+网关日志的 `[NATS_METRICS]` 按 Worker 汇总。`ready` 表示就绪连接数与具名连接总数。`streams` 是在途数量，`waiting` 是等待副本绑定的 DATA 数，`incoming` 和 `outgoing` 是接收与发送队列中的消息数。`rejected` 统计本地限额和接收失败，`no_responders` 统计代理返回的无人订阅通知，`reconnects` 统计成功恢复次数。原 `[METRICS]` 内的 `backend_connections` 和 `recv_slots` 只统计 Direct。
 
 ### 权限边界
 

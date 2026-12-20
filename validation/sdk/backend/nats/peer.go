@@ -9,66 +9,111 @@ import (
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
-func (s *server) peer(base string) *backend.Peer {
-	// Keep the route capability out of application logs.
-	return backend.NewPeer(base[:len(base)-33], func(ctx context.Context, frames []*protocol.Frame) (*protocol.Frame, error) {
-		if err := context.Cause(s.ctx); err != nil {
+func (s *server) peer(addr gatewayAddress) *backend.Peer {
+	return backend.NewPeer(addr.connection, func(ctx context.Context, frames []*protocol.Frame) (*protocol.Frame, error) {
+		return s.push(ctx, addr, frames)
+	})
+}
+
+// Peer.SendFrames already validated the frame sequence. Register the optional
+// report before publishing OPEN because the gateway can reply immediately.
+func (s *server) push(ctx context.Context, addr gatewayAddress, frames []*protocol.Frame) (*protocol.Frame, error) {
+	if err := context.Cause(s.ctx); err != nil {
+		return nil, err
+	}
+	id := token()
+	subject := addr.push(id)
+	var reply string
+	var report deliveryReport
+	if frames[0].Header.Flags&protocol.FlagReport != 0 {
+		reply = s.inbox + id
+		var err error
+		report, err = s.registerReport(reply)
+		if err != nil {
 			return nil, err
 		}
-		id := token()
-		subject := base + ".p." + id
-		var reply string
-		var report chan *protocol.Frame
-		if frames[0].Header.Flags&protocol.FlagReport != 0 {
-			reply = s.inbox + id
-			report = make(chan *protocol.Frame, 1)
-			s.mu.Lock()
-			if len(s.reports) >= s.cfg.MaxInFlight {
-				s.mu.Unlock()
-				return nil, errors.New("too many pending delivery reports")
+		defer s.removeReport(reply)
+	}
+	for i, f := range frames {
+		if err := s.publishFrame(ctx, subject, reply, f); err != nil {
+			if i > 0 {
+				// Retire an incomplete push without inventing an EOF.
+				_ = s.nc.Publish(subject, nil)
 			}
-			s.reports[reply] = report
-			s.mu.Unlock()
-			defer func() {
-				s.mu.Lock()
-				delete(s.reports, reply)
-				s.mu.Unlock()
-			}()
+			return nil, err
 		}
-		for i, f := range frames {
-			data, err := protocol.MarshalFrame(f)
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err == nil {
-				if i == 0 && report != nil {
-					err = s.nc.PublishRequest(subject, reply, data)
-				} else {
-					err = s.nc.Publish(subject, data)
-				}
-			}
-			if err != nil {
-				if i > 0 {
-					_ = s.nc.Publish(subject, nil)
-				}
-				return nil, err
-			}
+		reply = "" // Only OPEN carries the optional reply subject.
+	}
+	if report == nil {
+		return nil, nil
+	}
+	return report.wait(ctx, s.ctx, s.cfg.IdleTimeout)
+}
+
+func (s *server) publishFrame(ctx context.Context, subject, reply string, f *protocol.Frame) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := context.Cause(s.ctx); err != nil {
+		return err
+	}
+	data, err := protocol.MarshalFrame(f)
+	if err != nil {
+		return err
+	}
+	if reply != "" {
+		return s.nc.PublishRequest(subject, reply, data)
+	}
+	return s.nc.Publish(subject, data)
+}
+
+type deliveryReport chan *protocol.Frame
+
+func (s *server) registerReport(subject string) (deliveryReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return nil, context.Canceled
+	}
+	if len(s.reports) >= s.cfg.MaxInFlight {
+		return nil, errors.New("too many pending delivery reports")
+	}
+	report := make(deliveryReport, 1)
+	s.reports[subject] = report
+	return report, nil
+}
+
+func (s *server) removeReport(subject string) {
+	s.mu.Lock()
+	delete(s.reports, subject)
+	s.mu.Unlock()
+}
+
+// A late report may race with cancellation. Never close this channel or block
+// the shared subscription while the caller is no longer listening.
+func (r deliveryReport) deliver(data []byte) {
+	f, err := protocol.UnmarshalFrame(data)
+	if err != nil || f.Header.Type != protocol.FrameData || !f.Header.Flags.IsEOF() {
+		f = nil
+	}
+	select {
+	case r <- f:
+	default:
+	}
+}
+
+func (r deliveryReport) wait(ctx, session context.Context, timeout time.Duration) (*protocol.Frame, error) {
+	select {
+	case f := <-r:
+		if f == nil {
+			return nil, errors.New("invalid delivery report")
 		}
-		if report == nil {
-			return nil, nil
-		}
-		select {
-		case f := <-report:
-			if f == nil {
-				return nil, errors.New("invalid delivery report")
-			}
-			return f, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-s.ctx.Done():
-			return nil, context.Cause(s.ctx)
-		case <-time.After(s.cfg.IdleTimeout):
-			return nil, context.DeadlineExceeded
-		}
-	})
+		return f, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-session.Done():
+		return nil, context.Cause(session)
+	case <-time.After(timeout):
+		return nil, context.DeadlineExceeded
+	}
 }

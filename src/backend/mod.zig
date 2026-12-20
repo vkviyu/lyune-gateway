@@ -2,7 +2,7 @@
 //!
 //! 抽象网关到后端服务的通信方式，向 Worker 提供统一的 BackendTransport 接口：
 //!   - transport：BackendTransport 接口定义（vtable + 类型擦除）；
-//!   - registry：TransportPath + ScopedRoute → BackendTransport 的路由注册表；
+//!   - registry：ScopedRoute → BackendTransport 的路由注册表；
 //!   - pool：每 Worker 一份的共享传输设施（一个 QUIC 客户端 + 一份接收槽位池）；
 //!   - catalog：进程级共享的路由声明目录（定容 + 原子长度，支持运行期追加）；
 //!   - factory：每 Worker 一份的直连实例工厂与仓库（实例只能在自己线程上创建）；
@@ -20,13 +20,12 @@ pub const factory = @import("factory.zig");
 pub const direct = @import("direct.zig");
 
 pub const Routes = @import("router.zig").Routes;
-pub const shutdownRelay = @import("nats/client.zig").shutdownLibrary;
+pub const shutdownRelay = @import("nats/broker.zig").shutdownLibrary;
 pub const Router = @import("router.zig").Router;
 pub const BackendTransport = transport.BackendTransport;
 pub const TransportError = transport.TransportError;
 pub const TransportRegistry = registry.TransportRegistry;
-pub const TransportPath = registry.TransportPath;
-pub const RouteId = transport.RouteId;
+pub const RouteId = registry.RouteId;
 pub const ScopedRoute = registry.ScopedRoute;
 pub const RealmId = registry.RealmId;
 pub const BackendPool = pool.BackendPool;
@@ -42,4 +41,5 @@ pub const NatsConfig = @import("config.zig").NatsConfig;
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("integration_test.zig");
+    _ = @import("nats/transport_test.zig");
 }

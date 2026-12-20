@@ -226,7 +226,7 @@ dest_kind:
 控制类型是白名单，不在白名单内的取值一律拒绝。特别地，**修改网关配置或路由表
 不属于数据面**，不进入这个白名单——那是运维面的事。
 
-**`.service`** —— `(group, route_key)` 查 `BackendTransport`。这是**配置规模**的
+**`.service`** 使用连接的 realm 与帧头的 `(group, route_key)` 查找 `BackendTransport`。这是**配置规模**的
 命名空间（等于"系统里有多少个后端 handler"，几百量级），65536 足够；
 所有节点加载同一份配置，因此不存在跨节点冲突。
 
@@ -1154,10 +1154,10 @@ reuseport 选择，Raw 首次连接或不支持 hint 的客户端也可落在别
 
 ## 9. 与 BackendTransport 的关系
 
-协议只表达"目的地是哪个服务"，不表达"用哪条传输路径"。路径由服务端注册关系决定：
+对于服务请求，帧头携带 `group` 和 `route_key`，网关从连接补齐 realm。配置将这个三元组绑定到唯一的具名后端。传输方式在安装路由时确定，客户端无需在帧中指定。
 
-- `TransportPath.direct` —— 网关直连后端，性能优先
-- `TransportPath.relay` 使用 [Core NATS](nats_transport.md)。主题携带网关确定的 realm 和服务路由，每个非空载荷是一帧原始 `lyune/2`。
+- `transport: "quic"` 使用 Direct QUIC 连接后端副本。
+- `transport: "nats"` 使用 [Core NATS](nats_transport.md)。请求主题包含 realm 和服务路由，每个非空载荷都是一帧原始 `lyune/2`。
 
 队列组对上行 OPEN 选择服务副本。DATA 与取消走该副本返回的专属地址，普通订阅者可接收单向事件。`.peer` 和 `.multicast` 的下行扇出继续由网关执行。消息完成、取消和投递报告的封装仅用于网关与服务之间。
 

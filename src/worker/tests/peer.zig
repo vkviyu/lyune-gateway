@@ -2,8 +2,6 @@ const std = @import("std");
 const protocol = @import("../../protocol/mod.zig");
 const backend = @import("../../backend/mod.zig");
 const quic = @import("../../quic/mod.zig");
-const BackendTransport = backend.BackendTransport;
-const TransportRegistry = backend.TransportRegistry;
 const RouteId = backend.RouteId;
 const connection = @import("../connection.zig");
 const ConnectionContext = connection.ConnectionContext;
@@ -18,7 +16,6 @@ const testCoordinator = fixture.testCoordinator;
 const testCoordinatorWithWorkers = fixture.testCoordinatorWithWorkers;
 const test_route = fixture.test_route;
 const test_realm = fixture.test_realm;
-const test_scope = fixture.test_scope;
 const testDetachedContext = fixture.testDetachedContext;
 
 /// 造一条"从集群监听器进来"的连接上下文。
@@ -61,10 +58,7 @@ test "a peer node may deliver but may not request" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testPeerContext(allocator, 0x1000);
@@ -112,10 +106,8 @@ test "a peer delivery is scoped by the realm in its frame header" {
     try coordinator.start();
     defer coordinator.stop();
 
-    var registry = TransportRegistry.init(allocator);
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, null);
     defer worker.deinit();
-    _ = &registry;
 
     // 一条 realm 7 的连接绑定 dest_id 42。本用例不解引用这个句柄——投递会在
     // realm 不匹配时就查不到链，根本走不到 streamWrite。
@@ -151,10 +143,8 @@ test "a peer delivery may take one intra-node hop but never leaves the node agai
     try coordinator.start();
     defer coordinator.stop();
 
-    var registry = TransportRegistry.init(allocator);
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, null);
     defer worker.deinit();
-    _ = &registry;
 
     // 挑一个 home 在 Worker 1 的 dest_id，并让选址视图里有第二个节点——
     // 若 local_only 没生效，这一帧就会被同时发给那个节点。
@@ -197,10 +187,8 @@ test "a peer node streaming session carries its id in the envelope, not the fram
     try coordinator.start();
     defer coordinator.stop();
 
-    var registry = TransportRegistry.init(allocator);
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, null);
     defer worker.deinit();
-    _ = &registry;
 
     // 挑一个 home 在另一个 Worker 上的 dest_id，这样节点内那一跳一定发生。
     var elsewhere: u64 = 1;

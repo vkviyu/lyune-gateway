@@ -2,16 +2,19 @@
 //! response can never create a backend-originated push.
 const std = @import("std");
 const protocol = @import("../../protocol/mod.zig");
-const Recv = @import("../transport.zig").TransportRecv;
+const api = @import("../transport.zig");
+const Recv = api.TransportRecv;
 const Channel = @import("channel.zig");
 const Message = @import("client.zig").Message;
 const wire = @import("wire.zig");
 const Pushes = @This();
 
 const Stream = struct { handle: u64, seen_ms: i64 };
-streams: std.AutoHashMapUnmanaged(wire.Token, Stream) = .empty,
-// The gateway writes the delivery report synchronously while borrowing OPEN.
-report: ?struct { handle: u64, subject: wire.Subject } = null,
+const Report = struct { handle: u64, subject: wire.Subject };
+streams: std.array_hash_map.Auto(wire.Token, Stream) = .empty,
+sweep: ?struct { now_ms: i64, remaining: usize } = null,
+// Valid only while the Worker borrows the corresponding OPEN.
+report: ?Report = null,
 
 pub fn deinit(self: *Pushes, channel: *Channel) void {
     channel.active -= self.streams.count();
@@ -20,50 +23,78 @@ pub fn deinit(self: *Pushes, channel: *Channel) void {
 }
 
 pub fn accept(self: *Pushes, channel: *Channel, id: wire.Token, msg: *Message) ?Recv {
-    const frame = protocol.codec.parseExactFrame(msg.data()) catch return self.abort(channel, id);
+    const frame = protocol.codec.parseExactFrame(msg.payload.data()) catch return self.abort(channel, id);
     const h = frame.header;
     const existing = self.streams.getPtr(id);
     if (h.isOpen() != (existing == null)) return self.abort(channel, id);
-    const cfg = channel.client.config;
-    const handle = if (existing) |stream| stream.handle else channel.nextHandle(true);
-    if (h.isOpen()) {
-        if (h.response_mode != .none or h.dest_kind == .service) return null;
-        if (h.flags.report) {
-            const target = wire.Subject.private(cfg.prefix, msg.reply() orelse return null) orelse return null;
-            self.report = .{ .handle = handle, .subject = target };
-        } else if (msg.reply() != null) return null;
-    } else if (msg.reply() != null) return self.abort(channel, id);
 
+    const reply = msg.payload.reply();
+    var handle: u64 = undefined;
     if (existing) |stream| {
+        if (reply != null) return self.abort(channel, id);
+        handle = stream.handle;
         if (h.isLast()) {
-            _ = self.streams.remove(id);
-            channel.active -= 1;
+            _ = self.streams.swapRemove(id);
+            channel.release();
         } else stream.seen_ms = channel.nowMs();
-    } else if (!h.isLast()) {
-        if (channel.active >= cfg.max_inflight) {
-            channel.rejected +|= 1;
-            return null;
-        }
-        self.streams.put(channel.client.allocator, id, .{ .handle = handle, .seen_ms = channel.nowMs() }) catch return null;
-        channel.active += 1;
+    } else {
+        if (h.response_mode != .none or h.dest_kind == .service) return null;
+        if (h.flags.report != (reply != null)) return null;
+        var target: ?wire.Subject = null;
+        if (reply) |raw| target = wire.Subject.private(channel.client.config.prefix, raw) orelse return null;
+        handle = channel.nextHandle(.push);
+        if (!h.isLast()) self.track(channel, id, handle) catch return null;
+        if (target) |subject| self.report = .{ .handle = handle, .subject = subject };
     }
     return .{ .stream_id = handle, .peer_initiated = true, .data = frame.bytes, .is_fin = h.isLast() };
 }
 
-fn abort(self: *Pushes, channel: *Channel, id: wire.Token) ?Recv {
-    const entry = self.streams.fetchRemove(id) orelse return null;
-    channel.active -= 1;
-    return .{ .stream_id = entry.value.handle, .peer_initiated = true, .kind = .stream_reset, .data = &.{}, .is_fin = true };
+fn track(self: *Pushes, channel: *Channel, id: wire.Token, handle: u64) api.TransportError!void {
+    try channel.acquire();
+    errdefer channel.release();
+    try self.streams.putNoClobber(channel.client.allocator, id, .{ .handle = handle, .seen_ms = channel.nowMs() });
 }
 
-/// A null time invalidates every stream from the lost connection.
-pub fn retireOne(self: *Pushes, channel: *Channel, now: ?i64) ?Recv {
-    var it = self.streams.iterator();
-    while (it.next()) |entry| {
-        if (now) |ms| {
-            if (ms -| entry.value_ptr.seen_ms < channel.client.config.idle_timeout_ms) continue;
-        }
-        return self.abort(channel, entry.key_ptr.*);
+pub fn sendReport(self: *Pushes, channel: *Channel, handle: u64, bytes: []const u8) api.TransportError!void {
+    const report = self.report orelse return error.Closed;
+    if (report.handle != handle) return error.SendFailed;
+    try channel.publish(report.subject, null, bytes);
+    self.report = null;
+}
+
+fn reset(channel: *Channel, handle: u64) Recv {
+    channel.release();
+    return .{ .stream_id = handle, .peer_initiated = true, .kind = .stream_reset, .data = &.{}, .is_fin = true };
+}
+
+fn abort(self: *Pushes, channel: *Channel, id: wire.Token) ?Recv {
+    const entry = self.streams.fetchSwapRemove(id) orelse return null;
+    return reset(channel, entry.value.handle);
+}
+
+pub fn disconnectOne(self: *Pushes, channel: *Channel) ?Recv {
+    self.sweep = null;
+    const entry = self.streams.pop() orelse return null;
+    return reset(channel, entry.value.handle);
+}
+
+pub fn scheduleSweep(self: *Pushes, now_ms: i64) bool {
+    if (self.streams.count() == 0) return false;
+    if (self.sweep == null) self.sweep = .{ .now_ms = now_ms, .remaining = self.streams.count() };
+    return true;
+}
+
+/// receive() finishes a sweep before processing any new messages. Walk backward
+/// so swapRemoveAt only moves entries we have already checked.
+pub fn expireOne(self: *Pushes, channel: *Channel) ?Recv {
+    const scan = if (self.sweep) |*scan| scan else return null;
+    while (scan.remaining != 0) {
+        scan.remaining -= 1;
+        const stream = self.streams.values()[scan.remaining];
+        if (scan.now_ms -| stream.seen_ms < channel.client.config.idle_timeout_ms) continue;
+        self.streams.swapRemoveAt(scan.remaining);
+        return reset(channel, stream.handle);
     }
+    self.sweep = null;
     return null;
 }

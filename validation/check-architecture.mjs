@@ -27,13 +27,18 @@ const components = {
   session: [],
 }
 
+// Worker-facing code borrows Zig messages. Only the broker adapter may call
+// the NATS C API or retain a native connection or subscription.
+const natsBroker = 'backend/nats/broker.zig'
+
 function zigImports(file) {
   const source = readFileSync(path.join(root, 'src', file), 'utf8')
   // Skip comments, multiline string lines, and quoted literals. Only relative
   // Zig source imports participate in this graph (not std, xev, or build options).
-  const tokens = /\/\/[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|@import\s*\(\s*"([^"\n]+\.zig)"\s*\)/g
+  const tokens = /\/\/[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|@import\s*\(\s*"([^"\n]+\.zig)"\s*\)|@cInclude\s*\(\s*"((?:nats\/)?nats\.h)"\s*\)/g
   const imports = new Set()
-  for (const [, specifier] of source.matchAll(tokens)) {
+  for (const [, specifier, header] of source.matchAll(tokens)) {
+    if (header && file !== natsBroker) issues.push('Direct nats.c include in src/' + file)
     if (specifier) imports.add(path.join(path.dirname(file), specifier))
   }
   return imports
@@ -49,6 +54,9 @@ function checkZig() {
       const component = target.split('/')[0]
       const edge = 'src/' + file + ' -> src/' + target
       if (!graph.has(target)) issues.push('Missing or out-of-tree import ' + edge)
+      if (target === natsBroker && file !== 'backend/nats/client.zig' && file !== 'backend/mod.zig') {
+        issues.push('Bypassed the NATS client ' + edge)
+      }
       if (owner === component) continue
       if (target !== component + '/mod.zig') issues.push('Bypassed component entry point ' + edge)
       if (!components[owner]?.includes(component)) issues.push('Unexpected dependency ' + edge)

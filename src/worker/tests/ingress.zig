@@ -1,8 +1,6 @@
 const std = @import("std");
 const protocol = @import("../../protocol/mod.zig");
 const backend = @import("../../backend/mod.zig");
-const BackendTransport = backend.BackendTransport;
-const TransportRegistry = backend.TransportRegistry;
 const RouteId = backend.RouteId;
 const dispatch = @import("../ingress/dispatch.zig");
 const codec = protocol.codec;
@@ -13,7 +11,6 @@ const testWorker = fixture.testWorker;
 const testCoordinator = fixture.testCoordinator;
 const test_route = fixture.test_route;
 const test_realm = fixture.test_realm;
-const test_scope = fixture.test_scope;
 const testDetachedContext = fixture.testDetachedContext;
 
 // 一次交换的接线回归测试。
@@ -30,10 +27,7 @@ test "one exchange rides one backend stream and finishes on eof" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     // 伪造连接上下文：本用例只走上行转发，不会解引用这个句柄。
@@ -83,10 +77,7 @@ test "a frame after eof closes the connection" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testDetachedContext(allocator, 0x1000, test_realm);
@@ -118,10 +109,7 @@ test "a second OPEN on a live stream closes the connection" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testDetachedContext(allocator, 0x1000, test_realm);
@@ -154,10 +142,7 @@ test "a client may not address peers or multicast groups" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testDetachedContext(allocator, 0x1000, test_realm);
@@ -190,10 +175,7 @@ test "a DATA frame with no live exchange is dropped, not escalated" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testDetachedContext(allocator, 0x1000, test_realm);
@@ -225,10 +207,7 @@ test "a control exchange is handled locally and still leaves a record" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testDetachedContext(allocator, 0x1000, test_realm);
@@ -264,10 +243,7 @@ test "an unknown route fails the exchange without touching the connection" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     var ctx = testDetachedContext(allocator, 0x1000, test_realm);

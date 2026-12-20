@@ -70,43 +70,52 @@ fn optionalPath(allocator: std.mem.Allocator, config_path: []const u8, path: ?[]
 }
 
 fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const u8, raw: GatewayConfig.Backend) !backend.BackendConfig {
-    if (raw.transport == .nats) {
-        const opts = raw.nats.?;
-        const urls = try allocator.alloc([:0]const u8, raw.endpoints.len);
-        for (raw.endpoints, urls) |ep, *url| {
-            const ipv6 = std.mem.indexOfScalar(u8, ep.host, ':') != null;
-            url.* = try std.fmt.allocPrintSentinel(allocator, "nats://{s}{s}{s}:{}", .{
-                if (ipv6) "[" else "", ep.host, if (ipv6) "]" else "", ep.port,
-            }, 0);
-        }
-        return .{ .nats = .{
-            .name = try allocator.dupe(u8, name),
-            .servers = urls,
-            .prefix = try allocator.dupe(u8, opts.subject_prefix),
-            .credentials_file = try optionalPath(allocator, path, opts.credentials_file),
-            .root_cert_file = try optionalPath(allocator, path, raw.tls.root_certificate_file),
-            .cert_file = try optionalPath(allocator, path, raw.tls.client_certificate_file),
-            .key_file = try optionalPath(allocator, path, raw.tls.client_private_key_file),
-            .connect_timeout_ms = opts.connect_timeout_ms,
-            .reconnect_wait_ms = opts.reconnect_wait_ms,
-            .idle_timeout_ms = raw.idle_timeout_ms,
-            .max_pending_messages = opts.max_pending_messages,
-            .max_pending_bytes = opts.max_pending_bytes,
-            .max_inflight = opts.max_inflight,
-        } };
-    }
-    const endpoints = try allocator.alloc(backend.direct.Endpoint, raw.endpoints.len);
-    for (raw.endpoints, endpoints) |ep, *out| out.* = .{ .host = try allocator.dupeSentinel(u8, ep.host, 0), .port = ep.port };
-    return .{ .quic = .{
-        .endpoints = endpoints,
-        .verify_cert = raw.tls.verify_certificate,
-        .root_cert_file = try optionalPath(allocator, path, raw.tls.root_certificate_file),
-        .cert_file = try optionalPath(allocator, path, raw.tls.client_certificate_file),
-        .key_file = try optionalPath(allocator, path, raw.tls.client_private_key_file),
-        .idle_timeout_ms = raw.idle_timeout_ms,
-        .alpn = try allocator.dupeSentinel(u8, raw.alpn orelse "lyune/2", 0),
-        .congestion_algorithm = mapCongestionControl(raw.congestion_control orelse "bbr"),
-    } };
+    const root = try optionalPath(allocator, path, raw.tls.root_certificate_file);
+    const cert = try optionalPath(allocator, path, raw.tls.client_certificate_file);
+    const key = try optionalPath(allocator, path, raw.tls.client_private_key_file);
+    return switch (raw.transport) {
+        .quic => blk: {
+            const endpoints = try allocator.alloc(backend.direct.Endpoint, raw.endpoints.len);
+            for (raw.endpoints, endpoints) |ep, *out| {
+                out.* = .{ .host = try allocator.dupeSentinel(u8, ep.host, 0), .port = ep.port };
+            }
+            break :blk .{ .quic = .{
+                .endpoints = endpoints,
+                .verify_cert = raw.tls.verify_certificate,
+                .root_cert_file = root,
+                .cert_file = cert,
+                .key_file = key,
+                .idle_timeout_ms = raw.idle_timeout_ms,
+                .alpn = try allocator.dupeSentinel(u8, raw.quicAlpn(), 0),
+                .congestion_algorithm = mapCongestionControl(raw.quicCongestionControl()),
+            } };
+        },
+        .nats => blk: {
+            const opts = raw.nats orelse return error.InvalidBackendConfig;
+            const urls = try allocator.alloc([:0]const u8, raw.endpoints.len);
+            for (raw.endpoints, urls) |ep, *url| {
+                const ipv6 = std.mem.indexOfScalar(u8, ep.host, ':') != null;
+                url.* = try std.fmt.allocPrintSentinel(allocator, "nats://{s}{s}{s}:{}", .{
+                    if (ipv6) "[" else "", ep.host, if (ipv6) "]" else "", ep.port,
+                }, 0);
+            }
+            break :blk .{ .nats = .{
+                .name = try allocator.dupe(u8, name),
+                .servers = urls,
+                .prefix = try allocator.dupe(u8, opts.subject_prefix),
+                .credentials_file = try optionalPath(allocator, path, opts.credentials_file),
+                .root_cert_file = root,
+                .cert_file = cert,
+                .key_file = key,
+                .connect_timeout_ms = opts.connect_timeout_ms,
+                .reconnect_wait_ms = opts.reconnect_wait_ms,
+                .idle_timeout_ms = raw.idle_timeout_ms,
+                .max_pending_messages = opts.max_pending_messages,
+                .max_pending_bytes = opts.max_pending_bytes,
+                .max_inflight = opts.max_inflight,
+            } };
+        },
+    };
 }
 
 pub const Additions = struct { names_added: usize, routes_added: usize };
@@ -127,7 +136,10 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
             if (routes.find(scope) != null) continue;
             if (count == routes.slots.len) return error.CatalogFull;
             const profile = try profiles.getOrPut(arena, route.backend);
-            if (!profile.found_existing) profile.value_ptr.* = try compileBackend(arena, path, route.backend, config.backends.map.get(route.backend).?);
+            if (!profile.found_existing) {
+                const raw = config.backends.map.get(route.backend) orelse return error.InvalidBackendConfig;
+                profile.value_ptr.* = try compileBackend(arena, path, route.backend, raw);
+            }
             routes.slots[count] = .{ .route = scope, .config = profile.value_ptr.* };
             count += 1;
         }

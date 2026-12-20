@@ -183,10 +183,11 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 
 ### NATS
 
-1. [Transport.sendStreamImpl](../src/backend/nats/transport.zig) 为 OPEN 分配句柄。Relay 实例只接收配置中属于自己的 `ScopedRoute`，绑定前到达的 DATA 进入共享限额内的逐请求 FIFO。
-2. [发布线程](../src/backend/nats/client.zig) 将 OPEN 交给 NATS。Go 副本订阅精确主题，先发布专属续写地址，再调用 [ServeExchange](../validation/sdk/backend/handler.go)。收到绑定后，网关将 DATA 按顺序发往这一个地址。
-3. nats.c 回调移交消息，`xev.Async` 唤醒所属 Worker。[Link.pump](../src/backend/nats/factory.zig) 校验本代前缀和路由令牌。回包按请求句柄关联，主动推送使用另一种主题，最终都进入 `responses.drain`。借用持续到 `releaseRecv`。
-4. 失联使旧代的流失效。重连后新的订阅地址和旧地址隔离。待发布消息不会进入下一代。无订阅者只终止对应的请求。已发部分响应再失败会重置该流。
+1. [Router.find](../src/backend/router.zig) 按 `ScopedRoute` 查找已绑定实例。[Transport.sendStreamImpl](../src/backend/nats/transport.zig) 为 OPEN 分配句柄，向所属具名后端的 [Channel](../src/backend/nats/channel.zig) 申请在途额度。绑定前的 DATA 和原始 FIN 保存在 [Request](../src/backend/nats/request.zig) 的 FIFO 中。
+2. [发布线程](../src/backend/nats/client.zig) 通过 [broker.zig](../src/backend/nats/broker.zig) 将 OPEN 送入队列组。选中的 [Go 副本](../validation/sdk/backend/nats/stream.go) 在需要续写或响应时先发布专属地址，再进入 [ServeExchange](../validation/sdk/backend/handler.go)。网关收到绑定后按顺序清空 FIFO。
+3. 回调将消息交给跨线程队列，`xev.Async` 唤醒 Worker。[Link.pump](../src/backend/nats/factory.zig) 校验连接代际与路由令牌，交给相应路由。普通响应按请求句柄关联，主动推送由 [Pushes](../src/backend/nats/push.zig) 单独跟踪。`responses.drain` 消费事件，`releaseRecv` 归还消息和接收额度。
+4. 响应 EOF 与上传结束可以先后到达。两个方向都完成后才能回收请求。STOP 仅终止上传。单向请求通过本地空 FIN 结束，无法由此确认业务已执行。
+5. 断线时丢弃旧代待发送消息。每次轮询取出一条失效流，直到旧代清空。尚未开始响应的请求收到 `unavailable`，已开始响应的流收到 `stream_reset`。重连完成新订阅后只接收新请求。
 
 ### Direct QUIC
 

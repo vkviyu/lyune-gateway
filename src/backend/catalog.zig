@@ -1,6 +1,6 @@
 //! 后端路由目录
 //!
-//! 回答一个问题：**`ScopedRoute(realm, group, route_key)` 对应哪些后端实例地址。**
+//! 回答一个问题：**`ScopedRoute(realm, group, route_key)` 对应哪个后端配置。**
 //! 它是"配置里声明了什么"，而 `TransportRegistry` 是"这个 Worker 已经建好了什么"——
 //! 两者刻意分开，因为前者是进程级共享的声明，后者是每 Worker 私有的实例。
 //!
@@ -22,12 +22,12 @@
 //! 只有一个写者（处理 SIGHUP 的那条线程，见 app/reload.zig），所以追加不需要 CAS。
 //! 不支持删除：一条还有在途交换的路由没有安全的移除时机，而"上线一个新接入方"只需要追加。
 //!
-//! `endpoints` 与其中的 host 字符串借用别处的内存，那块内存的生命周期必须覆盖整个进程
+//! 配置中的端点、主题前缀和路径等切片借用别处的内存，那块内存的生命周期必须覆盖整个进程
 //! 运行期（启动期那批由 `RuntimeConfig` 持有，运行期追加的由 `Reloader` 持有）。
 
 const std = @import("std");
 
-const direct = @import("config.zig");
+const backend_config = @import("config.zig");
 const registry = @import("registry.zig");
 
 const ScopedRoute = registry.ScopedRoute;
@@ -42,7 +42,7 @@ pub const Error = error{
 /// 一条后端路由的声明。
 pub const RouteEntry = struct {
     route: ScopedRoute = .{},
-    config: direct.BackendConfig = .{ .quic = .{ .endpoints = &.{} } },
+    config: backend_config.BackendConfig = .{ .quic = .{ .endpoints = &.{} } },
 };
 
 /// 进程级共享的后端路由目录。
@@ -85,7 +85,7 @@ pub const RouteCatalog = struct {
 // 测试
 // ============================================================================
 
-fn testEndpoints() []const direct.Endpoint {
+fn testEndpoints() []const backend_config.Endpoint {
     return &.{.{ .host = "127.0.0.1", .port = 9000 }};
 }
 

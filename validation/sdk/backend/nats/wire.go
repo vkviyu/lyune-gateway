@@ -9,8 +9,14 @@ import (
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
+const (
+	tokenBytes   = 16
+	tokenLength  = tokenBytes * 2
+	handleLength = 16
+)
+
 func token() string {
-	var b [16]byte
+	var b [tokenBytes]byte
 	rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
@@ -45,17 +51,34 @@ func (r Route) accepts(f *protocol.Frame) bool {
 	return false
 }
 
-// Validate the whole reply before deriving a publish address from it.
-func gatewayBase(prefix, reply string) (string, bool) {
-	tail, ok := strings.CutPrefix(reply, prefix+".gw.")
-	if !ok || len(tail) != 32+1+32+3+16 {
-		return "", false
+// A connection is safe to expose via Peer.RemoteAddr. The route capability
+// stays private to this adapter and is only used for scoped push subjects.
+type gatewayAddress struct {
+	connection string
+	route      string
+}
+
+// Parse <prefix>.gw.<session>.<route>.r.<handle> before deriving any subject.
+// Prefixes may themselves contain dots.
+func parseGatewayAddress(prefix, reply string) (gatewayAddress, bool) {
+	gateway := prefix + ".gw."
+	tail, ok := strings.CutPrefix(reply, gateway)
+	if !ok {
+		return gatewayAddress{}, false
 	}
-	parts := strings.Split(tail, ".")
-	if len(parts) != 4 || !lowerHex(parts[0], 32) || !lowerHex(parts[1], 32) || parts[2] != "r" || !lowerHex(parts[3], 16) {
-		return "", false
+	session, tail, ok := strings.Cut(tail, ".")
+	if !ok || !lowerHex(session, tokenLength) {
+		return gatewayAddress{}, false
 	}
-	return reply[:len(reply)-19], true
+	route, handle, ok := strings.Cut(tail, ".r.")
+	if !ok || !lowerHex(route, tokenLength) || !lowerHex(handle, handleLength) {
+		return gatewayAddress{}, false
+	}
+	return gatewayAddress{connection: gateway + session, route: route}, true
+}
+
+func (a gatewayAddress) push(id string) string {
+	return a.connection + "." + a.route + ".p." + id
 }
 
 func lowerHex(s string, n int) bool {

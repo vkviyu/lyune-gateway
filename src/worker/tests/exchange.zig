@@ -5,8 +5,6 @@ const control = @import("../../control/mod.zig");
 const protocol = @import("../../protocol/mod.zig");
 const backend = @import("../../backend/mod.zig");
 const BackendTransport = backend.BackendTransport;
-const TransportRegistry = backend.TransportRegistry;
-const RouteId = backend.RouteId;
 const client_session = @import("../../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
 const TransportSession = client_session.TransportSession;
@@ -21,7 +19,6 @@ const testWorker = fixture.testWorker;
 const testCoordinator = fixture.testCoordinator;
 const test_route = fixture.test_route;
 const test_realm = fixture.test_realm;
-const test_scope = fixture.test_scope;
 
 // Count all operations between checkpoints: an extra FIN, reset or close must fail the test.
 pub const Trace = struct {
@@ -104,8 +101,8 @@ const Backend = struct {
     pub fn transport(self: *@This()) BackendTransport {
         return BackendTransport.init(@This(), self);
     }
-    pub fn resolveImpl(_: *@This(), _: RouteId, _: ?backend.transport.ResolveCallback, _: ?*anyopaque) void {}
-    pub fn sendStreamImpl(self: *@This(), _: RouteId, handle: ?u64, bytes: []const u8, fin: bool) backend.TransportError!u64 {
+    pub fn resolveImpl(_: *@This(), _: ?backend.transport.ResolveCallback, _: ?*anyopaque) void {}
+    pub fn sendStreamImpl(self: *@This(), handle: ?u64, bytes: []const u8, fin: bool) backend.TransportError!u64 {
         if (handle != null and handle == self.stopped_write) return error.RequestStopped;
         const stream = handle orelse self.next_stream;
         if (handle == null) self.next_stream += 4;
@@ -126,7 +123,6 @@ const Backend = struct {
     pub fn invalidateStreamImpl(self: *@This(), stream: u64) void {
         self.sent.record(.invalidate, stream, "", false);
     }
-    pub fn closeImpl(_: *@This()) void {}
 };
 
 pub const Fixture = struct {
@@ -144,12 +140,7 @@ pub const Fixture = struct {
         errdefer self.coordinator.deinit();
         try self.coordinator.start();
         errdefer self.coordinator.stop();
-        var registry = TransportRegistry.init(allocator);
-        self.worker = blk: {
-            errdefer registry.deinit();
-            try registry.register(.direct, test_scope, self.server.transport());
-            break :blk try testWorker(allocator, &self.coordinator, registry);
-        };
+        self.worker = try testWorker(allocator, &self.coordinator, self.server.transport());
         errdefer self.worker.deinit();
         self.handler = bindings.handler(&self.worker);
         self.session = try self.handler.accept(self.client.session(), null);

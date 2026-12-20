@@ -1,10 +1,7 @@
 const std = @import("std");
 const foundation = @import("../../foundation/mod.zig");
 const protocol = @import("../../protocol/mod.zig");
-const backend = @import("../../backend/mod.zig");
 const quic = @import("../../quic/mod.zig");
-const BackendTransport = backend.BackendTransport;
-const TransportRegistry = backend.TransportRegistry;
 const egress = @import("../egress.zig");
 const codec = protocol.codec;
 
@@ -14,7 +11,6 @@ const testWorker = fixture.testWorker;
 const testCoordinator = fixture.testCoordinator;
 const testCoordinatorWithWorkers = fixture.testCoordinatorWithWorkers;
 const test_realm = fixture.test_realm;
-const test_scope = fixture.test_scope;
 const testPushFrame = fixture.testPushFrame;
 const testPushEvent = fixture.testPushEvent;
 const testStreamEvent = fixture.testStreamEvent;
@@ -61,11 +57,8 @@ test "a backend can put a connection into a multicast group" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     const member_ctx = try worker.conn_manager.addSession(quic.session.init(@ptrFromInt(0x1000)), test_realm);
@@ -93,11 +86,8 @@ test "a cross-realm group join is refused" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     const victim_realm: foundation.realm.RealmId = 7;
@@ -125,11 +115,8 @@ test "a multicast push to an empty group reports the group back" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -166,11 +153,8 @@ test "a streaming multicast push opens a session on the same path as .peer" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var frame_buf: [256]u8 = undefined;
@@ -208,11 +192,8 @@ test "a push whose home is another worker is handed off, not reported unreachabl
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
     try std.testing.expectEqual(foundation.placement.Strategy.affinity, worker.placement.view.strategy);
 
@@ -256,11 +237,8 @@ test "a peer push probes every local worker even when affinity home is this work
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-    const transport = BackendTransport.init(StreamRecorder, &recorder);
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    const transport = recorder.transport();
+    var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
     var local_home: u64 = 1;
@@ -301,10 +279,7 @@ test "a handed-off message is delivered locally and never re-routed" {
     defer coordinator.stop();
 
     var recorder = StreamRecorder{};
-    var registry = TransportRegistry.init(allocator);
-    try registry.register(.direct, test_scope, BackendTransport.init(StreamRecorder, &recorder));
-
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, recorder.transport());
     defer worker.deinit();
 
     // 这个 dest_id 的 home 是另一个 Worker，本 Worker 上也没有它的连接。

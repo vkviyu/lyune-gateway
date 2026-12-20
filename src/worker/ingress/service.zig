@@ -62,7 +62,7 @@ pub fn open(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: c
     }
 
     const is_last = header.isLast();
-    const handle = transport.sendStream(scope.route, null, parsed.bytes, is_last) catch |err| {
+    const handle = transport.sendStream(null, parsed.bytes, is_last) catch |err| {
         err_handler.reportError(.session, "Failed to open backend stream", err);
         self.replyControl(ctx.session_handle, stream_id, .gateway_error, "backend unavailable");
         return;
@@ -155,7 +155,7 @@ pub fn append(
     }
 
     const is_last = parsed.header.isLast();
-    _ = transport.sendStream(backend.scope.route, backend.key.stream, parsed.bytes, is_last) catch |err| {
+    _ = transport.sendStream(backend.key.stream, parsed.bytes, is_last) catch |err| {
         // The transport has observed STOP, but the queued event owns the state
         // transition. In particular, do not turn its still-valid response into an error.
         if (err == error.RequestStopped) return;

@@ -1,39 +1,17 @@
-//! 每 Worker 一份的直连 transport 工厂
-//!
-//! 它回答的是"实例归谁、什么时候建"这两件事：
-//!
-//! - **归谁**：`DirectTransport` 实例的所有权在这里，而不是在装配层的栈上。搬进来是为了
-//!   让运行期新增的路由也有地方放——栈上的定长数组一旦装配完就没法再加。
-//! - **什么时候建**：启动期声明的路由照旧预建（`prewarm`），运行期新增的路由**惰性建**
-//!   （`ensure`，由 `TransportRegistry` 查不到时触发）。
-//!
-//! ## 为什么必须在 Worker 自己的线程上创建
-//!
-//! 一个 `DirectTransport` 持有绑在**某一条** `xev.Loop` 上的句柄（DNS 解析、连接重试
-//! 定时器），以及那个 Worker 私有的 `BackendPool` 引用。在别的线程上建好再交过去，
-//! 等于把 completion 挂到了另一条事件循环上——那不是竞态，是直接跑错循环。
-//!
-//! 所以热加载的分工是：**写者（信号线程）只往共享目录里追加声明，实例由各 Worker
-//! 在自己线程上按需建**。这条分工顺带带来一个好处：没有那个 realm 流量的 Worker
-//! 不会为它白付一个 socket 与若干后端连接。
-//!
-//! ## 定容
-//!
-//! 槽位启动期一次分配。实例地址必须稳定（注册表里存的是指针），所以槽位数组绝不能
-//! 扩容搬迁——用满就明确报错，而不是悄悄 realloc 把已注册的指针全变成野指针。
+//! 每个 Worker 独占一个直连工厂。实例持有本线程的 xev 句柄和池引用，
+//! 因此启动预建和热加载后的按需创建都必须在所属 Worker 上完成。
+//! 注册表借用实例地址，预分配的槽位用尽后不能通过扩容搬迁。
 
 const std = @import("std");
 const xev = @import("xev");
 
 const foundation = @import("../foundation/mod.zig");
 
-const catalog = @import("catalog.zig");
 const direct = @import("direct.zig");
 const pool_mod = @import("pool.zig");
 const registry = @import("registry.zig");
 
 const DirectTransport = direct.DirectTransport;
-const RouteEntry = catalog.RouteEntry;
 
 pub const Error = error{
     /// 槽位用尽：本 Worker 能承载的直连路由数达到 `capacity`。
@@ -76,19 +54,16 @@ pub const DirectFactory = struct {
         self.live = 0;
     }
 
-    /// 为一条路由声明建一个实例，返回稳定地址。
-    ///
-    /// 调用方负责把它登记进 `TransportRegistry`；本工厂不认识注册表——它只管"造与持有"，
-    /// 这样"造实例"与"登记映射"两件事的失败可以分别处置。
-    pub fn create(self: *DirectFactory, entry: RouteEntry) Error!*DirectTransport {
+    /// 仅创建实例。若登记失败，调用方负责立即 discard。
+    pub fn create(self: *DirectFactory, scope: registry.ScopedRoute, config: direct.DirectConfig) Error!*DirectTransport {
         if (self.live == self.slots.len) return Error.TooManyRoutes;
 
         const slot = &self.slots[self.live];
         slot.* = DirectTransport.init(
             self.allocator,
-            entry.config.quic,
+            config,
             self.resolver,
-            entry.route.realm,
+            scope.realm,
             self.pool,
         );
         self.live += 1;
@@ -100,7 +75,7 @@ pub const DirectFactory = struct {
     /// 只允许回滚最后一个槽位：更早的实例地址可能已经存进注册表，移动或销毁它都会
     /// 留下悬空指针。`Routes.install` 在 create 后立即 register，失败时正好
     /// 满足这个约束；回滚后同一路由下一次请求仍可重试，不会慢慢吃光工厂容量。
-    pub fn discardLast(self: *DirectFactory, instance: *DirectTransport) void {
+    pub fn discard(self: *DirectFactory, instance: *DirectTransport) void {
         std.debug.assert(self.live > 0);
         std.debug.assert(instance == &self.slots[self.live - 1]);
         instance.deinit();
@@ -133,8 +108,9 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     defer factory.deinit();
 
     const endpoints = [_]direct.Endpoint{.{ .host = "127.0.0.1", .port = 9000 }};
-    const first = try factory.create(.{ .route = registry.ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } });
-    const second = try factory.create(.{ .route = registry.ScopedRoute.init(2, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } });
+    const config = direct.DirectConfig{ .endpoints = &endpoints };
+    const first = try factory.create(.init(1, 0, 0), config);
+    const second = try factory.create(.init(2, 0, 0), config);
     try std.testing.expect(first != second);
     // realm 随路由传进实例：它决定这条连接占用的共享接收槽位算在谁头上。
     try std.testing.expectEqual(@as(u16, 1), first.context.realm);
@@ -142,10 +118,10 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
 
     try std.testing.expectError(
         Error.TooManyRoutes,
-        factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } }),
+        factory.create(.init(3, 0, 0), config),
     );
 
-    factory.discardLast(second);
-    const replacement = try factory.create(.{ .route = registry.ScopedRoute.init(3, 0, 0), .config = .{ .quic = .{ .endpoints = &endpoints } } });
+    factory.discard(second);
+    const replacement = try factory.create(.init(3, 0, 0), config);
     try std.testing.expectEqual(second, replacement);
 }

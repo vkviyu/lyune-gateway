@@ -40,7 +40,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 | 线格式、前缀或响应模式 | [src/protocol/mod.zig](../src/protocol/mod.zig) | `validation/sdk/protocol`、`validation/web-client/src/wss` 和协议样本 |
 | 会话事件和传输能力 | [src/session/mod.zig](../src/session/mod.zig) | `quic/session.zig`、`wss/transport.zig`、`worker/bindings.zig` |
 | 鉴权、服务调用或推送 | [src/worker/mod.zig](../src/worker/mod.zig) | 先定位下表中的状态所有者，再读对应的 `worker/tests/` 用例 |
-| NATS 中继与服务端适配器 | [网关](../src/backend/nats) 与 [Go SDK](../validation/sdk/backend/nats) | `factory.zig`、`transport.zig`、`client.zig` 及 `server.go` |
+| NATS 中继与服务端适配器 | [网关](../src/backend/nats) 与 [Go SDK](../validation/sdk/backend/nats) | `factory.zig`、`transport.zig`、`request.zig`、`broker.zig` 及 `server.go` |
 | 直连副本与后端调度 | [src/backend/mod.zig](../src/backend/mod.zig) | `router.zig`、`direct.zig`、`replica.zig` 和 `integration_test.zig` |
 | 原生客户端及语言绑定 | [src/client/mod.zig](../src/client/mod.zig) | `src/client_sdk.zig`、`src/client/lyune_client.h` 和 `bindings/node/` |
 | Go 客户端、后端及示例应用 | [validation/go.work](../validation/go.work) | [Go SDK](go_sdk.md)、`validation/client-agent/`、`validation/reactor/`、`validation/web-client/` |
@@ -96,10 +96,10 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 
 ### backend/ — 后端出口
 
-- `RouteCatalog` 保存可用路由。`Router` 管理每个 Worker 的 `TransportRegistry`，把 `(TransportPath, ScopedRoute)` 绑定到一个 `BackendTransport`。初始安装和重载后第一次使用共享安装逻辑。
+- `RouteCatalog` 保存进程共享的路由声明。`Router` 在启动或热加载后的首次使用时选择工厂并安装实例。每个 Worker 的 `TransportRegistry` 只按 `ScopedRoute` 查找已绑定的 `BackendTransport`。
 - `DirectFactory` 创建 `DirectTransport`。一个实例服务一个作用域路由，`replica.zig` 管每个副本的解析、建连、发送和故障。`readiness.zig` 聚合路由就绪通知。
 - `pool.zig` 维护 Worker 共享的 QUIC 资源。`receive.zig` 管接收槽、每连接队列及借用归还。后端流句柄由 `replica.Handle` 编解码，后续帧沿原绑定发送。
-- [nats/](../src/backend/nats) 包含每 Worker 的共享连接、每路由的请求和推送。`client.zig` 管发布线程和订阅回调，`factory.zig` 把批次交回 Worker，`wire.zig` 只编解码 NATS 主题，`credentials.c` 把 NATS 用户凭据签名交给 OpenSSL。限额和失效边界见 [NATS 设计](nats_transport.md)。
+- [nats/](../src/backend/nats) 包含每 Worker 的共享连接、每路由的请求和推送。`broker.zig` 封装 nats.c，`client.zig` 管发布线程与跨线程队列，`factory.zig` 把批次分发给所属路由。`channel.zig` 管共享额度，`request.zig` 和 `push.zig` 分别管理请求与推送。`wire.zig` 编解码 NATS 主题，`credentials.c` 把 NATS 用户凭据签名交给 OpenSSL。限额和失效边界见 [NATS 设计](nats_transport.md)。
 
 ### protocol/ — 帧协议
 

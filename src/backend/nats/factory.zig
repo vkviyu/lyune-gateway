@@ -16,6 +16,10 @@ loop: *xev.Loop,
 links: std.StringHashMapUnmanaged(*Link) = .empty,
 pending_routes: usize = 0,
 
+pub fn idle(self: *const Factory) bool {
+    return self.pending_routes == 0;
+}
+
 pub fn deinit(self: *Factory) void {
     var it = self.links.valueIterator();
     while (it.next()) |link| link.*.destroy();
@@ -45,7 +49,7 @@ pub fn discard(self: *Factory, route: *Transport) void {
     // Worker. A later lazy installation can reuse an otherwise empty link.
     const link = self.links.get(route.channel.client.config.name).?;
     _ = link.routes.remove(route.token);
-    route.closeImpl();
+    route.deinit();
     self.allocator.destroy(route);
 }
 
@@ -116,7 +120,7 @@ const Link = struct {
         self.async_source.deinit();
         var it = self.routes.valueIterator();
         while (it.next()) |route| {
-            route.*.closeImpl();
+            route.*.deinit();
             allocator.destroy(route.*);
         }
         self.routes.deinit(allocator);
@@ -151,7 +155,7 @@ const Link = struct {
         }
         while (batch.messages.pop()) |msg| {
             if (ch.session != null) {
-                if (ch.inbox.parse(msg.subject())) |address| {
+                if (ch.inbox.parse(msg.payload.subject())) |address| {
                     if (self.routes.get(address.route)) |route| {
                         msg.address = address;
                         route.enqueue(msg);

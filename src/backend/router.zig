@@ -18,24 +18,21 @@ pub const Routes = struct {
     direct: *DirectFactory,
     nats: *NatsFactory,
 
-    /// Both eager and lazy registration must return a failed slot to the factory.
     fn install(self: Routes, table: *registry.TransportRegistry, entry: catalog.RouteEntry) !transport.BackendTransport {
-        switch (entry.config) {
-            .quic => {
-                const instance = try self.direct.create(entry);
-                errdefer self.direct.discardLast(instance);
-                const result = instance.asTransport();
-                try table.register(.direct, entry.route, result);
-                return result;
-            },
-            .nats => |cfg| {
-                const instance = try self.nats.create(entry.route, cfg);
-                errdefer self.nats.discard(instance);
-                const result = instance.asTransport();
-                try table.register(.relay, entry.route, result);
-                return result;
-            },
-        }
+        return switch (entry.config) {
+            .quic => |cfg| register(table, entry.route, self.direct, cfg),
+            .nats => |cfg| register(table, entry.route, self.nats, cfg),
+        };
+    }
+
+    /// Publish the binding only after creation. Both startup and lazy installs
+    /// must return an unpublished instance to its owning factory on failure.
+    fn register(table: *registry.TransportRegistry, scope: registry.ScopedRoute, factory: anytype, config: anytype) !transport.BackendTransport {
+        const instance = try factory.create(scope, config);
+        errdefer factory.discard(instance);
+        const result = instance.asTransport();
+        try table.register(scope, result);
+        return result;
     }
 };
 
@@ -71,7 +68,7 @@ pub const Router = struct {
         std.log.info("[ROUTE] transport created on demand: realm={} group=0x{x} route=0x{x}", .{
             scope.realm, scope.route.group, scope.route.route_key,
         });
-        instance.resolve(scope.route, onBackendReady, null);
+        instance.resolve(onBackendReady, null);
         return instance;
     }
 
@@ -118,7 +115,7 @@ pub const Router = struct {
 
     fn resolveRegistered(self: *Router, callback: ?transport.ResolveCallback) void {
         var it = self.entries();
-        while (it.next()) |entry| entry.transport.resolve(entry.scope.route, callback, null);
+        while (it.next()) |entry| entry.transport.resolve(callback, null);
     }
 
     pub fn entries(self: *const Router) registry.TransportRegistry.Iterator {
@@ -128,7 +125,7 @@ pub const Router = struct {
     /// The direct pool has no information about relay traffic.
     pub fn idle(self: *const Router) bool {
         const routes = self.routes orelse return false;
-        return routes.nats.pending_routes == 0 and routes.direct.pool.idle();
+        return routes.nats.idle() and routes.direct.pool.idle();
     }
 };
 
@@ -138,4 +135,34 @@ fn onBackendReady(_: ?*anyopaque, err: ?transport.TransportError) void {
     } else {
         std.log.info("[BACKEND] transport ready", .{});
     }
+}
+
+test "a rejected registration returns its slot and preserves the live instance" {
+    const t = std.testing;
+    const xev = @import("xev");
+    const foundation = @import("../foundation/mod.zig");
+    const StaticResolver = @import("testing.zig").StaticResolver;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var pool = try BackendPool.init(t.allocator, &loop, .{ .recv_slots = 8, .max_slots_per_conn = 8 });
+    defer pool.deinit();
+    var resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
+    var direct = try DirectFactory.init(t.allocator, resolver.asResolver(), &pool, 2);
+    defer direct.deinit();
+    var nats = NatsFactory{ .allocator = t.allocator, .io = t.io, .loop = &loop };
+    defer nats.deinit();
+    const routes = Routes{ .catalog = &.{}, .direct = &direct, .nats = &nats };
+    var router = Router{ .registry = .init(t.allocator) };
+    defer router.deinit();
+
+    var entry = catalog.RouteEntry{ .route = .init(1, 2, 3) };
+    const first = try routes.install(&router.registry, entry);
+    try t.expectError(error.DuplicateRoute, routes.install(&router.registry, entry));
+    try t.expectEqual(1, direct.live);
+    try t.expectEqual(first.id(), router.find(entry.route).?.id());
+    entry.route.realm += 1;
+    const second = try routes.install(&router.registry, entry);
+    try t.expect(first.id() != second.id());
+    try t.expect(router.boundTransport(entry.route, first.id()) == null);
+    try t.expectEqual(second.id(), router.boundTransport(entry.route, second.id()).?.id());
 }

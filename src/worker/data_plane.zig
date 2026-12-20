@@ -145,7 +145,7 @@ pub const DataPlane = struct {
     /// Only normal client FIN uses this path. Cancellation must never synthesize FIN.
     pub fn finishBackendStream(self: *Self, stream: connection.BackendStream) backend.TransportError!void {
         const transport = self.backends.boundTransport(stream.scope, stream.key.transport) orelse return error.Closed;
-        _ = try transport.sendStream(stream.scope.route, stream.key.stream, &.{}, true);
+        _ = try transport.sendStream(stream.key.stream, &.{}, true);
         self.inflight.finishRequest(stream.key, self.nowUs());
     }
 

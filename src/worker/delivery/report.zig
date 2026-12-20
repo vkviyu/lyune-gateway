@@ -39,7 +39,7 @@ fn Report(comptime Id: type, comptime limit: usize) type {
         }
 
         pub fn send(self: *Self, transport: BackendTransport, stream_id: u64) void {
-            _ = transport.sendStream(.{}, stream_id, self.finish(), true) catch |err| {
+            _ = transport.sendStream(stream_id, self.finish(), true) catch |err| {
                 err_handler.reportError(.session, "Failed to write delivery report", err);
             };
         }

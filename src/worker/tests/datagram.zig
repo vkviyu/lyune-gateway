@@ -1,9 +1,7 @@
 const std = @import("std");
 const protocol = @import("../../protocol/mod.zig");
-const backend = @import("../../backend/mod.zig");
 const quic = @import("../../quic/mod.zig");
 const QUICConnection = quic.connection.Connection;
-const TransportRegistry = backend.TransportRegistry;
 const channels = @import("../ingress/channels.zig");
 const codec = protocol.codec;
 const bindings = @import("../bindings.zig");
@@ -26,10 +24,8 @@ test "binding a datagram channel is refused unless the backend put you in that g
     try coordinator.start();
     defer coordinator.stop();
 
-    var registry = TransportRegistry.init(allocator);
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, null);
     defer worker.deinit();
-    _ = &registry;
 
     const ctx = try worker.conn_manager.addSession(quic.session.init(@ptrFromInt(0x1000)), test_realm);
     ctx.authenticated = true;
@@ -74,10 +70,8 @@ test "every rejected datagram is counted instead of vanishing" {
     try coordinator.start();
     defer coordinator.stop();
 
-    var registry = TransportRegistry.init(allocator);
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, null);
     defer worker.deinit();
-    _ = &registry;
 
     var conn = QUICConnection{ .inner = @ptrFromInt(0x2000) };
 
@@ -116,10 +110,8 @@ test "an uplink datagram fans out through the same routing as a reliable multica
     try coordinator.start();
     defer coordinator.stop();
 
-    var registry = TransportRegistry.init(allocator);
-    var worker = try testWorker(allocator, &coordinator, registry);
+    var worker = try testWorker(allocator, &coordinator, null);
     defer worker.deinit();
-    _ = &registry;
 
     var conn = QUICConnection{ .inner = @ptrFromInt(0x3000) };
     const ctx = try worker.conn_manager.addSession(quic.session.init(conn.inner), test_realm);

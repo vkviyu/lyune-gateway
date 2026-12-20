@@ -25,11 +25,14 @@ pub const StreamRecorder = struct {
     /// 开流时返回的固定句柄，便于断言后续分片确实沿用了它。
     pub const opened_handle: u64 = 0x2A;
 
-    pub fn resolveImpl(_: *@This(), _: RouteId, _: ?backend.transport.ResolveCallback, _: ?*anyopaque) void {}
+    pub fn transport(self: *StreamRecorder) backend.BackendTransport {
+        return backend.BackendTransport.init(StreamRecorder, self);
+    }
+
+    pub fn resolveImpl(_: *@This(), _: ?backend.transport.ResolveCallback, _: ?*anyopaque) void {}
 
     pub fn sendStreamImpl(
         self: *@This(),
-        _: RouteId,
         handle: ?u64,
         data: []const u8,
         is_fin: bool,
@@ -58,12 +61,13 @@ pub const StreamRecorder = struct {
     }
 
     pub fn releaseRecvImpl(_: *@This(), _: backend.transport.TransportRecv) void {}
-
-    pub fn closeImpl(_: *@This()) void {}
 };
 
 /// The business plane can be exercised without opening sockets or starting xev.
-pub fn testWorker(allocator: std.mem.Allocator, coordinator: *control.Coordinator, registry: TransportRegistry) !DataPlane {
+pub fn testWorker(allocator: std.mem.Allocator, coordinator: *control.Coordinator, transport: ?backend.BackendTransport) !DataPlane {
+    var registry = TransportRegistry.init(allocator);
+    errdefer registry.deinit();
+    if (transport) |tr| try registry.register(test_scope, tr);
     return DataPlane.init(allocator, .{
         .now_us = quic.c.currentTime,
         .worker_id = 0,
