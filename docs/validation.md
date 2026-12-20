@@ -4,7 +4,9 @@
 >
 > 当前状态：Raw QUIC 与 WSS 的 Mac 自动化 M0–M18 均已通过。用户已在真实浏览器确认共享历史，以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；多传输双向实时互通的人工证据已经关闭，完整 UI 操作/负例清单仍单独跟踪。当前先暂停验证扩展，进入源码逐行审计；不进入远程 Linux，也不创建 release。
 
-最近一次 [组件化重构回归](#组件化重构回归) 包含独立 Reactor、双 Worker 的真实 React 操作、原生绑定和四个下游项目的接口复核。
+2026-12-20 增补 [QUIC 调度与群聊延迟回归](game_regression.md)，覆盖并发建连、游戏 DATAGRAM、后端回程及 OpenSSL 构建。
+
+此前的 [组件化重构回归](#组件化重构回归) 包含独立 Reactor、双 Worker 的真实 React 操作、原生绑定和四个下游项目的接口复核。
 
 本文既是验证计划，也是持续更新的验证记录。它回答三个问题：当前真实链路怎样搭建、每一项怎样判定通过、实际执行时观察到了什么。设计能力是否存在仍以源码和 `status.md` 为准；本文件只记录真实进程与真实网络中的证据。多传输的代码边界与门禁以 [多传输客户端会话设计](transport_session_design.md) 为准。
 
@@ -276,7 +278,7 @@ remote Linux: lyune-reactor
 
 ### 2026-08-28 / macos-m7-pressure-001 / M7
 
-- 配置：Reactor `127.0.0.1:9444 --echo-delay 250ms`；Gateway `config/validation-pressure-macos.json` 监听 `8444`，单 Worker、后端轮询 10 ms、后端接收池人为限制为 8 槽；agent 使用一条真实 QUIC 连接。
+- 配置：Reactor `127.0.0.1:9444 --echo-delay 250ms`；Gateway `config/validation-pressure-macos.json` 监听 `8444`，单 Worker、当时的后端轮询 10 ms、后端接收池人为限制为 8 槽；agent 使用一条真实 QUIC 连接。
 - 慢 Reactor：单请求响应正文完整，约 260 ms 返回。首次执行曾稳定延迟到约 10 秒；根因是 Worker 定时器收割后端响应并写入客户端 picoquic 队列后，没有主动驱动客户端侧 ServerDriver。增加应用写 flush 后重跑通过。
 - 队列压力：同一客户端 QUIC 连接发起 32 个并发流。8 个收到完整 echo；24 个因 8 槽上限被拒，全部约 260 ms 收到 `gateway_error: backend connection failed`，没有一项等到 5/10 秒客户端 deadline。
 - 失败传播修复：接收池满仍按既有安全策略废弃后端连接，已入池的完整帧先交付；随后 Worker 按失败后端连接 id 精确摘除普通与认证 inflight，分别回 `gateway_error`/`auth_failure` 并回收配额和认证 buffer。同一逻辑 transport 的健康副本不被误伤。
@@ -361,7 +363,7 @@ remote Linux: lyune-reactor
 
 ### 2026-08-30 / macos-wss-initial-001 / WSS 第一轮混合门禁
 
-- 实现范围：新增 libxev TCP listener、BoringSSL TLS BIO driver、严格 HTTP Upgrade/Origin/Host-SNI、RFC 6455 parser、固定 20 字节逻辑流 envelope、单会话定容输出队列和 `WssSession` vtable；Worker 的认证、Exchange、路由、push、lifecycle 和 Reactor 路径没有复制分叉。默认配置继续关闭 WSS，`validation-im-macos.json` 才显式监听 `127.0.0.1:8444/TCP`。
+- 实现范围：新增 libxev TCP listener、当时的 BoringSSL TLS BIO driver（现已迁移到 OpenSSL）、严格 HTTP Upgrade/Origin/Host-SNI、RFC 6455 parser、固定 20 字节逻辑流 envelope、单会话定容输出队列和 `WssSession` vtable；Worker 的认证、Exchange、路由、push、lifecycle 和 Reactor 路径没有复制分叉。默认配置继续关闭 WSS，`validation-im-macos.json` 才显式监听 `127.0.0.1:8444/TCP`。
 - 协议边界：有效 Origin 的 Upgrade 返回 HTTP 101 和 `Sec-WebSocket-Protocol: lyune.v2`；缺失 Origin 的原生 WebSocket 被拒绝；重复 Host/version、错误版本、header folding、非法 masking/长度、分片控制帧、错误 envelope 和 close code 均有纯字节测试。新的开发证书沿用现有私钥并补 `DNS:localhost`、`IP:127.0.0.1` SAN，Gateway 实际下发 TLS 1.3 证书已核验；它仍是自签名证书，浏览器必须由用户显式信任。
 - 真实登录：无第三方依赖的 Node TLS/WebSocket 客户端经 WSS 使用真实用户 `m15_8decc2797a_01` 登录成功，得到 `dest_id=2`、TTL 3600 秒并读取 1 个 SQLite 群。React 页面已默认选择浏览器直连 `wss://localhost:8444/lyune/v2` 并完成生产构建；实际浏览器登录仍保留为用户手工信任开发证书后的门禁，自动化不得绕过证书安全页。
 - 混合 IM：最终验证程序创建两个一次性 WSS 用户 `wss_a_b66c974373`/`wss_b_b66c974373`（`dest_id=60/61`）与 Raw QUIC 用户 `raw_b66c974373`（`dest_id=62`）。WSS A 创建真实 SQLite group 16；WSS B 和 Raw 入群前读取历史均被拒，凭邀请码入群后，三个方向消息 123/124/125 都持久化并分别以 `.peer` 主动流送达三个目标，日志三次均为 `targets=3 delivered=3`；WSS 重读历史同时找到三条消息。typing 使用 `response_mode=none` 得到空 FIN。
@@ -500,3 +502,32 @@ export ELECTRON_BIN="../liky/node_modules/electron/dist/Electron.app/Contents/Ma
 一次 Debug 联调在 `TestBackendHalfCloseSDK/RawQUIC/stop=true` 建连阶段出现超时。日志显示后端已就绪，网关当时未登记该客户端，尚未进入 STOP 或响应处理。保持原超时配置，单独重复 50 轮 Raw SDK 用例（100 项），再重复 25 轮所有半关闭用例（250 项），均未复现。完整 Debug 和 ReleaseSafe 联调也通过。保留为待观察项，根因未确认。
 
 本轮没有重跑历史记录的全部 M0–M18 长时压力矩阵。上述计时来自本机回环环境，只用于复查行为。远程 Linux、跨主机集群、真实网络故障注入和生产容量仍待验证。
+
+## 2026-12-20 QUIC 调度与 OpenSSL 回归
+
+在同一台 Apple Silicon Mac 上，以 `f64405b` 为修改前基线。Zig 0.16.0、Go 1.27.4、Node 24.22.3、Electron 41.1.1。单独运行性能测试，功能回归期间允许并行构建。负载定义、逐项判据、对照方法、未通过的样本和测量范围见[游戏与群聊回归](game_regression.md)，修复位置见[审计记录](code_audit.md)。
+
+```bash
+./validation/run-core-tests.sh Debug
+./validation/run-core-tests.sh ReleaseSafe
+./validation/run-client-sdk-im.sh
+./validation/run-im-regression.sh --full
+./validation/run-game-regression.sh -test.count=3
+./validation/run-game-regression.sh -test.run='^Test(Concurrent|MultiWorker)Admission$' -test.count=250
+```
+
+前四条命令沿用上节的工具、端口和 `ELECTRON_BIN` 设置。游戏测试独立启动网关和 Go 后端，不读取演示数据库。两套 IM 验收都启用了 Electron。
+
+| 验收项 | 本次结果 |
+| --- | --- |
+| 构建与核心行为 | 架构检查覆盖 138 个 Zig 文件和 5 个 Go 包。Debug、ReleaseSafe 各 362/362 通过，含外部 Reactor、UDP 批次与背压、kqueue 即时就绪、节点间 mTLS、后端空闲与重连。Go vet 和集成竞态测试通过。另以 4 人、120 帧和独立采样验证游戏工具的竞态检测。 |
+| 认证和原生客户端 | Node 和 Electron 均通过两种传输的注册、登录失败、证书拒绝、UDP 不可达回退和双向推送。多 realm 认证、增量配置和隔离通过。 |
+| 真实 IM | 38 项前端测试通过。两个 Chromium 渲染窗口完成注册、建群、入群、双向推送、重载、错误密码拒绝、历史和恢复推送。慢消费者场景保存 1,200 条消息，64/65 容量边界、120 秒长流与同连接静默流、三次 Reactor 故障和两次网关重启恢复通过。 |
+| 混合群聊 | 包含 HTTP 桥和三人推送的路径，默认维护周期。Raw → WSS 与 WSS → Raw 的 P50 在单 Worker 下为 1.370、0.865 ms，双 Worker 下为 1.957、1.210 ms，各测 100 条。四组 P99 为 4.920–6.411 ms。此前并行编译时四组 P50 为 3.364–5.415 ms，均通过 8 ms 门槛。独立双人组从 SDK 计时，见[单独对照](game_regression.md#真实-im-的独立对照)。 |
+| 游戏 DATAGRAM | 三轮 20 人、60 Hz，同帧与错开共计 1,368,000 次投递，缺失、重复、乱序均为 0。超过一帧 2,072 次，每组超期率为 0.008–0.333%。将维护周期设为 250 ms，回显 P95 最高 1.138 ms。另见[控制 TLS 变量的两次对照](game_regression.md#两种-tls-的单独对照)。 |
+| 冷启动 | 单 Worker 与四 Worker 各启动 250 个新网关进程，每轮 20 人。10,000 次握手、认证、频道绑定、离线事件核对全部通过，未报 libxev 提交队列异常。 |
+| 构建目标和 ABI | Mac arm64 本机运行。交叉构建 `x86_64-macos.13.0`、`x86_64-linux-musl` 和 `aarch64-linux-musl` 的网关与客户端 SDK。两个 Linux 网关均为静态 ELF。四个目标的客户端动态库均只导出头文件规定的 10 个函数，均无动态 TLS 依赖。 |
+
+上节的一次握手超时没有保留双方端口，无法追溯当时的具体原因。本次独立重现了 Mac 双栈临时端口冲突，修复了拨号套接字及事件重注册，并用不重拨的并发入场验证。对早期记录中休眠导致连接过期的边界，新增了 [AUDIT-008](code_audit.md#2026-12-20-连接寿命和节点间投递) 回归。
+
+本次没有重跑全部历史 M0–M18，也没有在 Intel Mac 或远程 Linux 上运行网关。交叉构建结果只能确认编译、链接与导出边界。

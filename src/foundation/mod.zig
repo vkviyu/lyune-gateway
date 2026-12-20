@@ -6,6 +6,7 @@
 pub const FixedIndex = @import("fixed_index.zig").FixedIndex;
 pub const config = @import("config.zig");
 pub const err = @import("errors.zig");
+pub const readiness = @import("readiness.zig");
 pub const net = @import("net.zig");
 /// 选址：`(realm, dest_id)` 的 home 节点与 Raw QUIC 首包的 Worker 提示（见 protocol_design §8.5）。
 pub const placement = @import("placement.zig");

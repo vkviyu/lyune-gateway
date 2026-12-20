@@ -186,13 +186,20 @@ pub const Replica = struct {
         const cnx_handle = self.cnx orelse return;
         self.cnx = null;
         self.route.pool.unregister(cnx_handle);
-        var conn = QUICConnection.fromRaw(cnx_handle);
-        conn.close();
+        self.client.?.closeConnection(cnx_handle);
     }
 
     /// 当前是否可以发送数据。
     pub fn isReady(self: *const Replica) bool {
         return self.state == .ready;
+    }
+
+    /// The due timer may retire this replica and schedule its backoff.
+    /// Do this before allocating a stream or deciding to retry on a sibling.
+    pub fn readyForWrite(self: *Replica) bool {
+        if (!self.isReady()) return false;
+        if (self.client) |client| client.flushIfDue(self.cnx);
+        return self.isReady();
     }
 
     /// 在状态机允许时发起建连。
@@ -356,8 +363,7 @@ pub const Replica = struct {
         // 登记到池的索引上，共享客户端的回调才能按 cnx 找回本结构。
         // 登记不上就没人能消费这条连接的事件，因此当场作废而不是留一条黑洞连接。
         self.route.pool.register(cnx_handle, self, &hooks) catch {
-            var orphan = QUICConnection.fromRaw(cnx_handle);
-            orphan.close();
+            client.closeConnection(cnx_handle);
             self.markFailed(TransportError.ConnectionFailed);
             return;
         };

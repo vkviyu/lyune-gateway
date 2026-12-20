@@ -176,9 +176,8 @@ pub const PeerLinks = struct {
         // 不会替我们发 CONNECTION_CLOSE（见 reactor/client.zig）。
         for (self.links) |*link| {
             if (link.cnx) |cnx_handle| {
-                var conn = QUICConnection.fromRaw(cnx_handle);
-                conn.close();
                 link.cnx = null;
+                self.client.?.closeConnection(cnx_handle);
             }
         }
         if (self.client) |*client| client.deinit();
@@ -264,10 +263,12 @@ pub const PeerLinks = struct {
         const cnx_handle = link.cnx orelse return;
         var conn = QUICConnection.fromRaw(cnx_handle);
         conn.closeStream(stream.stream_id);
+        self.client.?.flush();
     }
 
     /// 把一段字节写进这条链路的某条流；失败即让链路进退避。
     fn write(self: *PeerLinks, link: *Link, stream_id: u64, bytes: []const u8, is_last: bool, now: u64) bool {
+        if (self.client) |*client| client.flushIfDue(link.cnx);
         const cnx_handle = link.cnx orelse {
             self.refused += 1;
             return false;
@@ -277,9 +278,13 @@ pub const PeerLinks = struct {
             err_handler.reportError(.transport, "Failed to write to peer link", write_err);
             // 写失败说明这条链路已经不可用，让它进退避而不是继续往里灌。
             self.fail(link, now);
+            self.client.?.closeConnection(cnx_handle);
             self.refused += 1;
             return false;
         };
+        // Peer links have a separate QUIC endpoint. The client-facing
+        // driver's flush cannot wake this socket after an application write.
+        self.client.?.flush();
         self.sent += 1;
         return true;
     }
@@ -300,7 +305,7 @@ pub const PeerLinks = struct {
 
     /// 周期性推进退避中的链路。
     ///
-    /// 由 Worker 的后端轮询定时器调用。没有它，一条进入退避的链路只能等下一次投递
+    /// 由 Worker 的维护定时器调用。没有它，一条进入退避的链路只能等下一次投递
     /// 来唤醒——而那次投递必然失败一回，等于每个退避周期至少损失一帧。
     pub fn poll(self: *PeerLinks, now: u64) void {
         for (self.links) |*link| {
@@ -416,6 +421,9 @@ pub const PeerLinks = struct {
         link.state = .ready;
         link.failure_count = 0;
         link.retry_at = 0;
+        // QUIC stream IDs are scoped to one connection. Carrying the previous
+        // IDs into a replacement can exhaust its initial stream credit.
+        link.next_stream_id = 0;
         // 世代前进：此前开的会话流属于上一条连接，在这条连接上并不存在。
         link.epoch +%= 1;
         std.log.info("[PEER] link to node {} is ready", .{link.node_id});
@@ -579,4 +587,134 @@ test "the link table refuses new peers instead of evicting a live one" {
     // 表现成周期性的投递失败——比明确拒绝难查得多。
     try std.testing.expect(links.linkFor(13) == null);
     try std.testing.expectEqual(@as(u16, 11), first.node_id);
+}
+
+test "idle peer writes and stream resets reach the receiver without a sender tick" {
+    const t = std.testing;
+    const Probe = struct {
+        bytes: [128]u8 = undefined,
+        len: usize = 0,
+        sid: u64 = 0,
+        fin: bool = false,
+        reset: ?u64 = null,
+        closed: bool = false,
+
+        fn onClose(ud: ?*anyopaque, _: *QUICConnection, _: quic.c.CallbackEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.closed = true;
+        }
+
+        fn receive(ud: ?*anyopaque, _: *QUICConnection, sid: u64, data: []const u8, fin: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.sid = sid;
+            @memcpy(self.bytes[self.len..][0..data.len], data);
+            self.len += data.len;
+            self.fin = fin;
+        }
+
+        fn onControl(ud: ?*anyopaque, _: *QUICConnection, sid: u64, event: quic.c.CallbackEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            if (event == .stream_reset) self.reset = sid;
+        }
+
+        fn expect(self: *@This(), receiver: *xev.Loop, sid: u64, data: []const u8, fin: bool) !void {
+            for (0..200) |_| {
+                try receiver.run(.no_wait);
+                if (self.len >= data.len and self.fin == fin) break;
+                try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+            }
+            try t.expectEqualSlices(u8, data, self.bytes[0..self.len]);
+            try t.expectEqual(sid, self.sid);
+            try t.expectEqual(fin, self.fin);
+            self.* = .{};
+        }
+    };
+
+    var sender = try xev.Loop.init(.{});
+    defer sender.deinit();
+    var receiver = try xev.Loop.init(.{});
+    defer receiver.deinit();
+    var coordinator = try control.Coordinator.init(t.io, t.allocator, .{
+        .node_id = 1,
+        .advertise_address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 0),
+        .forward_address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 0),
+        .worker_count = 1,
+        .handoff_queue_capacity = 4,
+    });
+    defer coordinator.deinit();
+
+    // The core integration script supplies a test CA and a dual-use leaf.
+    // Standalone Zig tests use the repository's server-only localhost leaf.
+    const ca = t.environ.getPosix("LYUNE_PEER_TEST_CA");
+    const config = QUICConfig{
+        .cert_file = t.environ.getPosix("LYUNE_PEER_TEST_CERT") orelse "server.crt",
+        .key_file = t.environ.getPosix("LYUNE_PEER_TEST_KEY") orelse "server.key",
+        .base = .{ .root_cert_file = ca orelse "server.crt" },
+        .bind_address = .{ 127, 0, 0, 1 },
+        .require_client_auth = ca != null,
+    };
+    var server = try reactor.server.ServerDriver.init(t.allocator, config, 1, 0, &receiver, null, &coordinator.packet_router, null);
+    defer server.deinit();
+    var probe = Probe{};
+    server.setCallbacks(&probe, null, Probe.receive, Probe.onClose);
+    server.setStreamControlCallback(Probe.onControl);
+    server.start();
+    const addr = server.io_loop.getLocalAddr();
+    var links = try PeerLinks.init(t.allocator, &sender, &coordinator, config, .{ .peer_port = addr.getPort() });
+    defer links.deinit();
+    const client = try links.acquireClient();
+    const link = links.linkFor(2).?;
+    // Reuse a slot that previously exhausted the initial stream credit.
+    link.next_stream_id = 512;
+    link.epoch = 1;
+    const stale = Stream{ .node_id = 2, .epoch = link.epoch, .stream_id = 4 };
+    link.state = .connecting;
+    link.cnx = try client.connectAddress(addr, if (ca != null) peer_server_name else "localhost", null);
+    for (0..2000) |_| {
+        try sender.run(.no_wait);
+        try receiver.run(.no_wait);
+        if (link.state == .ready) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expectEqual(LinkState.ready, link.state);
+    try t.expectEqual(0, link.next_stream_id);
+    // Drain handshake traffic. From here only the receiving loop will run.
+    for (0..20) |_| {
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+        try sender.run(.no_wait);
+        try receiver.run(.no_wait);
+    }
+    var buf: [64]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const single = try encoder.encodeOpen(.peer, .{}, .none, protocol.frame.Flags.last(), "single");
+    try t.expect(links.send(2, 0, single));
+    try probe.expect(&receiver, 0, single, true);
+    const open = try encoder.encodeOpen(.peer, .{}, .none, .{}, "first");
+    const session = links.beginSession(2, 0, open) orelse return error.ExpectedPeerSession;
+    try probe.expect(&receiver, 4, open, false);
+    try t.expect(!links.sendOn(stale, "stale", true));
+    links.resetSession(stale);
+    const tail = try encoder.encodeData(protocol.frame.Flags.last(), "last");
+    try t.expect(links.sendOn(session, tail, true));
+    try probe.expect(&receiver, 4, tail, true);
+    const head = try encoder.encodeOpen(.peer, .{}, .none, .{}, "reset");
+    const aborted = links.beginSession(2, 0, head) orelse return error.ExpectedPeerSession;
+    try probe.expect(&receiver, 8, head, false);
+    links.resetSession(aborted);
+    for (0..200) |_| {
+        try receiver.run(.no_wait);
+        if (probe.reset != null) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expectEqual(@as(?u64, 8), probe.reset);
+
+    const handle = link.cnx.?;
+    link.cnx = null;
+    client.closeConnection(handle);
+    for (0..200) |_| {
+        try receiver.run(.no_wait);
+        if (probe.closed) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(probe.closed);
 }

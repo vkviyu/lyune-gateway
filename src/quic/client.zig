@@ -29,8 +29,9 @@ pub const Client = struct {
 
     /// 创建 QUIC 客户端
     pub fn init(allocator: std.mem.Allocator, config: Config.QUICConfig) Error!Client {
-        // 创建回调上下文
+        try quic_c.initTlsProviders();
         const callback_ctx = try allocator.create(CallbackContext);
+        errdefer allocator.destroy(callback_ctx);
         callback_ctx.* = .{
             .allocator = allocator,
             .on_connected = null,
@@ -70,6 +71,7 @@ pub const Client = struct {
             0, // flags
         ) orelse return Error.CreateFailed;
 
+        quic_c.configureClient(quic_ctx, config.base.verify_cert);
         // 设置拥塞控制算法
         quic_c.c.picoquic_set_default_congestion_algorithm(
             quic_ctx,
@@ -128,10 +130,7 @@ pub const Client = struct {
         quic_c.c.picoquic_set_callback(cnx, clientStreamCallback, self.callback_ctx);
 
         // 启动连接
-        const start_rc = quic_c.c.picoquic_start_client_cnx(cnx);
-        if (start_rc != 0) {
-            return Error.ConnectFailed;
-        }
+        try quic_c.startClient(cnx);
 
         self.connection = Connection.fromRaw(cnx);
         return &self.connection.?;
@@ -327,4 +326,11 @@ fn clientLoopCallback(
         => if (ctx.finished) quic_c.c.PICOQUIC_NO_ERROR_TERMINATE_PACKET_LOOP else 0,
         else => 0,
     };
+}
+
+test "failed client TLS context creation releases callback storage" {
+    try std.testing.expectError(error.CreateFailed, Client.init(std.testing.allocator, .{
+        .cert_file = "missing-lyune-test-certificate.pem",
+        .key_file = "missing-lyune-test-key.pem",
+    }));
 }

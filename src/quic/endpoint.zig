@@ -75,6 +75,7 @@ pub const Endpoint = struct {
         node_id: u16,
     ) Error!Self {
         if (node_id == 0) return Error.InvalidNodeId;
+        try quic_c.initTlsProviders();
 
         // 使用传入的回调上下文，或者创建新的
         const callback_ctx = callback_ctx_opt orelse blk: {

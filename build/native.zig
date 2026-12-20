@@ -2,6 +2,7 @@
 //! client library. c-ares and the server-side WSS shim stay gateway-only.
 const std = @import("std");
 const sources = @import("sources.zig");
+const OpenSSL = @import("openssl.zig");
 const macos = @import("macos.zig");
 const Compile = std.Build.Step.Compile;
 const Native = @This();
@@ -9,16 +10,13 @@ const Native = @This();
 target: std.Build.ResolvedTarget,
 optimize: std.builtin.OptimizeMode,
 xev: *std.Build.Module,
-tls: *Compile,
-tls_headers: std.Build.LazyPath,
+tls: OpenSSL,
 quic: *Compile,
-libc: ?std.Build.LazyPath,
 
 pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Native {
     const options = .{ .target = target, .optimize = optimize };
     const xev = b.dependency("libxev", options).module("xev");
-    const tls_dep = b.dependency("boringssl", options);
-    const tls = tls_dep.artifact("boringssl");
+    const tls = OpenSSL.init(b, target);
     const quic = b.addLibrary(.{
         .name = "picoquic",
         .linkage = .static,
@@ -28,17 +26,12 @@ pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
             .link_libc = true,
         }),
     });
-    const libc = macos.libcFile(b, target);
-    if (libc) |file| {
-        tls.setLibCFile(file);
-        quic.setLibCFile(file);
-    }
     const module = quic.root_module;
     inline for (.{ sources.picoquic_sources, sources.picotls_sources, sources.picotls_cifra_sources, sources.cifra_sources, sources.micro_ecc_sources }) |files| {
         module.addCSourceFiles(.{ .files = &files, .flags = &sources.c_flags });
     }
     includeQuic(b, module);
-    module.linkLibrary(tls);
+    tls.include(b, module);
     linkPlatform(module, target);
     b.installArtifact(quic);
 
@@ -47,9 +40,7 @@ pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         .optimize = optimize,
         .xev = xev,
         .tls = tls,
-        .tls_headers = tls_dep.path("include"),
         .quic = quic,
-        .libc = libc,
     };
 }
 
@@ -71,36 +62,43 @@ fn root(self: Native, b: *std.Build, source: []const u8) *std.Build.Module {
     });
     module.addImport("xev", self.xev);
     includeQuic(b, module);
-    module.linkLibrary(self.quic);
-    module.linkLibrary(self.tls);
+    module.addCSourceFile(.{
+        .file = b.path("src/quic/tls_init.c"),
+        .flags = &.{ "-std=c11", "-fvisibility=hidden" },
+    });
+    module.link_libc = true;
     return module;
 }
 
-pub fn client(self: Native, b: *std.Build) *Compile {
+pub fn installClient(self: Native, b: *std.Build, step: *std.Build.Step) void {
     const module = self.root(b, "src/client_sdk.zig");
     module.addIncludePath(b.path("src/client"));
-    module.addCSourceFile(.{
-        .file = b.path("src/client/tls_init.c"),
-        .flags = &.{ "-std=c11", "-fvisibility=hidden" },
-    });
-    const lib = b.addLibrary(.{
-        .name = "lyune_client",
-        .linkage = .dynamic,
-        .root_module = module,
-    });
-    if (self.libc) |file| lib.setLibCFile(file);
-    lib.installHeader(b.path("src/client/lyune_client.h"), "lyune_client.h");
-    return lib;
+    step.dependOn(&b.addInstallHeaderFile(b.path("src/client/lyune_client.h"), "lyune_client.h").step);
+    module.pic = true;
+    if (self.target.result.os.tag == .macos) {
+        const core = b.addLibrary(.{ .name = "lyune_client_core", .linkage = .static, .root_module = module });
+        core.bundle_compiler_rt = true;
+        const dylib = macos.linkClient(b, &self.target.result, core, self.quic, self.tls);
+        step.dependOn(&b.addInstallLibFile(dylib, "liblyune_client.dylib").step);
+        return;
+    }
+    module.linkLibrary(self.quic);
+    self.tls.link(b, module);
+    const lib = b.addLibrary(.{ .name = "lyune_client", .linkage = .dynamic, .root_module = module });
+    lib.setVersionScript(b.addWriteFiles().add("client.map", "{ global: lyune_client_*; local: *; };"));
+    step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 }
 
 pub fn gateway(self: Native, b: *std.Build, options: *std.Build.Module) *Compile {
     const module = self.root(b, "src/main.zig");
+    module.linkLibrary(self.quic);
+    self.tls.link(b, module);
     module.addImport("build_options", options);
+    macos.addGatewayFrameworks(b, &self.target.result, module);
     const ares = b.dependency("c_ares", .{});
     for ([_][]const u8{ "include", "src/lib", "src/lib/include" }) |path| {
         module.addIncludePath(ares.path(path));
     }
-    module.addIncludePath(self.tls_headers);
     module.addIncludePath(b.path("src"));
     module.addCSourceFiles(.{
         .root = ares.path("src/lib"),
@@ -111,7 +109,5 @@ pub fn gateway(self: Native, b: *std.Build, options: *std.Build.Module) *Compile
     module.addCSourceFile(.{ .file = b.path("src/io/reuseport.c"), .flags = &.{ "-std=c11", "-D_GNU_SOURCE" } });
     module.addCSourceFile(.{ .file = b.path("src/wss/tls_shim.c"), .flags = &.{"-std=c11"} });
     linkPlatform(module, self.target);
-    const exe = b.addExecutable(.{ .name = "lyune_gateway", .root_module = module });
-    if (self.libc) |file| exe.setLibCFile(file);
-    return exe;
+    return b.addExecutable(.{ .name = "lyune_gateway", .root_module = module });
 }

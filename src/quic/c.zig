@@ -161,6 +161,31 @@ pub fn nullConnectionId() ConnectionId {
 // 辅助函数
 // =============================================================================
 
+extern fn lyune_init_tls_providers() c_int;
+
+/// The pinned picoquic provider table must be fully populated before any
+/// concurrent picoquic_create calls. This runs once per linked library.
+pub fn initTlsProviders() error{CreateFailed}!void {
+    if (lyune_init_tls_providers() != 0) return error.CreateFailed;
+}
+
+/// Apply to outbound contexts only. An mTLS credential must not implicitly
+/// turn a client socket into a listener. Missing roots must not silently
+/// downgrade an explicitly verified connection.
+pub fn configureClient(ctx: QuicCtx, verify_cert: bool) void {
+    c.picoquic_enforce_client_only(ctx, 1);
+    if (verify_cert) c.picoquic_set_client_cert_verification_policy(ctx, 1);
+}
+
+/// Unlike picoquic_create_client_cnx, the split create/start API used for
+/// placement hints leaves the caller responsible for a failed start.
+pub fn startClient(cnx: QuicCnx) error{ConnectFailed}!void {
+    if (c.picoquic_start_client_cnx(cnx) != 0) {
+        c.picoquic_delete_cnx(cnx);
+        return error.ConnectFailed;
+    }
+}
+
 /// 获取当前时间（微秒）
 ///
 /// 获取 picoquic 使用的时间戳（微秒级），用于协议计时。

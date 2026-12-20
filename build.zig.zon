@@ -40,8 +40,9 @@
             .url = "https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz",
             .hash = "N-V-__8AAAUAUgAVRe5mao8k_eFBkYiC5vEyJVplwxl951u_",
         },
-        .boringssl = .{
-            .path = "build/boringssl",
+        .openssl = .{
+            .url = "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+            .hash = "N-V-__8AAEdG1gdiYLwpw9SoF5y7LyNtudeHScp_O0zDRdR6",
         },
     },
     .paths = .{
@@ -50,8 +51,8 @@
         "build/macos.zig",
         "build/native.zig",
         "build/sources.zig",
-        "build/boringssl/build.zig",
-        "build/boringssl/build.zig.zon",
+        "build/openssl.zig",
+        "build/openssl.sh",
         "src",
         // For example...
         //"LICENSE",

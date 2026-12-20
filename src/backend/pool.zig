@@ -204,7 +204,6 @@ pub const BackendPool = struct {
         errdefer self.allocator.destroy(group);
         group.* = .{ .identity = identity, .client = try AsyncClient.init(self.allocator, config, self.event_loop) };
         const client = &group.client;
-        if (identity.verify_cert) quic.c.c.picoquic_set_client_cert_verification_policy(client.endpoint.getContext(), 1);
         self.clients.appendAssumeCapacity(group);
         client.setCallbacks(self, dispatchConnected, dispatchStreamData, dispatchClose);
         client.setStreamControlCallback(dispatchStreamControl);
@@ -244,13 +243,8 @@ pub const BackendPool = struct {
         self.pending_failures -= 1;
     }
 
-    /// 池里一个待取槽位都没有。
-    ///
-    /// 给 Worker 的 drain 循环当快速判据：空闲时不必遍历注册表逐个 `receive()`。
-    /// 200 条路由 × 每 10ms 一次 tick = 每秒 2 万次无效轮询，而这一次比较就够替掉它们。
-    ///
-    /// 判据是"全部槽位都在空闲链表上"，因此它精确、不是估算：只要有任何一条连接
-    /// 队列里还挂着东西，`free_count` 就一定小于总数。
+    /// 所有副本共用接收池。每轮 I/O 后检查占用槽位和待处理故障数，
+    /// 两者同时为零时，Worker 可以跳过整个 Direct 路由表。
     pub fn idle(self: *const BackendPool) bool {
         return self.receive.used() == 0 and self.pending_failures == 0;
     }

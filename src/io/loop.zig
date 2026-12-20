@@ -16,22 +16,10 @@ const time = foundation.time;
 
 /// 最大数据包大小
 pub const MAX_PACKET_SIZE = 1500;
+const burst_limit = 32;
 
-/// 上层传入的待发送数据包结构（不拥有数据所有权）
-pub const Packet = struct {
-    data: []const u8,
-    dest: net.Address,
-};
-
-/// 内部队列使用的拥有数据所有权的包结构
-const OwnedPacket = struct {
-    data: []u8,
-    dest: net.Address,
-
-    fn deinit(self: *const OwnedPacket, allocator: std.mem.Allocator) void {
-        allocator.free(self.data);
-    }
-};
+const send_queue = @import("send_queue.zig");
+pub const Packet = send_queue.Packet;
 
 pub const RecvCallback = *const fn (
     ctx: *anyopaque,
@@ -52,10 +40,11 @@ pub const IoLoop = struct {
 
     recv_callback: ?RecvCallback = null,
     callback_ctx: ?*anyopaque = null,
-    timer_callback: ?*const fn (ctx: *anyopaque) void = null,
+    drive_callback: ?*const fn (ctx: *anyopaque) void = null,
 
-    // 当前生效的定时间隔
     timer_interval_ms: u64 = 1,
+    timer_deadline_ms: ?i64 = null,
+    in_timer: bool = false,
 
     recv_state: xev.UDP.State = undefined,
     send_state: xev.UDP.State = undefined,
@@ -68,9 +57,7 @@ pub const IoLoop = struct {
 
     recv_buf: [MAX_PACKET_SIZE]u8 = undefined,
 
-    // 使用 Unmanaged 以便手动管理内存
-    send_queue: std.ArrayList(OwnedPacket) = .{ .items = &.{}, .capacity = 0 },
-    is_sending: bool = false,
+    pending: send_queue.Queue = .{},
 
     pub const Error = error{
         SocketCreateFailed,
@@ -119,14 +106,10 @@ pub const IoLoop = struct {
         // 并触发回调。这些回调会访问正在析构的 Driver，因此先摘除回调，
         // 让它们退化为 no-op。
         self.recv_callback = null;
-        self.timer_callback = null;
+        self.drive_callback = null;
         self.callback_ctx = null;
 
-        for (self.send_queue.items) |pkt| {
-            pkt.deinit(self.allocator);
-        }
-        self.send_queue.deinit(self.allocator);
-
+        self.pending.deinit(self.allocator);
         self.timer.deinit();
         closeUdp(self.udp);
     }
@@ -135,87 +118,57 @@ pub const IoLoop = struct {
         return self.local_addr;
     }
 
-    pub fn onRecv(self: *Self, ctx: *anyopaque, callback: RecvCallback) void {
+    /// Deliver each received datagram separately. Drive the protocol once at
+    /// the end of a bounded receive burst or when its timer fires.
+    pub fn setCallbacks(self: *Self, ctx: *anyopaque, recv: RecvCallback, drive: *const fn (*anyopaque) void, interval_ms: u64) void {
         self.callback_ctx = ctx;
-        self.recv_callback = callback;
-    }
-
-    pub fn onTimer(self: *Self, callback: *const fn (ctx: *anyopaque) void, interval_ms: u64) void {
-        self.timer_callback = callback;
+        self.recv_callback = recv;
+        self.drive_callback = drive;
         self.timer_interval_ms = interval_ms;
     }
 
     pub fn updateTimer(self: *Self, interval_ms: u64) void {
-        // 总是更新记录值；timer callback 续期时使用它。
         self.timer_interval_ms = interval_ms;
-
-        // QUIC 的下次唤醒会因应用写入从“空闲 10 秒后”骤然变成“现在”。只改记录值
-        // 而保留旧 active timer，会让 ACK、后续发送和响应处理平白卡到旧 deadline。
-        // libxev 的 reset 正是为此设计：它安全取消旧 timer 并用同一 completion 重排。
-        if (self.timer_completion.state() == .active) {
-            self.timer.reset(
-                self.loop,
-                &self.timer_completion,
-                &self.cancel_completion,
-                interval_ms,
-                Self,
-                self,
-                timerCallback,
-            );
-            return;
-        }
-
-        self.scheduleTimer(interval_ms);
+        // Only the callback tail can rearm a fired timer. In particular a
+        // nested flush may ask for a different wakeup during that callback.
+        if (!self.running or self.in_timer) return;
+        self.armTimer();
     }
 
-    // 只有 Linux 下才需要这个回调函数
-    // 使用条件编译包裹，防止在 macOS 上出现 "unused function" 编译错误
-    const cancelCallback = if (builtin.os.tag == .linux) struct {
-        fn cb(
-            ud: ?*void,
-            l: *xev.Loop,
-            c: *xev.Completion,
-            r: xev.CancelError!void,
-        ) xev.CallbackAction {
-            _ = ud;
-            _ = l;
-            _ = c;
-            // 忽略取消结果
-            _ = r catch {};
-            return .disarm;
+    fn armTimer(self: *Self) void {
+        const delay = self.timer_interval_ms;
+        const deadline = self.loop.now() +| (std.math.cast(i64, delay) orelse std.math.maxInt(i64));
+        if (self.timer_deadline_ms) |armed| {
+            // Keep an earlier wakeup. Moving it back on every packet starves
+            // paced connections and needlessly queues cancellation requests.
+            if (armed <= deadline) return;
+            self.timer.reset(self.loop, &self.timer_completion, &self.cancel_completion, delay, Self, self, timerCallback);
+        } else {
+            self.timer.run(self.loop, &self.timer_completion, delay, Self, self, timerCallback);
         }
-    }.cb else undefined;
+        self.timer_deadline_ms = deadline;
+    }
 
     pub fn send(self: *Self, data: []const u8, dest: net.Address) !void {
         const pkt = Packet{ .data = data, .dest = dest };
         try self.sendBatch(&.{pkt});
     }
 
-    pub fn sendBatch(self: *Self, packets: []const Packet) !void {
-        if (packets.len == 0) return;
-        if (self.is_sending or self.send_queue.items.len > 0) {
-            try self.enqueuePackets(packets);
-            if (!self.is_sending) self.flushSendQueue();
-            return;
-        }
-        var sent_count: usize = 0;
-        if (builtin.os.tag == .linux) {
-            sent_count = self.trySendBatchLinux(packets);
-        } else {
-            sent_count = self.trySendBatchFallback(packets);
-        }
-        if (sent_count < packets.len) {
-            const remaining = packets[sent_count..];
-            try self.enqueuePackets(remaining);
-            self.flushSendQueue();
-        }
+    pub fn hasPendingSends(self: *const Self) bool {
+        return self.pending.front() != null;
     }
 
-    fn enqueuePackets(self: *Self, packets: []const Packet) !void {
-        try self.send_queue.ensureTotalCapacity(self.allocator, self.send_queue.items.len + packets.len);
-        for (packets) |pkt| {
-            const data_copy = try self.allocator.dupe(u8, pkt.data);
-            self.send_queue.appendAssumeCapacity(.{ .data = data_copy, .dest = pkt.dest });
+    pub fn sendBatch(self: *Self, packets: []const Packet) !void {
+        if (packets.len == 0) return;
+        if (self.hasPendingSends()) return self.pending.append(self.allocator, packets);
+
+        const sent = if (builtin.os.tag == .linux)
+            self.trySendBatchLinux(packets)
+        else
+            self.trySendBatchFallback(packets);
+        if (sent < packets.len) {
+            try self.pending.append(self.allocator, packets[sent..]);
+            self.writeFront();
         }
     }
 
@@ -235,12 +188,8 @@ pub const IoLoop = struct {
                 iovecs[i] = .{ .base = @constCast(pkt.data.ptr), .len = pkt.data.len };
                 msgs[i] = .{ .hdr = .{ .name = @ptrCast(&sockaddrs[i]), .namelen = addr_len, .iov = @ptrCast(&iovecs[i]), .iovlen = 1, .control = null, .controllen = 0, .flags = 0 }, .len = 0 };
             }
-            const rc = linux.sendmmsg(self.udp.fd, &msgs, @intCast(batch_size), 0);
-            if (rc > std.math.maxInt(usize) - 4096) {
-                const errno = std.posix.errno(rc);
-                if (errno == .AGAIN) return total_sent;
-                return total_sent;
-            }
+            const rc = linux.sendmmsg(self.udp.fd, &msgs, @intCast(batch_size), linux.MSG.DONTWAIT);
+            if (linux.errno(rc) != .SUCCESS) break;
             const n = @as(usize, @intCast(rc));
             total_sent += n;
             if (n < batch_size) return total_sent;
@@ -256,24 +205,19 @@ pub const IoLoop = struct {
                 self.udp.fd,
                 pkt.data.ptr,
                 pkt.data.len,
-                0,
+                std.c.MSG.DONTWAIT,
                 @ptrCast(&dest_storage),
                 net.sockAddrLen(pkt.dest),
             );
-            if (rc < 0) {
-                const errno = std.c._errno().*;
-                if (errno == @intFromEnum(std.c.E.AGAIN)) return total_sent;
-                return total_sent;
-            }
+            if (rc < 0) break;
             total_sent += 1;
         }
         return total_sent;
     }
 
-    fn flushSendQueue(self: *Self) void {
-        if (self.is_sending or self.send_queue.items.len == 0) return;
-        self.is_sending = true;
-        const pkt = self.send_queue.items[0];
+    // A nonempty queue always has exactly one outstanding write.
+    fn writeFront(self: *Self) void {
+        const pkt = self.pending.front().?;
         self.udp.write(self.loop, &self.send_completion, &self.send_state, pkt.dest, .{ .slice = pkt.data }, Self, self, sendQueueCallback);
     }
 
@@ -284,17 +228,17 @@ pub const IoLoop = struct {
         _ = udp;
         _ = buf;
         const self = ud.?;
-        if (self.send_queue.items.len > 0) {
-            const pkt = self.send_queue.orderedRemove(0);
-            pkt.deinit(self.allocator);
-        }
-        if (r) |_| {} else |err| {
-            // 将 std.log.warn 替换为 err_handler.reportError
-            // 这会将 err 作为 context.raw_error 传递，通常会被 ErrorHandler 打印出来
+        self.pending.complete(self.allocator);
+        _ = r catch |err| {
             err_handler.reportError(.transport, "Async UDP send failed", err);
+        };
+        if (!self.running) return .disarm;
+        if (self.hasPendingSends()) {
+            self.writeFront();
+        } else if (self.drive_callback) |drive| {
+            // Resume preparing packets as soon as the socket is writable.
+            if (self.callback_ctx) |ctx| drive(ctx);
         }
-        self.is_sending = false;
-        if (self.send_queue.items.len > 0) self.flushSendQueue();
         return .disarm;
     }
 
@@ -303,7 +247,7 @@ pub const IoLoop = struct {
         self.running = true;
 
         self.startRecv();
-        self.scheduleTimer(self.timer_interval_ms);
+        self.armTimer();
 
         // 将 std.log.info 替换为 err_handler.report
         // 构造消息字符串
@@ -346,8 +290,6 @@ pub const IoLoop = struct {
         buf: xev.ReadBuffer,
         r: xev.ReadError!usize,
     ) xev.CallbackAction {
-        _ = loop;
-        _ = c;
         _ = s;
         _ = udp;
         _ = buf;
@@ -358,22 +300,42 @@ pub const IoLoop = struct {
             if (e != error.WouldBlock and e != error.OperationCanceled and e != error.EOF) {
                 err_handler.reportError(.transport, "UDP recv error", e);
             }
-            return if (self.running) .rearm else .disarm;
+            return foundation.readiness.repeat(loop, c, self.running);
         };
 
-        if (len > 0) {
-            if (self.recv_callback) |cb| {
-                if (self.callback_ctx) |ctx| {
-                    cb(ctx, self.recv_buf[0..len], addr);
-                }
-            }
+        const ctx = self.callback_ctx orelse return .disarm;
+        const receive = self.recv_callback orelse return .disarm;
+        if (len > 0) receive(ctx, self.recv_buf[0..len], addr);
+        self.receiveAvailable(ctx, receive);
+        if (self.running) {
+            if (self.drive_callback) |drive| drive(ctx);
         }
-
-        return if (self.running) .rearm else .disarm;
+        return foundation.readiness.repeat(loop, c, self.running);
     }
 
-    fn scheduleTimer(self: *Self, delay_ms: u64) void {
-        self.timer.run(self.loop, &self.timer_completion, delay_ms, Self, self, timerCallback);
+    /// xev's read has completed and will only rearm on return. Consume packets
+    /// already in the socket without waiting for more, so a game tick can be
+    /// packed into fewer QUIC packets without delaying a lone request.
+    fn receiveAvailable(self: *Self, ctx: *anyopaque, receive: RecvCallback) void {
+        for (1..burst_limit) |_| {
+            if (!self.running) return;
+            var storage: std.posix.sockaddr.storage = undefined;
+            var addr_len: std.posix.socklen_t = @sizeOf(@TypeOf(storage));
+            const n = std.c.recvfrom(self.udp.fd, &self.recv_buf, self.recv_buf.len, std.c.MSG.DONTWAIT, @ptrCast(&storage), &addr_len);
+            if (n < 0) {
+                switch (std.c.errno(n)) {
+                    .INTR => continue,
+                    .AGAIN => return,
+                    else => {
+                        err_handler.reportError(.transport, "UDP receive burst failed", error.ReceiveFailed);
+                        return;
+                    },
+                }
+            }
+            if (n == 0) continue;
+            const from = net.fromSockAddrStorage(&storage) catch continue;
+            receive(ctx, self.recv_buf[0..@intCast(n)], from);
+        }
     }
 
     fn timerCallback(
@@ -386,23 +348,114 @@ pub const IoLoop = struct {
         _ = completion;
 
         const self = ud orelse return .disarm;
+        self.timer_deadline_ms = null;
         if (!self.running) return .disarm;
+        result catch return .disarm;
 
-        _ = result catch {};
-
-        if (self.timer_callback) |cb| {
-            if (self.callback_ctx) |ctx| {
-                cb(ctx);
-            }
+        self.in_timer = true;
+        if (self.drive_callback) |cb| {
+            if (self.callback_ctx) |ctx| cb(ctx);
         }
-
-        // cb(ctx) 内部会通过 processQuicEvents → updateTimer → scheduleTimer 重新注册 timer
-        // 只有当回调没有重新调度时（completion 仍为 .dead），才需要手动重新调度
-        // 避免同一个 timer_completion 被双重推入 submissions 队列
-        if (self.timer_completion.state() != .active) {
-            self.scheduleTimer(self.timer_interval_ms);
-        }
-
+        self.in_timer = false;
+        if (self.running) self.armTimer();
         return .disarm;
     }
 };
+
+test "a UDP burst drives bounded batches without pushing back the current deadline" {
+    const Probe = struct {
+        received: usize = 0,
+        drives: usize = 0,
+        previous: usize = 0,
+        ordered: bool = true,
+        largest: usize = 0,
+
+        fn receive(ud: *anyopaque, data: []const u8, _: net.Address) void {
+            const state: *@This() = @ptrCast(@alignCast(ud));
+            if (data.len != 1 or data[0] != state.received) state.ordered = false;
+            state.received += 1;
+        }
+
+        fn drive(ud: *anyopaque) void {
+            const state: *@This() = @ptrCast(@alignCast(ud));
+            state.drives += 1;
+            state.largest = @max(state.largest, state.received - state.previous);
+            state.previous = state.received;
+        }
+    };
+
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var io_loop = try IoLoop.init(std.testing.allocator, .{ 127, 0, 0, 1 }, 0, &loop, null);
+    defer io_loop.deinit();
+    var probe = Probe{};
+    io_loop.setCallbacks(&probe, Probe.receive, Probe.drive, 10_000);
+    io_loop.updateTimer(8_000);
+    try std.testing.expect(io_loop.timer_deadline_ms == null);
+    io_loop.start();
+    const deadline = io_loop.timer_deadline_ms.?;
+    io_loop.updateTimer(10_000);
+    try std.testing.expectEqual(deadline, io_loop.timer_deadline_ms.?);
+
+    // All datagrams are already waiting when the read is submitted. The
+    // second batch must remain observable even without a new sender.
+    const count = burst_limit + 1;
+    for (0..count) |i| try io_loop.send(&.{@intCast(i)}, io_loop.getLocalAddr());
+    for (0..512) |_| {
+        try loop.run(.no_wait);
+        if (probe.received == count) break;
+    }
+    try std.testing.expectEqual(count, probe.received);
+    try std.testing.expect(probe.ordered);
+    try std.testing.expect(probe.drives >= 2);
+    try std.testing.expect(probe.largest > 1 and probe.largest <= burst_limit);
+    io_loop.updateTimer(100);
+    try std.testing.expect(io_loop.timer_deadline_ms.? < deadline);
+}
+
+test "async UDP writes own the tail, preserve order and resume the pump once" {
+    const t = std.testing;
+    const Probe = struct {
+        drives: usize = 0,
+        fn receive(_: *anyopaque, _: []const u8, _: net.Address) void {}
+        fn drive(ud: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ud));
+            self.drives += 1;
+        }
+    };
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var sender = try IoLoop.init(t.allocator, .{ 127, 0, 0, 1 }, 0, &loop, null);
+    defer sender.deinit();
+    var sink = try IoLoop.init(t.allocator, .{ 127, 0, 0, 1 }, 0, &loop, null);
+    defer sink.deinit();
+    var probe: Probe = .{};
+    sender.setCallbacks(&probe, Probe.receive, Probe.drive, 10_000);
+    sender.start();
+
+    // Enter the same state as a short kernel send without trying to fill a
+    // platform-dependent socket buffer. Later packets must not bypass it.
+    const dest = sink.getLocalAddr();
+    try sender.pending.append(t.allocator, &.{.{ .data = "a", .dest = dest }});
+    sender.writeFront();
+    var tail = [_]u8{ 'b', 'c' };
+    try sender.sendBatch(&.{
+        .{ .data = tail[0..1], .dest = dest },
+        .{ .data = tail[1..], .dest = dest },
+    });
+    @memset(&tail, 'x');
+    try t.expectEqual(3, sender.pending.stats().pending);
+    for (0..200) |_| {
+        try loop.run(.no_wait);
+        if (!sender.hasPendingSends()) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(!sender.hasPendingSends());
+    try t.expectEqual(1, probe.drives);
+    for ("abc") |expected| {
+        var data: [8]u8 = undefined;
+        const n = std.c.recvfrom(sink.udp.fd, &data, data.len, std.c.MSG.DONTWAIT, null, null);
+        try t.expectEqual(1, n);
+        try t.expectEqual(expected, data[0]);
+    }
+}

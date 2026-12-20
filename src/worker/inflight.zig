@@ -143,7 +143,7 @@ pub const Tables = struct {
     /// "整个 realm 谁都登录不上"。
     auth_quota: foundation.quota.Quota,
     /// 当前已知的最早过期时刻。它可能因为条目被刷新或提前删除而偏早，但绝不偏晚：
-    /// 到点扫描后重新计算即可。这样既不会每个 backend poll 都扫全表，也不会因固定
+    /// 到点扫描后重新计算即可。这样既不会每轮维护 都扫全表，也不会因固定
     /// 扫描相位把 60 秒超时放大到接近 120 秒。
     next_expiry_at: ?u64 = null,
 

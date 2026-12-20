@@ -81,7 +81,7 @@ Worker 0   Worker 1  ... Worker N  Worker 0 Worker 1 ... Worker N
 ```text
 Raw QUIC
   IoLoop → ServerDriver.handleUdpRecv → routeInbound
-    → handleOwnedPacket → Endpoint → picoquic
+    → Endpoint.handleIncomingPacket → picoquic
     → bindings.handleNewConnection / handleStreamData / handleConnectionClose
     → DataPlane / ingress
 
@@ -93,7 +93,11 @@ WSS
 
 两种传输共用 `DataPlane.acceptClientSession`、认证、路由、回程和生命周期。业务层使用带代次的 `SessionHandle` 找到会话，调用 `TransportSession` 回写。具体的 QUIC 回调键和 WSS 连接对象只在适配层解释。
 
-原始包先按 CID 判断归属，再进入本地 picoquic。`ServerDriver.processQuicEvents` 驱动待发包和协议定时器。后端回程发生在独立的回调中，`responses.poll` 完成后由 Worker 显式调用 `flushApplicationWrites`，避免客户端等待下一轮 QUIC 定时器。
+原始包先按 CID 判断归属，再进入本地 picoquic。[IoLoop](../src/io/loop.zig) 每次最多读取 32 个已到达的数据报，单包到达时立即处理。前后端共用 [Packet Pump](../src/reactor/packet_pump.zig)，只要其他连接仍就绪，短批次或空唤醒都不会截断这一轮发送。每次驱动预算为 64 个分段，空唤醒也计一次，已取出的最后一批完整发出。L4 回程隧道按单个 UDP 数据报转发。
+
+套接字阻塞时由 [发送队列](../src/io/send_queue.zig) 持有尚未发出的字节。每个套接字最多排队 1,024 个数据报，保持 FIFO 和一个在途写操作。队列非空时停止向 picoquic 取新批次，排空后立即恢复。独立转发请求超出剩余容量时整批返回错误。客户端 UDP 队列的当前深度、峰值与超额拒绝数进入每分钟的 Worker 指标。
+
+Worker 在每轮 I/O 回调结束后处理已就绪的后端事件，再检查到期交换与客户端待发包。维护定时器的频率与正常应答延迟解耦。详见[后端回程](execution_flow.md#6-后端回程)。
 
 ### 3.3 Connection ID 线程路由
 
@@ -342,4 +346,4 @@ main -> app (composition root)
 - 在线状态按连接发布。多设备汇总和群权限由业务端维护。
 - `node validation/check-architecture.mjs` 核对公共入口、导入方向和循环引用。模块所有权见 [目录设计](directory_design.md)。
 
-逐行审计仍在进行。重点包括 UDP 发送上界、跨两段连接的背压、故障隔离、并发成员快照和热加载失败时的状态。已处理问题和回归证据见 [源码逐行审计](code_audit.md)。
+逐行审计仍在进行。重点包括跨两段连接的背压、故障隔离、并发成员快照和热加载失败时的状态。已处理问题和回归证据见 [源码逐行审计](code_audit.md)。

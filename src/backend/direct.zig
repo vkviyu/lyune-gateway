@@ -145,7 +145,7 @@ pub const DirectTransport = struct {
 
         if (handle) |value| {
             const conn = self.connById(Handle.decode(value).connection) orelse return TransportError.Closed;
-            if (!conn.isReady()) return TransportError.ConnectionFailed;
+            if (!conn.readyForWrite()) return TransportError.ConnectionFailed;
             return conn.sendOn(value, data, is_fin) catch |err| {
                 // 已存在流上的 SendFailed/Closed 可以只表示该流已被 RESET、STOP 或
                 // deadline discard；共享 QUIC 连接仍然健康。只有 sendOn 明确观察到
@@ -163,7 +163,7 @@ pub const DirectTransport = struct {
         while (offset < count) : (offset += 1) {
             const index = (self.next_conn + offset) % count;
             const conn = self.conns.items[index];
-            if (!conn.isReady()) continue;
+            if (!conn.readyForWrite()) continue;
             const new_handle = conn.sendOn(null, data, is_fin) catch |err| {
                 last_error = err;
                 conn.failConnection(err);

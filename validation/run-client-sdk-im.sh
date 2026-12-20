@@ -6,13 +6,26 @@ cd "$root"
 work=$(mktemp -d "${TMPDIR:-/tmp}/lyune-sdk-im.XXXXXX")
 pids=()
 cleanup() {
-  for pid in "${pids[@]:-}"; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true; done
-  wait || true
-  if [[ "$1" != 0 ]]; then
+  local result=$1 pid
+  trap - EXIT INT TERM
+  # Processes start in dependency order. Wait for gateway drain while
+  # the Reactors can still receive final session_offline notifications.
+  for ((i=${#pids[@]}-1; i>=0; i--)); do
+    pid=${pids[i]}
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || true
+  done
+  for log in "$work/gateway.log" "$work/named.log"; do
+    if [[ -f "$log" ]] && grep -F -e 'invalid state in submission queue' -e '[LIFECYCLE] cannot send event' "$log" >&2; then
+      result=1
+    fi
+  done
+  if (( result != 0 )); then
     echo "Test files and logs: $work" >&2
   else
     rm -rf "$work"
   fi
+  exit "$result"
 }
 trap 'cleanup $?' EXIT
 trap 'exit 130' INT
@@ -42,28 +55,7 @@ for spec in "-iUDP:$SDK_RAW_PORT" "-iTCP:$wss_port" "-iUDP:$backend_port" "-iUDP
   if lsof -nP "$spec"; then echo "Test port already in use: $spec" >&2; exit 1; fi
 done
 
-# An ECDSA trust anchor and separate localhost leaf exercise both chain and hostname checks.
-openssl ecparam -name prime256v1 -genkey -noout -out "$work/ca.key"
-cat > "$work/ca.cnf" <<'CONF'
-[req]
-distinguished_name = dn
-[dn]
-[ca]
-basicConstraints = critical,CA:true
-keyUsage = critical,keyCertSign,cRLSign
-CONF
-openssl req -new -x509 -sha256 -days 2 -key "$work/ca.key" -subj '/CN=Lyune SDK validation' \
-  -config "$work/ca.cnf" -extensions ca -out "$SDK_CA"
-openssl ecparam -name prime256v1 -genkey -noout -out "$work/leaf.key"
-openssl req -new -key "$work/leaf.key" -subj '/CN=localhost' -out "$work/leaf.csr"
-cat > "$work/leaf.cnf" <<'CONF'
-basicConstraints = critical,CA:false
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost,DNS:b.test,DNS:alias.test,DNS:guest.test,DNS:unknown.test,IP:127.0.0.1
-CONF
-openssl x509 -req -sha256 -days 2 -in "$work/leaf.csr" -CA "$SDK_CA" -CAkey "$work/ca.key" \
-  -set_serial 2 -extfile "$work/leaf.cnf" -out "$work/leaf.pem"
+./validation/test-certs.sh "$work" sdk
 
 node - "$work" "$wss_port" "$backend_port" "$second_port" <<'JS'
 const fs = require('node:fs')

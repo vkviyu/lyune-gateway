@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdlib.h>
 
@@ -121,6 +122,9 @@ static long lyune_tls_classify(SSL *ssl, int result) {
 
 int lyune_tls_handshake(lyune_tls_connection *connection) {
     if (connection == NULL) return LYUNE_TLS_IO_FAILED;
+    /* SSL_get_error inspects the thread's error queue. Many connections,
+     * including QUIC, share this worker thread. */
+    ERR_clear_error();
     int result = SSL_do_handshake(connection->ssl);
     return result == 1 ? 1 : (int)lyune_tls_classify(connection->ssl, result);
 }
@@ -134,6 +138,7 @@ long lyune_tls_read_plain(lyune_tls_connection *connection, unsigned char *out,
                           size_t len) {
     if (connection == NULL || out == NULL || len == 0) return 0;
     if (len > INT_MAX) len = INT_MAX;
+    ERR_clear_error();
     int result = SSL_read(connection->ssl, out, (int)len);
     return result > 0 ? result : lyune_tls_classify(connection->ssl, result);
 }
@@ -142,6 +147,7 @@ long lyune_tls_write_plain(lyune_tls_connection *connection,
                            const unsigned char *bytes, size_t len) {
     if (connection == NULL || bytes == NULL || len == 0) return 0;
     if (len > INT_MAX) len = INT_MAX;
+    ERR_clear_error();
     int result = SSL_write(connection->ssl, bytes, (int)len);
     return result > 0 ? result : lyune_tls_classify(connection->ssl, result);
 }

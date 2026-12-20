@@ -10,7 +10,7 @@
 
 - 撤回 0.17 的语法、标准库与构建 API 改动，保留原有 `@cImport` 绑定方式；
 - libxev 恢复固定提交 `9ce8e8e6ff89e583258a7f8e7adeeeaeae8611bf`，不采用上述 PR 适配；移除本次新增的 `translate-c` 依赖；
-- `.zigversion` 修正为 `0.16.0`，与根包、BoringSSL 构建包装和文档一致；不恢复此前过时的 `0.15.2` 标记；
+- `.zigversion` 修正为 `0.16.0`，与当时的根包、BoringSSL 构建包装和文档一致（当前网关已迁移至 OpenSSL）；不恢复此前过时的 `0.15.2` 标记；
 - 保留迁移前已获准的 realm 全编号配额修复、`gateway_ctx` 清理及相关回归；
 - 不创建 tag 或 release，也不启动远程 Linux 验证。
 

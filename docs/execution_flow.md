@@ -12,7 +12,9 @@ main → app.serve → app.bootstrap.run
   └── runSingleWorker → GatewayWorker.run
         ├── Raw QUIC → ServerDriver → bindings.handleNewConnection
         ├── WSS → Listener → Connection → session.Handler
-        └── backendPollCallback → maintenance.tick / responses.poll
+        ├── maintenanceCallback → maintenance.tick / shutdown / leases
+        └── loop.run(.once) 返回 → responses.drainReady → 按需过期回收
+                                → server_driver.flushApplicationWrites
 
 bindings → DataPlane.acceptClientSession → ConnectionManager
          → ingress.handleSessionData → dispatchFrame
@@ -117,7 +119,7 @@ UDP packet
 
 ```text
 TCP accept
- -> BoringSSL handshake / SNI
+ -> OpenSSL handshake / SNI
  -> HTTP WebSocket Upgrade / Origin + Host-SNI validation
  -> wss.transport creates TransportSession
  -> session.Handler.accept -> bindings.acceptTransportSession
@@ -178,10 +180,12 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 
 ## 6. 后端回程
 
+[Replica.readyForWrite](../src/backend/replica.zig) 在发起写入前检查该连接的 QUIC 唤醒时间。长时间暂停后，第一条客户端请求可能早于后端的定时器回调。此时先驱动到期事件，再读取连接状态。新请求分配流之前可以选择另一条已就绪的链路。原有流始终绑定自己的副本和代次，网关不会自动重发已递交的业务数据。
+
 每个 Worker 的 `BackendPool` 按 TLS 身份、ALPN、超时和拥塞算法复用 `AsyncClient`，每组拥有独立 picoquic context/socket。所有组共用一份有界接收槽位 arena。每个 DirectTransport 仍拥有自己的 endpoint 连接状态与队列，
 不会共享 RouteId 语义。
 
-`BackendPool` 按 QUIC 连接索引转给 `Replica`，回调数据先放入该副本的有界队列。`GatewayWorker.backendPollCallback` 调用 [responses.poll](../src/worker/responses.zig)。遍历开始时固定路由数，每次按值取得当前条目。处理事件时按需注册的路由从下一轮开始可见。
+`BackendPool` 按 QUIC 连接索引转给 `Replica`，回调数据先放入该副本的有界队列。Worker 阻塞等待 libxev 完成一次 I/O 处理，退出协议栈回调后立刻调用 [responses.drainReady](../src/worker/responses.zig)。Direct 池既没有占用的接收槽位，也没有待处理故障时，直接跳过路由遍历。遍历开始时固定路由数，每次按值取得当前条目。处理事件时按需注册的路由从下一轮开始可见。
 
 | `responses.drain` 中的判定顺序 | 处理 |
 | --- | --- |
@@ -190,6 +194,8 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 | 数据命中 `Route` | `forwardResponse` 向客户端写回或消费 discard 响应 |
 | 无映射且为后端主动流 | `egress.handlePush` 解析下行目的地 |
 | 其他数据 | 记录孤立响应，不转为推送 |
+
+同轮先消费响应，再处理到期交换。后台应答、跨 Worker 投递、peer 投递和归属调整都可能写入客户端 QUIC。Worker 在重新等待前检查 picoquic 的下次唤醒时间，已就绪时当场驱动发送。WSS 继续由自己的输出队列驱动。
 
 每个借来的 `TransportRecv` 在离开分支时归还一次。副本故障先交付已入队的数据，再按 `failureSelector` 处理该副本、该连接代次的剩余交换。其他副本不受影响。
 
@@ -221,6 +227,8 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 - **已解密应用消息投递**：发生在 egress。节点内走 `MessageRouter`，节点间走
   QUIC+mTLS peer link。目标 Worker 只做本地索引投递，不再次选址，避免环路。
 
+[PeerLinks](../src/worker/peer_link.zig) 拥有独立的出站 `AsyncClient`。单帧、流式 OPEN/DATA 和 RESET 写入后直接驱动该客户端。新连接的双向流 ID 从 0 重新开始。连接代次用于拒绝旧流句柄的续写与取消。
+
 WSS TCP 连接一旦被 reuseport accept 到某个 Worker 就不能迁移。认证后得到 dest_id 也
 不能反推它的实际 Worker，所以本节点 `.peer` 投递必须查询所有 Worker 的线程私有索引；
 连接只存在于其中一个索引，不会重复命中。
@@ -237,8 +245,9 @@ WSS TCP 连接一旦被 reuseport accept 到某个 Worker 就不能迁移。认�
 
 ## 10. 周期维护与停机
 
-Worker 的统一 timer 负责：WSS handshake 超时和延迟销毁、后端响应收割与重连、inflight
-过期、presence/准入续期、membership 快照刷新、rehome 和指标日志。
+Worker 的 `maintenanceCallback` 负责 WSS 握手超时和延迟销毁、后端重连、presence 与准入续期、
+membership 快照刷新、rehome 和指标日志。它标记本轮需要检查 inflight 过期，待 Worker 消费完
+已到达的响应后再由 `responses.expire` 执行。
 
 停机由信号处理器置原子标志，Worker timer 在所属线程推进：第一个 Worker 让 Coordinator
 广播 left 并进入 draining，所有接入器停止接新连接，存量连接在 deadline 前自然结束；

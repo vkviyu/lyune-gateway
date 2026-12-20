@@ -12,7 +12,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 
 已经实现的主路径包括：
 
-- Zig 0.16.0、picoquic/picotls/BoringSSL、libxev 与 c-ares 的构建集成；
+- Zig 0.16.0、picoquic/picotls/OpenSSL 3.5.10、libxev 与 c-ares 的构建集成；
 - 类型擦除 `TransportSession` 客户端接入边界、保持 `lyune/2` 行为的 Raw QUIC adapter，以及 TLS/TCP 上的 `lyune.v2` WSS adapter；
 - Thread-per-Core Worker、Linux `SO_REUSEPORT` cBPF 分流和有界跨 Worker 交接；
 - ALPN `lyune/2`、OPEN/DATA/CONTROL/DATAGRAM 帧协议，以及 OPEN 上显式的 required/none 响应模式；
@@ -27,7 +27,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
 - SIGHUP 增量热加载（允许新增后端、realm、SNI 别名及路由）和 drain 生命周期。
 
-待处理问题包括端到端主动背压、UDP 发送队列上界、热加载原子性、生产安全配置、指标导出和 Linux 多进程验证。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
+待处理问题包括端到端主动背压、热加载原子性、生产安全配置、指标导出和 Linux 多进程验证。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
 
 ## 架构边界
 
@@ -63,7 +63,7 @@ cluster side paths:
 
 ## 构建与测试
 
-使用 Zig `0.16.0` 和仓库锁定的依赖。从新克隆的仓库开始时，先初始化子模块。
+使用 Zig `0.16.0`、Perl 5 和 Make。构建从 [OpenSSL 正式版](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) 获取由 Zig 内容哈希锁定的源码，使用同一套目标工具链构建静态库，无需安装系统 OpenSSL 开发包。macOS 原生 SDK 还使用 Command Line Tools 的链接器。首次克隆后先初始化子模块。
 
 ```bash
 git submodule update --init --recursive
@@ -80,9 +80,10 @@ zig build -Doptimize=ReleaseSafe
 node validation/check-architecture.mjs
 ./validation/run-core-tests.sh
 ./validation/run-core-tests.sh ReleaseSafe
+./validation/run-game-regression.sh
 ```
 
-Zig 0.16.0 在本机使用 macOS 27 SDK 编译 libc++ 时出现头文件错误。[构建辅助代码](build/macos.zig) 会在检测到该组合且同目录已安装 MacOSX26.sdk 时选用其头文件。显式的 libc、sysroot 或绝对路径 `SDKROOT` 优先。构建不改系统工具链设置。
+[游戏回归](docs/game_regression.md) 在回环地址启动独立网关和 Go 后端。默认 20 人、60 Hz、128 字节，同帧广播和错开发送各测 600 帧。另有单 Worker 和四 Worker 并发认证、离线事件及后端响应延迟检查。请单独运行，避免与编译和其他压测争用 CPU。加 `-observe-clock` 可关联独立进程采样间隔与超期分布。核心和游戏回归需要 `openssl` 命令生成临时测试证书。
 
 在 Mac 上交叉编译 Linux x86_64 musl 目标时，单独指定输出目录保留本机产物。
 
@@ -90,7 +91,7 @@ Zig 0.16.0 在本机使用 macOS 27 SDK 编译 libc++ 时出现头文件错误�
 zig build install client-sdk -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix zig-out/linux-musl
 ```
 
-`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[验证记录](docs/validation.md#组件化重构回归) 区分了交叉构建和 Linux 实机运行的覆盖范围。
+`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[验证记录](docs/validation.md#2026-12-20-quic-调度与-openssl-回归) 包含 ARM64、x86_64 的交叉构建及客户端库导出检查。远程 Linux 实机运行仍待验证。
 
 ## 配置与运行
 

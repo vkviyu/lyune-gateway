@@ -1,0 +1,323 @@
+//go:build game
+
+// Package game exercises the real gateway on loopback. The test backend grants
+// membership using the tokens supplied by the gateway during authentication.
+package game
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/backend"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/client"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
+)
+
+const roomID = 124
+
+type member struct {
+	index  int
+	token  protocol.ConnToken
+	server *backend.Peer
+}
+
+type roomConfig struct {
+	players, workers, maintenanceMS int
+}
+
+type lobby struct {
+	dial    client.DialConfig
+	members chan member
+	offline chan protocol.SessionLifecycle
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ServeConn keeps the gateway's independent connection per route. Retain the
+// peer that actually authenticated each player for the later join_group.
+func (l *lobby) serve(ctx context.Context, conn *quic.Conn) {
+	backend.ServeConn(ctx, conn, func(ctx context.Context, x *backend.Exchange) error {
+		h := x.Open.Header
+		if h.DestKind == protocol.DestService {
+			return x.Respond(x.Open.Body, true)
+		}
+		if h.RouteKey == protocol.ControlSessionOnline || h.RouteKey == protocol.ControlSessionOffline {
+			event, err := protocol.ParseSessionLifecycle(x.Open.Body)
+			if err != nil {
+				return err
+			}
+			if h.RouteKey == protocol.ControlSessionOffline {
+				select {
+				case l.offline <- event:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		if h.RouteKey != protocol.ControlAuthRequest {
+			return fmt.Errorf("unexpected control %x", h.RouteKey)
+		}
+		realm, token, b, err := protocol.ParseAuthContext(x.Open.Body)
+		if err != nil || realm != 0 || len(b) != 2 {
+			return fmt.Errorf("invalid player credentials")
+		}
+		index := int(binary.BigEndian.Uint16(b))
+		if index >= cap(l.members) {
+			return fmt.Errorf("player index %d out of range", index)
+		}
+		select {
+		case l.members <- member{index, token, x.Peer}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		grant, err := protocol.BuildAuthGrant(uint64(index+1), 900, nil)
+		if err != nil {
+			return err
+		}
+		frame, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlAuthSuccess, protocol.ResponseNone, protocol.FlagEOF, grant)
+		if err != nil {
+			return err
+		}
+		return x.WriteFrame(frame)
+	})
+}
+
+func startLobby(t *testing.T, cfg roomConfig) *lobby {
+	t.Helper()
+	bin := os.Getenv("LYUNE_GATEWAY_BIN")
+	if !filepath.IsAbs(bin) {
+		t.Fatal("set LYUNE_GATEWAY_BIN to an absolute path or use validation/run-game-regression.sh")
+	}
+	dir := t.TempDir()
+	crt, key := filepath.Join(dir, "localhost.pem"), filepath.Join(dir, "localhost.key")
+	if out, err := exec.Command("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", key, "-out", crt).CombinedOutput(); err != nil {
+		t.Fatalf("generate certificate: %v: %s", err, out)
+	}
+	pair, err := tls.LoadX509KeyPair(crt, key)
+	check(t, err)
+	roots := x509.NewCertPool()
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	check(t, err)
+	roots.AddCert(leaf)
+	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{protocol.ALPN}, MinVersion: tls.VersionTLS13}, nil)
+	check(t, err)
+	// Keep the backend alive until the last offline event and gateway exit.
+	ctx, cancel := context.WithCancel(context.Background())
+	var servers sync.WaitGroup
+	t.Cleanup(func() { cancel(); _ = listener.Close(); servers.Wait() })
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	check(t, err)
+	defer udp.Close()
+	l := &lobby{members: make(chan member, cfg.players), offline: make(chan protocol.SessionLifecycle, cfg.players), dial: client.DialConfig{Address: udp.LocalAddr().String(), ServerName: "localhost", RootCAs: roots, Timeout: 4 * time.Second}}
+	servers.Go(func() {
+		for {
+			conn, err := listener.Accept(ctx)
+			if err != nil {
+				return
+			}
+			servers.Go(func() { l.serve(ctx, conn) })
+		}
+	})
+	config := fmt.Sprintf(`{
+   "runtime":{"workers":%d,"backend_poll_interval_ms":%d},
+   "listeners":{"tls":{"certificate_file":%q,"private_key_file":%q},
+     "quic":{"host":"127.0.0.1","port":%d,"max_datagram_frame_size":1200}},
+   "backends":{"room":{"transport":"quic","endpoints":[{"host":"127.0.0.1","port":%d}],"tls":{"verify_certificate":false}}},
+   "realms":[{"id":0,"default":true,"auth":"required","routes":[
+     {"group":1,"route_key":0,"backend":"room"},
+     {"group":1,"route_key":1,"backend":"room","handles":["auth"]},
+     {"group":1,"route_key":3,"backend":"room","handles":["lifecycle"]}
+   ]}]
+ }`, cfg.workers, cfg.maintenanceMS, crt, key, udp.LocalAddr().(*net.UDPAddr).Port, listener.Addr().(*net.UDPAddr).Port)
+	path := filepath.Join(dir, "gateway.json")
+	check(t, os.WriteFile(path, []byte(config), 0600))
+	log, err := os.Create(filepath.Join(dir, "gateway.log"))
+	check(t, err)
+	defer log.Close()
+	cmd := exec.Command(bin, "server", "--config", path)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, log, log
+	check(t, udp.Close())
+	check(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("gateway stopped: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Error("gateway did not drain")
+		}
+		if state := cmd.ProcessState; state != nil {
+			t.Logf("gateway_user_cpu=%v gateway_system_cpu=%v", state.UserTime(), state.SystemTime())
+		}
+		output, err := os.ReadFile(log.Name())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for _, line := range strings.Split(string(output), "\n") {
+			if strings.Contains(line, "invalid state in submission queue") || strings.Contains(line, "[LIFECYCLE] cannot send event") || strings.Contains(line, "panic:") {
+				t.Errorf("gateway: %s", line)
+			}
+		}
+		if t.Failed() {
+			t.Logf("gateway accepted %d sessions and emitted %d offline events",
+				bytes.Count(output, []byte("[CONN] new raw_quic session")),
+				bytes.Count(output, []byte("[LIFECYCLE] offline")))
+		}
+	})
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("gateway exited on startup: %v", err)
+		default:
+		}
+		b, err := os.ReadFile(log.Name())
+		check(t, err)
+		if bytes.Count(b, []byte("[BACKEND] transport ready")) >= 3*cfg.workers {
+			return l
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("routes did not become ready")
+	return nil
+}
+
+func join(t *testing.T, cfg roomConfig) []*client.Client {
+	t.Helper()
+	l := startLobby(t, cfg)
+	players := cfg.players
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	clients := make([]*client.Client, players)
+	errors := make([]error, players)
+	var wg sync.WaitGroup
+	for i := range players {
+		wg.Go(func() {
+			c, err := client.Dial(ctx, l.dial, client.Options{})
+			if err != nil {
+				errors[i] = err
+				return
+			}
+			clients[i] = c
+			grant, err := c.Authenticate(ctx, binary.BigEndian.AppendUint16(nil, uint16(i)))
+			if err != nil {
+				errors[i] = err
+				return
+			}
+			if grant.DestID != uint64(i+1) {
+				errors[i] = fmt.Errorf("unexpected destination %d", grant.DestID)
+			}
+		})
+	}
+	wg.Wait()
+	tokens := make([]protocol.ConnToken, players)
+	t.Cleanup(func() {
+		for _, c := range clients {
+			if c != nil {
+				c.Close("end of game")
+			}
+		}
+		if !t.Failed() {
+			l.expectOffline(t, tokens)
+		}
+	})
+	for i, err := range errors {
+		if err != nil {
+			t.Errorf("player %d: %v", i, err)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+	peers := make([]*backend.Peer, players)
+	for range players {
+		select {
+		case m := <-l.members:
+			if peers[m.index] != nil {
+				t.Fatal("duplicate admission")
+			}
+			peers[m.index] = m.server
+			tokens[m.index] = m.token
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	check(t, peers[0].JoinGroup(ctx, roomID, tokens))
+	// Each worker applies join_group in its own event loop. Only the first
+	// binding on that worker can race with the asynchronous control message.
+	bound := make(map[*backend.Peer]bool, cfg.workers)
+	for i, c := range clients {
+		data, err := protocol.BuildChannelBinding(channel(i), roomID)
+		check(t, err)
+		bind, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlBindChannel, protocol.ResponseRequired, protocol.FlagEOF, data)
+		check(t, err)
+		for {
+			response, err := c.Exchange(ctx, bind)
+			check(t, err)
+			if response.Header.RouteKey == protocol.ControlBindChannel && bytes.Equal(response.Body, data) {
+				bound[peers[i]] = true
+				break
+			}
+			if bound[peers[i]] || response.Header.RouteKey != protocol.ControlGatewayError || string(response.Body) != "not a member of that group" || ctx.Err() != nil {
+				t.Fatalf("bind player %d: %q", i, response.Body)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return clients
+}
+
+// Close the clients before the gateway, and the gateway before the backend.
+// A clean log alone cannot prove that each offline event reached the backend.
+func (l *lobby) expectOffline(t *testing.T, tokens []protocol.ConnToken) {
+	t.Helper()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	seen := make([]bool, len(tokens))
+	for n := range tokens {
+		select {
+		case event := <-l.offline:
+			if event.DestID == 0 || event.DestID > uint64(len(tokens)) {
+				t.Errorf("unexpected offline destination %d", event.DestID)
+				return
+			}
+			i := event.DestID - 1
+			if seen[i] || event.ConnToken != tokens[i] || event.Realm != 0 || event.Sequence < 2 {
+				t.Errorf("duplicate or invalid offline event for player %d", i)
+			}
+			seen[i] = true
+		case <-deadline.C:
+			t.Errorf("backend received %d of %d offline events", n, len(tokens))
+			return
+		}
+	}
+}
+
+func channel(i int) uint8 { return uint8(i % protocol.DatagramChannels) }

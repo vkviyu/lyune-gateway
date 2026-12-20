@@ -29,10 +29,13 @@ C ABI 版本保持为 1。原生会话的 64 条流限制、网关每连接的�
 
 ## 构建和复验
 
+Raw QUIC 通过 picoquic/picotls 使用与网关同源构建的 OpenSSL 3.5.10。[QUIC 初始化](../src/quic/tls_init.c) 对共享的 provider 表使用 `pthread_once`，并发创建多个 SDK 句柄时只会初始化一次。WSS 客户端继续使用宿主提供的 TLS。macOS 用链接器导出列表，Linux 用版本脚本限制动态符号。[ABI 检查](../validation/check-client-abi.sh) 会逐项比对安装的头文件和动态库，拒绝额外导出或对外部 TLS 动态库的依赖。
+
 网关根目录使用项目锁定的 Zig 0.16.0 和已初始化的子模块。以下命令分别构建 C 库及头文件、构建包含原生库的 Node 绑定。
 
 ```bash
 zig build client-sdk -Doptimize=ReleaseSafe
+./validation/check-client-abi.sh
 node bindings/node/build.mjs
 ```
 

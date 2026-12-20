@@ -4,7 +4,7 @@
 
 | 包 | 职责 |
 | --- | --- |
-| `sdk/protocol` | 使用标准库读写 OPEN/DATA，定义控制码和认证、生命周期、推送目标等协议前缀。 |
+| `sdk/protocol` | 使用标准库读写 OPEN/DATA、DATAGRAM、组成员与频道绑定，定义认证、生命周期和推送前缀。 |
 | `sdk/internal/sequence` | 只在 SDK 内部使用。客户端和后端复用同一套 OPEN 首帧与 DATA 续帧读取检查。 |
 | `sdk/client` | 建立客户端会话，处理认证、交换、推送与流半关闭。 |
 | `sdk/backend` | 接受网关连接，为每个交换提供独立的请求读取、响应写入和停止上传能力。 |
@@ -24,6 +24,16 @@ Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/
 - [后端](../validation/sdk/backend) 的 `server.go` 负责监听与连接寿命。`exchange.go` 独立维护请求与响应状态。`handler.go` 在处理器返回时收尾。要求响应却未发送首帧时，SDK 返回通用错误。已发送部分响应后失败时，仅重置该流。
 - [Peer.Push](../validation/sdk/backend/peer.go) 将 `[]uint64` 的目标列表和业务字节组成 `.peer` 单帧推送。调用成功表示写入网关连接。业务需要送达确认时应单独定义确认机制。
 - [可嵌入 Reactor](../validation/reactor) 的 `reactor.go` 注册并分派路由，`control.go` 处理认证与生命周期。该模块不依赖 SQLite 或 IM 示例。
+
+## QUIC 拨号与房间 DATAGRAM
+
+`client.DialConn` 根据解析出的目的 IP 选择 udp4 或 udp6，证书校验使用原始主机名或显式 `ServerName`。拨号失败或会话结束后释放 UDP 套接字。`client.Dial` 复用这条连接路径。
+
+1. 后端从认证上下文取得 `ConnToken`，通过 `Peer.JoinGroup(ctx, groupID, tokens)` 发送加组控制帧。成功返回表示该控制帧已被提交，网关异步应用成员关系。
+2. 客户端用 `protocol.BuildChannelBinding` 构造绑定内容，向 `ControlBindChannel` 发起需要应答的交换。先确认回执，再向该频道发包。
+3. `protocol.AppendDatagram` 追加两字节帧头和业务载荷，经 `Client.Conn().SendDatagram` 发送。接收端用 `protocol.ParseDatagram` 解析频道和借用的载荷。每条连接有自己的频道编号。应用仍需遵守协商后的报文大小，处理丢失、乱序和过期。
+
+完整示例见[认证与加组](../validation/client-agent/game/room_test.go)、[收发与计时](../validation/client-agent/game/game_test.go)和[运行说明](game_regression.md)。游戏测试走 Raw QUIC，WSS 的临时消息使用已有的传输封装。
 
 ## 接入业务服务
 

@@ -1,7 +1,7 @@
-//! BoringSSL 的非阻塞服务端封装。
+//! OpenSSL 的非阻塞服务端封装。
 //!
 //! 不把 SSL 直接绑到 socket，而使用定容 BIO pair：libxev 负责异步收发密文字节，
-//! BoringSSL 只读写 BIO。小型 C shim 隔离 BoringSSL 的宏密集型公共头，Zig 侧只看到
+//! OpenSSL 只读写 BIO。小型 C shim 隔离 OpenSSL 的宏密集型公共头，Zig 侧只看到
 //! 不透明句柄和明确状态码。
 
 const std = @import("std");

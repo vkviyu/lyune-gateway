@@ -57,7 +57,11 @@ probe() {
     local name
     for name in "$@"; do
         echo "Running WSS $name"
+        if [[ "$name" == mixed-im && "$full" == true ]]; then
+        node validation/wss-mixed-im.mjs --latency
+    else
         node "validation/wss-$name.mjs"
+    fi
     done
 }
 
@@ -88,5 +92,10 @@ stop_demo
 if [[ "$full" == true ]]; then
     # The recovery probe owns separate Gateway and Reactor processes on the same ports.
     LYUNE_REACTOR_BINARY="$work/run-2/lyune-reactor" node validation/wss-fault-recovery.mjs
+fi
+# Inspect after shutdown so failures in final session_offline writes are visible.
+if grep -F -e 'invalid state in submission queue' -e '[LIFECYCLE] cannot send event' \
+    "$work/run-1/gateway.log" "$work/run-2/gateway.log" >&2; then
+    exit 1
 fi
 echo "IM regression passed"

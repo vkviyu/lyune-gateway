@@ -206,6 +206,11 @@ func handleOneStream(ctx context.Context, conn *quic.Conn, fn func(*protocol.Fra
 
 func startLoopbackQUICServer(t *testing.T) (*quic.Listener, string, *x509.CertPool) {
 	t.Helper()
+	return startLoopbackQUICServerAt(t, "127.0.0.1:0")
+}
+
+func startLoopbackQUICServerAt(t *testing.T, address string) (*quic.Listener, string, *x509.CertPool) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +218,7 @@ func startLoopbackQUICServer(t *testing.T) (*quic.Listener, string, *x509.CertPo
 	template := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		DNSNames:              []string{"localhost"},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
 		NotBefore:             time.Now().Add(-time.Minute),
 		NotAfter:              time.Now().Add(time.Hour),
 		BasicConstraintsValid: true,
@@ -232,7 +237,7 @@ func startLoopbackQUICServer(t *testing.T) (*quic.Listener, string, *x509.CertPo
 	pool := x509.NewCertPool()
 	pool.AddCert(parsed)
 
-	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
+	listener, err := quic.ListenAddr(address, &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
 		NextProtos:   []string{protocol.ALPN},
 		MinVersion:   tls.VersionTLS13,

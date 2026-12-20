@@ -175,7 +175,7 @@ pub const Connection = struct {
         return .disarm;
     }
 
-    /// 推进 BIO、TLS、HTTP/WS 明文和发送队列，直到当前输入耗尽或 BoringSSL 需要 I/O。
+    /// 推进 BIO、TLS、HTTP/WS 明文和发送队列，直到当前输入耗尽或 OpenSSL 需要 I/O。
     pub fn drive(self: *Connection) !void {
         if (self.driving) return;
         self.driving = true;

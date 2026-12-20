@@ -572,7 +572,7 @@ TransportSession ephemeral 事件（Raw QUIC DATAGRAM / WSS EPHEMERAL record）
 ### 7.2 下行
 
 ```
-后端接收轮询
+后端 I/O 就绪，Worker 取出已接收的事件
   → 按归属分派（判据全部是网关自己的表，不是帧内容）
       在认证等待表里 → 累积到 fin，解析准入结果（§10.3）
       在回程映射里   → 原样字节写回客户端流，不解析
@@ -1300,7 +1300,7 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
       egress 的 `deliverFromPeer`（本地投递 + 一次节点内转投，总跳数限死 2）。
     - 发送侧：`worker/peer_link.zig` 的 `PeerLinks`——自己持有一个 QUIC 客户端 + 一张
       定容链路表，`patchRealm` 把 realm 打进 OPEN 头保留的两字节（拷到 scratch 再改，
-      不就地改原帧），指数退避由 Worker 的轮询定时器推进，接进 `RouteSet.flush`。
+      不就地改原帧），指数退避由 Worker 的维护定时器推进，接进 `RouteSet.flush`。
     - 链路不可用时 `send` 返回 false，目标随后被回报为不可达，**不静默丢弃**也**不排队**
       ——排队意味着后端以为消息在路上，而它可能永远发不出去。
   - **选路策略（已实现）**：`foundation/placement.zig` 的 HRW，`broadcast` / `affinity`

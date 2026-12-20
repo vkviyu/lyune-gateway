@@ -20,14 +20,12 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run the gateway").dependOn(&run.step);
 
     const tests = b.addTest(.{ .root_module = exe.root_module });
-    if (native.libc) |file| tests.setLibCFile(file);
     const run_tests = b.addRunArtifact(tests);
     // External service state is not part of Zig's cache key.
     if (integration) run_tests.has_side_effects = true;
     b.step("test", "Run tests").dependOn(&run_tests.step);
 
-    const client = b.addInstallArtifact(native.client(b), .{});
-    b.step("client-sdk", "Build the native client library and C header").dependOn(&client.step);
+    native.installClient(b, b.step("client-sdk", "Build the native client library and C header"));
 
     const release = b.step("release", "Build a self-contained release bundle");
     release.dependOn(&b.addInstallArtifact(exe, .{

@@ -30,9 +30,8 @@ async function rawCommand(sessionID, request) {
   })
 }
 
-async function waitRawPush(sessionID, predicate, timeoutMS = 8000) {
-  const deadline = Date.now() + timeoutMS
-  let after = 0
+async function waitRawPush(sessionID, predicate, after = 0) {
+  const deadline = Date.now() + 8000
   while (Date.now() < deadline) {
     const result = await agent(`/api/im/events?session_id=${encodeURIComponent(sessionID)}&after=${after}&timeout_ms=1000`)
     for (const event of result.events) {
@@ -41,6 +40,42 @@ async function waitRawPush(sessionID, predicate, timeoutMS = 8000) {
     }
   }
   throw new Error('Raw QUIC push timeout')
+}
+
+// Include the local agent HTTP bridge, the SQLite write, the sender's
+// response and the pushes seen by all three group members. The cursor avoids
+// replaying an increasingly large window when timing the Raw client.
+async function measureLatency(groupID, sessionID, token) {
+  let cursor = 0
+  for (const fromRaw of [true, false]) {
+    const elapsed = []
+    const direction = fromRaw ? 'Raw-WSS' : 'WSS-Raw'
+    for (let i = 0; i < 100; i++) {
+      const text = `latency-${direction}-${i}-${suffix}`
+      const matches = (event) => event.payload?.message?.text === text
+      const command = { type: 'send_message', group_id: groupID, text }
+      const start = performance.now()
+      const [raw, a, b, reply] = await Promise.all([
+        waitRawPush(sessionID, matches, cursor),
+        wssA.waitForPush(matches),
+        wssB.waitForPush(matches),
+        fromRaw ? rawCommand(sessionID, command) : wssA.command(token, command),
+      ])
+      elapsed.push(performance.now() - start)
+      cursor = raw.seq
+      const id = reply.message?.id
+      if (!id || [raw, a, b].some((event) => event.payload.message.id !== id)) {
+        throw new Error(`${direction} response and pushes disagree for ${text}`)
+      }
+    }
+    elapsed.sort((a, b) => a - b)
+    const percentile = (q) => Number(elapsed[Math.ceil(q * elapsed.length / 100) - 1].toFixed(3))
+    console.log(JSON.stringify({
+      direction, samples: elapsed.length, p50_ms: percentile(50), p95_ms: percentile(95), p99_ms: percentile(99),
+    }))
+    // A reply held until the default 10 ms maintenance tick fails this check.
+    if (percentile(50) >= 8) throw new Error(`${direction} median group latency reached 8 ms`)
+  }
 }
 
 let rawSession = null
@@ -139,6 +174,10 @@ try {
   const ids = new Set((history.messages ?? []).map((message) => message.id))
   if (!ids.has(wssASend.message.id) || !ids.has(wssBSend.message.id) || !ids.has(rawSend.message.id)) {
     throw new Error('SQLite history is missing a mixed-transport message')
+  }
+
+  if (process.argv.includes('--latency')) {
+    await measureLatency(group.id, rawSession.session_id, wssASession.token)
   }
 
   console.log(JSON.stringify({

@@ -56,7 +56,8 @@
 
 - `listeners.tls` 供 Raw QUIC 和 WSS 共用。省略 `listeners.wss` 即关闭 TCP 入口，启用时应配置浏览器 Origin 白名单。当前 QUIC 监听和出站 UDP 使用 IPv4。
 - 每个 backend 的 `endpoints` 声明同一服务的副本。各 backend 独立配置 `alpn`、`idle_timeout_ms`、`congestion_control` 和 `tls`。后端默认校验证书，需要提供 `root_certificate_file`。mTLS 还需配对填写 `client_certificate_file` 和 `client_private_key_file`。示例关闭后端证书验证以运行本地开发服务。
-- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的全部后端连接共享。`runtime.backend_poll_interval_ms` 默认 10。
+- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的全部后端连接共享。
+- `runtime.backend_poll_interval_ms` 沿用原配置名，默认 10 毫秒且必须大于 0。它控制停机检查、租约、超时回收、重连检查等维护工作的调度频率。后端应答、认证和推送在本轮 I/O 回调结束时立即处理。调低该值会增加维护唤醒次数，正常收发无需设为 1 毫秒。
 - `runtime.realm_capacity` 默认 256，限制 SNI 登记数，每个别名占一项，默认域部署至少需要一个槽位。`runtime.route_capacity` 默认 256，限制所有域的路由总数。realm ID 可以稀疏分配到 65535。
 - 单机可省略 `cluster`。`runtime.node_id` 默认 1，集群参数及 seed 配置见[集群设计](cluster_design.md)。
 

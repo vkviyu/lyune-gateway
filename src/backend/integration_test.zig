@@ -210,3 +210,63 @@ test "DirectTransport sends a complete exchange to an external Reactor" {
     try t.expectEqualStrings("echo: Hello from Zig Client!", frame.body);
     try t.expectEqual(0, scanner.remainder().len);
 }
+
+test "the first request after an idle pause must not open a stream on an expired replica" {
+    const t = std.testing;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var router = try @import("../io/mod.zig").handoff.LocalPacketRouter.init(t.io, t.allocator, 1, 4);
+    defer router.deinit();
+    var server = try reactor.server.ServerDriver.init(t.allocator, .{
+        .cert_file = "server.crt",
+        .key_file = "server.key",
+        .bind_address = .{ 127, 0, 0, 1 },
+    }, 1, 0, &loop, null, &router, null);
+    defer server.deinit();
+    server.start();
+
+    var pool = try testPool(&loop);
+    defer pool.deinit();
+    const addr = server.io_loop.getLocalAddr();
+    var resolver = StaticResolver{ .address = addr };
+    const endpoints = [_]Endpoint{.{ .host = "127.0.0.1", .port = addr.getPort() }};
+    var transport = DirectTransport.init(t.allocator, .{
+        .endpoints = &endpoints,
+        .verify_cert = false,
+        .idle_timeout_ms = 150,
+    }, resolver.asResolver(), foundation.realm.default_realm, &pool);
+    defer transport.deinit();
+    const api = transport.asTransport();
+    const route = RouteId.init(1, 0);
+    api.resolve(route, null, null);
+    const replica = transport.conns.items[0];
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (replica.isReady()) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(replica.isReady());
+    const generation = replica.generation;
+    // Both loops were suspended. A new client callback may run before the
+    // backend's overdue timer, for example on wake from system sleep.
+    try std.Io.sleep(t.io, .fromMilliseconds(500), .awake);
+    try t.expectError(error.ConnectionFailed, api.sendStream(route, null, "not replayable", true));
+    try t.expect(!replica.isReady());
+    try t.expectEqual(0, replica.next_bidi_stream_id);
+    try t.expectEqual(1, replica.failure_count);
+    try t.expectError(error.ReceiveFailed, api.receive());
+    try t.expect(try api.receive() == null);
+
+    // Reconnect explicitly when the retry deadline arrives. A later request
+    // gets stream zero on the replacement, never the old exchange's handle.
+    replica.ensureConnecting(replica.retry_at);
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (replica.isReady()) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(replica.isReady());
+    const fresh = Handle.decode(try api.sendStream(route, null, "new request", true));
+    try t.expectEqual(0, fresh.stream);
+    try t.expect(fresh.generation != generation);
+}

@@ -1,6 +1,6 @@
 # 当前实现状态
 
-> 2026-12-19 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
+> 2026-12-20 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
 
 原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本次组件化重构保持 `lyune/2`、`lyune.v2`、C ABI v1 和 Go 公开 API。所有者逐行审计仍在进行，远程 Linux 阶段待决定。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
 
@@ -8,10 +8,13 @@
 
 ### 客户端与后端数据面
 
+- Raw QUIC、Direct 后端和节点间链路复用同一套发包调度。套接字阻塞时暂停取包，每个套接字最多保留 1,024 个数据报，客户端队列记录深度、峰值和拒绝数。见[调度审计](game_regression.md)。
+- Direct 在写入前推进已到期的 QUIC 连接。过期副本退出就绪状态。新请求可选其他就绪副本，进行中的流不会跨连接重放。
+
 - `GatewayWorker` 管 libxev 和具体驱动，`DataPlane` 管会话、交换、路由及投递。回程由 `responses.zig` 按在途记录分类。
 - 认证服务最多返回一个 65,543 字节的完整帧，等待 FIN 后才准入。每连接最多保存 128 条残帧、接纳 64 个上行交换和加入 8 个网关组播组。三类额度独立计算。
 - 客户端业务 I/O 已收口到类型擦除 `TransportSession`，同时提供保持既有线格式的 Raw QUIC adapter 和浏览器直连的 WSS adapter；
-- WSS listener 使用 libxev TCP + BoringSSL、严格 HTTP Upgrade/Origin/Host-SNI、RFC 6455 framing、20 字节逻辑流 envelope 和单会话有界发送队列；
+- WSS listener 使用 libxev TCP + OpenSSL 3.5.10、严格 HTTP Upgrade/Origin/Host-SNI、RFC 6455 framing、20 字节逻辑流 envelope 和单会话有界发送队列；
 - OPEN/DATA 增量分帧、控制交换、QUIC DATAGRAM；
 - OPEN 上显式 `response_mode=required|none`；无响应交换在接纳后只回空 FIN，后端响应被明确丢弃；
 - `.service` buffered/streaming 请求与后端响应回程；
@@ -23,7 +26,7 @@
 - 后端控制的 kick、join_group、leave_group；
 - DirectTransport 副本连接、异步 DNS、退避重连；
 - 每 Worker 按 TLS、ALPN、超时与拥塞配置分组复用 AsyncClient，各组共享后端接收槽位池，同时保持 ScopedRoute/realm 连接语义隔离。
-- 后端响应由 Worker 定时器写入客户端 `TransportSession` 后会主动 flush，不再滞留到最长 10 秒的协议 timer；后端连接失败会立即终止该连接上的普通/认证 inflight。
+- Worker 在本轮 I/O 回调结束后消费后端响应，写入客户端 `TransportSession` 后立即检查并发送已就绪的数据。后端连接失败会立即终止该连接上的普通和认证 inflight。
 - 后端连接代际已并入流句柄；真实连接故障按副本逐项上报，应用 deadline 则只向对应 QUIC 流发送 RESET_STREAM/STOP_SENDING，不关闭承载其他交换的共享连接。
 
 ### SDK 和验证应用
@@ -59,7 +62,9 @@
 
 ## 2. 已验证范围
 
-本次 Mac 回归覆盖 Debug 与 ReleaseSafe、真实 Go Reactor、SDK、流半关闭、分片与失败隔离、浏览器双用户 IM 和多 realm。具体命令和证据见 [组件化重构回归](validation.md#组件化重构回归)。更早的记录保留在 [按 realm 认证与 IM 回归](validation.md#按-realm-认证与-im-回归) 与 [高编号配额修复](code_audit.md#8-已处理发现项)。
+[2026-12-20 调度回归](game_regression.md) 覆盖单 Worker 和四 Worker 共 10,000 次入场、真实房间广播、三人群聊、250 ms 维护周期、节点间 mTLS 和空闲边界。网关使用的 OpenSSL 版本、SDK 导出检查及交叉构建范围见[验证记录](validation.md)。
+
+此前的组件化重构回归覆盖 Debug 与 ReleaseSafe、真实 Go Reactor、SDK、流半关闭、分片与失败隔离、浏览器双用户 IM 和多 realm。具体命令和证据见 [组件化重构回归](validation.md#组件化重构回归)。更早的记录保留在 [按 realm 认证与 IM 回归](validation.md#按-realm-认证与-im-回归) 与 [高编号配额修复](code_audit.md#8-已处理发现项)。
 
 下列 Mac M0–M18 结果包含此前多轮实测。各轮运行范围分别记录，避免把一次重构回归算作重新执行过全部历史压力测试。
 
@@ -98,10 +103,8 @@
 
 1. 单次认证和单连接残帧都已有上限。大量并发合法最大帧下的总内存占用仍需压力测量。
 2. 客户端快、后端慢时，上行 QUIC 流控不会自动跨两段连接传导；需要显式背压。
-3. UDP socket 忙时的发送队列是动态数组且没有容量上限，需要有界 ring 和过载策略。
-4. 后端接收槽位池满时仍会关闭发生溢出的后端连接，并立即失败该连接上的全部 inflight；普通 deadline 已能单流 discard，但把“池满”也缩小为单流故障还需要独立的溢出记账和明确的过载策略。
-5. 成员读取按槽位保证一致。高频更新下的读取重试成本及跨节点收敛仍需实测。
-6. DirectTransport 连接在空闲关闭边界可能仍短暂处于 ready，首个请求会进入失效连接；需要稳定复现并明确失败请求的重试/重排队语义。
+3. 后端接收槽位池满时仍会关闭发生溢出的后端连接，并立即失败该连接上的全部 inflight；普通 deadline 已能单流 discard，但把“池满”也缩小为单流故障还需要独立的溢出记账和明确的过载策略。
+4. 成员读取按槽位保证一致。高频更新下的读取重试成本及跨节点收敛仍需实测。
 
 ### 优先级 B：安全与配置
 
@@ -116,8 +119,7 @@
 2. drain 没有定向 redirect，超时后仍存活的客户端由 SDK 自行重连。
 3. 已有大量计数器，但没有统一 metrics/exporter、健康检查或诊断快照入口。
 4. peer link 首次使用时触发连接并拒绝当前消息；需要评估主动预热，而不是加入无界等待队列。
-5. 后端响应采用固定周期轮询，需用基准数据判断是否值得事件化。
-6. `.gateway` 流式交换没有消费方；在出现真实需求前不实现。
+5. `.gateway` 流式交换没有消费方；在出现真实需求前不实现。
 
 ## 4. 当前不包含的能力
 

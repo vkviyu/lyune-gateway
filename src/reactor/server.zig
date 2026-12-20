@@ -33,9 +33,7 @@ const QUICCallbackEvent = quic.c.CallbackEvent;
 const QUICConfig = quic.config.QUICConfig;
 const return_path = @import("return_path.zig");
 
-// 复用常量
-const GSO_BUFFER_SIZE = 64 * 1024;
-const MAX_BATCH_PACKETS = 64;
+const packet_pump = @import("packet_pump.zig");
 
 /// 单 Worker 的 QUIC 服务端驱动器。
 /// 拥有 Endpoint/IoLoop，借用 packet_router 与可选 Sender；借用对象必须覆盖 Driver 生命周期。
@@ -52,9 +50,7 @@ pub const ServerDriver = struct {
     /// L4 回程状态；仅在部署模式要求响应回流经原入口时创建，见 return_path.zig。
     return_tracker: ?return_path.Tracker = null,
 
-    // 发送缓冲区 (跟随 Driver 实例在堆上)
-    gso_buffer: [GSO_BUFFER_SIZE]u8 = undefined,
-    packet_batch: [MAX_BATCH_PACKETS]io.loop.Packet = undefined,
+    pump: packet_pump.Pump = .{},
 
     // 用户回调接口
     user_context: ?*anyopaque = null,
@@ -163,9 +159,7 @@ pub const ServerDriver = struct {
     /// 必须由外部调用 event_loop.run() 来实际运转
     pub fn start(self: *Self) void {
         // 1. 注册 IO 回调 (Driver 内部闭环)
-        self.io_loop.onRecv(self, handleUdpRecv);
-        // 初始定时器设为 1ms
-        self.io_loop.onTimer(handleTimer, 1);
+        self.io_loop.setCallbacks(self, handleUdpRecv, drive, 1);
 
         // 2. 注册 Endpoint 回调 (Driver 内部闭环)
         self.endpoint.setUserData(self);
@@ -187,12 +181,15 @@ pub const ServerDriver = struct {
     }
 
     /// Flush bytes queued by application code that ran outside a client UDP
-    /// receive callback (for example a delayed backend response collected by
-    /// the Worker's timer). Without this explicit drive, picoquic keeps the
+    /// receive callback (for example a completed backend response).
+    /// Without this explicit drive, picoquic keeps the
     /// bytes until its next protocol timer, which can be as far as 10 seconds
     /// away on an otherwise idle client connection.
     pub fn flushApplicationWrites(self: *Self) void {
-        self.processQuicEvents();
+        // picoquic reindexes a connection on stream writes and DATAGRAMs.
+        // A WSS-only event or an idle maintenance tick needs no packet pump.
+        const next = self.endpoint.getNextWakeTime();
+        if (next <= quic.c.currentTime()) self.processQuicEvents();
     }
 
     // ========================================================================
@@ -208,7 +205,7 @@ pub const ServerDriver = struct {
         if (self.routeInbound(data, from, ts)) return;
         // 报文归本 Worker：客户端已能直连本节点，此前的回程路径失效。
         if (self.return_tracker) |*tracker| tracker.forgetRoute(from);
-        self.handleOwnedPacket(data, from, ts);
+        self.endpoint.handleIncomingPacket(data, from, self.io_loop.getLocalAddr(), ts);
     }
 
     /// 按 CID 归属为入站报文选路。已被转投时返回 true，归本 Worker 时返回 false。
@@ -269,7 +266,7 @@ pub const ServerDriver = struct {
     pub fn handleHandoffPacket(self: *Self, packet: *const migration.ForwardPacket) void {
         const metadata = packet.tunnel orelse {
             if (self.return_tracker) |*tracker| tracker.forgetRoute(packet.addr_from);
-            self.handleOwnedPacket(packet.bytes(), packet.addr_from, packet.received_time);
+            self.processForwardedPacket(packet.bytes(), packet.addr_from, packet.received_time);
             return;
         };
         switch (metadata.kind) {
@@ -286,7 +283,7 @@ pub const ServerDriver = struct {
                         return;
                     };
                 }
-                self.handleOwnedPacket(packet.bytes(), packet.addr_from, 0);
+                self.processForwardedPacket(packet.bytes(), packet.addr_from, 0);
             },
             .response => self.handleReturnResponse(packet, metadata),
         }
@@ -302,7 +299,7 @@ pub const ServerDriver = struct {
     }
 
     /// 把已确认归属本 Worker 的包喂给协议栈并驱动一次状态机（发包 + 更新定时器）。
-    fn handleOwnedPacket(self: *Self, data: []const u8, from: net.Address, ts: u64) void {
+    fn processForwardedPacket(self: *Self, data: []const u8, from: net.Address, ts: u64) void {
         const received_at = if (ts == 0) quic.c.currentTime() else ts;
         self.endpoint.handleIncomingPacket(data, from, self.io_loop.getLocalAddr(), received_at);
         self.processQuicEvents();
@@ -324,111 +321,18 @@ pub const ServerDriver = struct {
         return cluster_cid.parse(dcid.id[0..dcid.id_len]);
     }
 
-    /// libxev 定时器到期后的入口。
-    ///
-    /// QUIC 有一批纯粹由时间驱动、没有对应入站报文的动作：丢包重传、延迟 ACK、
-    /// PTO 探测、空闲超时关连接。它们只能靠定时器唤醒。这里不判断是哪一种到期，
-    /// 统一交给 picoquic 在 processQuicEvents 里自己决定该做什么。
-    ///
-    /// 定时器本身由 IoLoop 负责续期（见 loop.zig 的 timerCallback），
-    /// 本函数经 processQuicEvents → updateTimer 把下一次唤醒对齐到协议栈要求的时刻。
-    fn handleTimer(ctx: *anyopaque) void {
-        const self = castSelf(ctx);
-        self.processQuicEvents();
+    /// Called once after a UDP burst and on protocol deadlines.
+    fn drive(ctx: *anyopaque) void {
+        castSelf(ctx).processQuicEvents();
     }
 
-    /// 驱动一次 QUIC 状态机：冲刷待发报文，再把定时器对齐到协议栈要求的下次唤醒时刻。
-    ///
-    /// 任何可能改变协议栈状态的事件之后都必须调用一次（收包、定时器到期、交接队列取包），
-    /// 否则 picoquic 生成的报文会一直积压在它内部队列里，对端只会看到"服务端不回包"。
-    ///
-    /// 唤醒间隔做了上下夹取，两个边界都是有意的：
-    ///   - 下界 1ms：picoquic 经常返回"立即"（next_wake <= now），delta 取 0 会让
-    ///     libxev 定时器退化成忙循环，把一个核吃满。
-    ///   - 上界 10s：空闲时 picoquic 可能返回很远的唤醒时间，夹住上界保证事件循环
-    ///     始终保有一个最低心跳频率。
     fn processQuicEvents(self: *Self) void {
-        // 1. 发送所有待发送的包
-        self.flushPendingPackets();
-
-        // 2. 计算下一次唤醒时间
-        const next_wake = self.endpoint.getNextWakeTime();
-        const now = quic.c.currentTime();
-
-        var delta: u64 = 0;
-        if (next_wake > now) {
-            delta = (next_wake - now) / 1000;
-        }
-
-        if (delta == 0) delta = 1;
-        if (delta > 10000) delta = 10000;
-
-        self.io_loop.updateTimer(delta);
-    }
-
-    /// 按 picoquic 返回的 segment_size 切分 GSO 缓冲，并以最多 64 包一批交给 IoLoop。
-    fn flushPendingPackets(self: *Self) void {
-        while (true) {
-            const pkt_opt = self.endpoint.preparePendingPacket(&self.gso_buffer);
-            if (pkt_opt == null) break;
-            const pkt = pkt_opt.?;
-
-            // 这个目的地有回程记录时，响应必须原路返回入口节点，不能直接发给客户端：
-            // 客户端只认识 LB 的地址，直接发过去会因源地址不匹配被丢弃。
-            if (self.return_tracker) |*tracker| {
-                if (tracker.lookupRoute(pkt.dest, quic.c.currentTime())) |route| {
-                    self.forwardResponseSegments(pkt, route);
-                    if (pkt.data.len < GSO_BUFFER_SIZE) break;
-                    continue;
-                }
-            }
-
-            var batch_count: usize = 0;
-            var offset: usize = 0;
-
-            while (offset < pkt.data.len) {
-                const end = @min(offset + pkt.segment_size, pkt.data.len);
-                const chunk = pkt.data[offset..end];
-
-                if (batch_count < MAX_BATCH_PACKETS) {
-                    self.packet_batch[batch_count] = .{
-                        .data = chunk,
-                        .dest = pkt.dest,
-                    };
-                    batch_count += 1;
-                } else {
-                    // 批次满了：先冲刷。这里故意不推进 offset，continue 后重新处理
-                    // 当前这一段，否则每满一批就会丢掉一个报文。
-                    self.io_loop.sendBatch(self.packet_batch[0..batch_count]) catch {};
-                    batch_count = 0;
-                    continue;
-                }
-                offset += pkt.segment_size;
-            }
-
-            if (batch_count > 0) {
-                self.io_loop.sendBatch(self.packet_batch[0..batch_count]) catch {};
-            }
-
-            // picoquic 没填满缓冲，说明已经没有待发数据；填满了则可能还有，继续取下一批。
-            if (pkt.data.len < GSO_BUFFER_SIZE) break;
-        }
-    }
-
-    /// 把一个 GSO 缓冲按段拆开，逐段经隧道送回原入口节点。
-    ///
-    /// 不能整块发：隧道对端会把 payload 当成单个 UDP 数据报交给客户端，
-    /// 而客户端期望的是若干个独立的 QUIC 报文。
-    fn forwardResponseSegments(self: *Self, packet: endpoint.PacketInfo, route: return_path.Peer) void {
-        const sender = self.forward_sender orelse return;
-        var offset: usize = 0;
-        while (offset < packet.data.len) {
-            const end = @min(offset + packet.segment_size, packet.data.len);
-            sender.sendResponse(route.node_id, route.worker_id, self.worker_id, packet.data[offset..end], packet.dest) catch |err| {
-                err_handler.reportError(.transport, "L4 return tunnel send failed", err);
-            };
-            offset = end;
-        }
+        const path: ?packet_pump.ReturnPath = if (self.return_tracker) |*tracker| .{
+            .tracker = tracker,
+            .sender = self.forward_sender.?,
+            .worker_id = self.worker_id,
+        } else null;
+        self.pump.drive(&self.endpoint, &self.io_loop, path);
     }
 
     // ========================================================================
@@ -555,7 +459,7 @@ test "l4_lb mode wires response grants and owner routes" {
         .sendFn = Recorder.send,
     });
     defer driver.deinit();
-    // 必须 start：本测试会走到 handleOwnedPacket，而定时器 completion 只在
+    // 必须 start：本测试会走到 processForwardedPacket，而定时器 completion 只在
     // start 时初始化，否则读取其状态是未定义行为。
     driver.start();
 

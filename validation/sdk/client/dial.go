@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -57,7 +58,7 @@ func DialConn(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := quic.DialAddr(dialCtx, cfg.Address, &tls.Config{
+	conn, err := dialQUIC(dialCtx, cfg.Address, &tls.Config{
 		ServerName:         cfg.ServerName,
 		RootCAs:            cfg.RootCAs,
 		NextProtos:         []string{protocol.ALPN},
@@ -70,6 +71,41 @@ func DialConn(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("QUIC dial %s: %w", cfg.Address, err)
 	}
+	return conn, nil
+}
+
+// Bind a socket in the destination's address family. On Darwin a dual-stack
+// wildcard socket can be assigned a port already in use by an IPv4 listener.
+// Initial packets leave normally, but the IPv4 replies go to the other socket.
+func dialQUIC(ctx context.Context, address string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
+	remote, err := net.ResolveUDPAddr("udp", address)
+	if err != nil {
+		return nil, err
+	}
+	if tlsConfig.ServerName == "" {
+		// quic.Dial receives an IP. Preserve the original host for SNI and
+		// certificate verification just as DialAddr does.
+		tlsConfig.ServerName, _, err = net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+	}
+	network := "udp6"
+	if remote.IP.To4() != nil || remote.IP == nil {
+		network = "udp4"
+	}
+	socket, err := net.ListenUDP(network, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := quic.Dial(ctx, socket, remote, tlsConfig, config)
+	if err != nil {
+		socket.Close()
+		return nil, err
+	}
+	// quic.Dial leaves the caller-supplied socket open. It must outlive the
+	// dial timeout and close on both remote and local termination.
+	context.AfterFunc(conn.Context(), func() { _ = socket.Close() })
 	return conn, nil
 }
 

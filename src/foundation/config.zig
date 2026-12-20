@@ -27,6 +27,7 @@ pub const GatewayConfig = struct {
     pub const Runtime = struct {
         workers: u16 = 1,
         node_id: u16 = 1,
+        /// Worker maintenance cadence. Backend replies are drained on I/O readiness.
         backend_poll_interval_ms: u64 = 10,
         backend_receive_slots_per_worker: usize = 1024,
         realm_capacity: usize = 256,

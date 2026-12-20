@@ -14,11 +14,8 @@ const Endpoint = quic.endpoint.Endpoint;
 const QUICConnection = quic.connection.Connection;
 const io = @import("../io/mod.zig");
 const IoLoop = io.loop.IoLoop;
-const Packet = io.loop.Packet;
 
-// 复用 io.zig 的常量或自定义
-const MAX_BATCH_PACKETS = 64;
-const GSO_BUFFER_SIZE = 64 * 1024;
+const packet_pump = @import("packet_pump.zig");
 
 pub const AsyncClient = struct {
     const Self = @This();
@@ -27,9 +24,8 @@ pub const AsyncClient = struct {
     endpoint: Endpoint,
     io_loop: IoLoop,
 
-    // 发送缓冲区 (跟随 Client 实例在堆上)
-    gso_buffer: [GSO_BUFFER_SIZE]u8 = undefined,
-    packet_batch: [MAX_BATCH_PACKETS]Packet = undefined,
+    pump: packet_pump.Pump = .{},
+    in_protocol: bool = false,
 
     // 用户回调
     on_connected: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection) void = null,
@@ -54,6 +50,7 @@ pub const AsyncClient = struct {
         // thread_id 传 0 即可，客户端通常不需要复杂的 CID 路由
         var endpoint = try Endpoint.init(allocator, config, 0, null);
         errdefer endpoint.deinit();
+        quic_c.configureClient(endpoint.getContext(), config.base.verify_cert);
 
         // 3. 初始化 IoLoop (绑定随机端口)
         var io_loop = try IoLoop.init(allocator, config.bind_address, config.bind_port, loop, null);
@@ -104,8 +101,7 @@ pub const AsyncClient = struct {
     /// 必须在 connect 之前调用
     pub fn start(self: *Self) void {
         // 1. 挂载 IO 回调
-        self.io_loop.onRecv(self, handleUdpRecv);
-        self.io_loop.onTimer(handleTimer, 100); // 初始 tick
+        self.io_loop.setCallbacks(self, handleUdpRecv, drive, 100);
 
         // 2. 挂载 Endpoint 回调
         self.endpoint.setUserData(self);
@@ -125,7 +121,29 @@ pub const AsyncClient = struct {
     /// 平白滞留到那个 timer。所有调用都发生在持有本客户端的 Worker 线程上，因此这里
     /// 直接复用与 UDP 收包/定时器相同的驱动入口，不需要跨线程通知。
     pub fn flush(self: *Self) void {
-        self.processQuicEvents();
+        // A receive callback may retire a replica on queue overflow. The
+        // current read burst or send pump will service work queued inside it.
+        if (self.in_protocol) return;
+        self.in_protocol = true;
+        defer self.in_protocol = false;
+        self.pump.drive(&self.endpoint, &self.io_loop, null);
+    }
+
+    /// A client request can be the first callback after a long loop stall.
+    /// Service a due connection before handing new bytes to picoquic. The
+    /// close callback may clear its owner's handle, so re-read it afterwards.
+    pub fn flushIfDue(self: *Self, handle: ?quic_c.QuicCnx) void {
+        const cnx = handle orelse return;
+        if (self.in_protocol) return;
+        if (quic_c.c.picoquic_get_wake_delay(cnx, quic_c.currentTime(), 1) == 0) self.flush();
+    }
+
+    /// Detach routing callbacks before using this for an owned connection.
+    /// picoquic_close queues a close frame just like an application write.
+    pub fn closeConnection(self: *Self, handle: quic_c.QuicCnx) void {
+        var conn = QUICConnection.fromRaw(handle);
+        conn.close();
+        self.flush();
     }
 
     /// 连接到指定地址。
@@ -191,11 +209,10 @@ pub const AsyncClient = struct {
         ) orelse return Error.ConnectFailed;
 
         // 启动握手
-        const rc = quic_c.c.picoquic_start_client_cnx(cnx_ptr);
-        if (rc != 0) return Error.ConnectFailed;
+        try quic_c.startClient(cnx_ptr);
 
         // 立即驱动一次事件循环（发送 Client Hello）
-        self.processQuicEvents();
+        self.flush();
 
         return cnx_ptr;
     }
@@ -207,69 +224,13 @@ pub const AsyncClient = struct {
     fn handleUdpRecv(ctx: *anyopaque, data: []const u8, from: net.Address) void {
         const ts = quic.c.currentTime();
         const self = castSelf(ctx);
+        self.in_protocol = true;
+        defer self.in_protocol = false;
         self.endpoint.handleIncomingPacket(data, from, self.io_loop.getLocalAddr(), ts);
-        self.processQuicEvents();
     }
 
-    fn handleTimer(ctx: *anyopaque) void {
-        const self = castSelf(ctx);
-        self.processQuicEvents();
-    }
-
-    /// 核心驱动：发包 + 调整定时器
-    fn processQuicEvents(self: *Self) void {
-        // 1. 发送所有积压数据
-        self.flushPendingPackets();
-
-        // 2. 计算下一次唤醒时间
-        const next_wake = self.endpoint.getNextWakeTime();
-        const now = quic_c.currentTime();
-        var delta: u64 = 0;
-        if (next_wake > now) {
-            delta = (next_wake - now) / 1000;
-        }
-        // 限制定时器范围
-        if (delta == 0) delta = 1;
-        if (delta > 10000) delta = 10000;
-
-        self.io_loop.updateTimer(delta);
-    }
-
-    /// 批量发包逻辑
-    fn flushPendingPackets(self: *Self) void {
-        while (true) {
-            const pkt_opt = self.endpoint.preparePendingPacket(&self.gso_buffer);
-            if (pkt_opt == null) break;
-            const pkt = pkt_opt.?;
-
-            var batch_count: usize = 0;
-            var offset: usize = 0;
-
-            while (offset < pkt.data.len) {
-                const end = @min(offset + pkt.segment_size, pkt.data.len);
-                const chunk = pkt.data[offset..end];
-
-                if (batch_count < MAX_BATCH_PACKETS) {
-                    self.packet_batch[batch_count] = .{
-                        .data = chunk,
-                        .dest = pkt.dest,
-                    };
-                    batch_count += 1;
-                } else {
-                    self.io_loop.sendBatch(self.packet_batch[0..batch_count]) catch {};
-                    batch_count = 0;
-                    continue; // retry current chunk
-                }
-                offset += pkt.segment_size;
-            }
-
-            if (batch_count > 0) {
-                self.io_loop.sendBatch(self.packet_batch[0..batch_count]) catch {};
-            }
-
-            // Buffer 未满，说明暂时没数据了
-            if (pkt.data.len < GSO_BUFFER_SIZE) break;
-        }
+    fn drive(ctx: *anyopaque) void {
+        castSelf(ctx).flush();
     }
 
     // =========================================================================
@@ -365,12 +326,18 @@ test "one client hosts several independent connections" {
     conn_second.close();
 }
 
-// test "AsyncClient" {
-//     var loop = try xev.Loop.init(.{});
-//     var client = try AsyncClient.init(std.testing.allocator, .{ .base = .{ .alpn = "lyune-gateway", .root_cert_file = "server.crt" } }, loop);
-
-//     client.setCallbacks(null, null)
-//     client.start();
-//     try loop.run(.until_done);
-
-// }
+test "a verified client without a trust store releases every failed handshake" {
+    const t = std.testing;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var client = try AsyncClient.init(t.allocator, .{
+        .base = .{ .max_connections = 1, .verify_cert = true },
+    }, &loop);
+    defer client.deinit();
+    client.start();
+    const dest = net.initIp4(.{ 127, 0, 0, 1 }, 59001);
+    for (0..3) |_| {
+        try t.expectError(error.ConnectFailed, client.connectAddress(dest, "localhost", null));
+        try t.expectEqual(0, quic_c.c.picoquic_current_number_connections(client.endpoint.getContext()));
+    }
+}

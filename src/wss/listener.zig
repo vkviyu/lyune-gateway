@@ -136,27 +136,25 @@ pub const Listener = struct {
         completion: *xev.Completion,
         result: xev.AcceptError!xev.TCP,
     ) xev.CallbackAction {
-        _ = loop;
-        _ = completion;
         const self = userdata orelse return .disarm;
         const client = result catch |err| {
             if (self.accepting) std.log.warn("[WSS] accept failed: {s}", .{@errorName(err)});
-            return if (self.accepting) .rearm else .disarm;
+            return foundation.readiness.repeat(loop, completion, self.accepting);
         };
 
         if (!self.accepting or self.connection_count >= self.context.config.max_connections) {
             _ = std.c.close(client.fd);
-            return if (self.accepting) .rearm else .disarm;
+            return foundation.readiness.repeat(loop, completion, self.accepting);
         }
 
         const connection = Connection.create(&self.context, client) catch |err| {
             std.log.warn("[WSS] cannot initialize accepted connection: {s}", .{@errorName(err)});
             _ = std.c.close(client.fd);
-            return .rearm;
+            return foundation.readiness.repeat(loop, completion, self.accepting);
         };
         self.insert(connection);
         connection.startRead();
-        return .rearm;
+        return foundation.readiness.repeat(loop, completion, self.accepting);
     }
 
     fn insert(self: *Listener, connection: *Connection) void {

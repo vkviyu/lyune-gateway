@@ -6,7 +6,6 @@ const AsyncClient = @import("../reactor/mod.zig").client.AsyncClient;
 const Session = @import("session.zig").Session;
 const Connection = quic.connection.Connection;
 const Event = quic.c.CallbackEvent;
-extern fn lyune_init_tls_providers() c_int;
 
 pub const Raw = struct {
     session: *Session,
@@ -19,7 +18,6 @@ pub const Raw = struct {
     pub fn init(self: *Raw, session: *Session, ip: []const u8, port: u16, sni: [:0]const u8, ca: [:0]const u8) !void {
         if (sni.len == 0 or ca.len == 0 or port == 0) return error.InvalidEndpoint;
         const addr = try std.Io.net.IpAddress.parseIp4(ip, port);
-        if (lyune_init_tls_providers() != 0) return error.TlsInitFailed;
         self.loop = try xev.Loop.init(.{});
         errdefer self.loop.deinit();
         self.session = session;
@@ -32,7 +30,6 @@ pub const Raw = struct {
             .verify_cert = true,
         } }, &self.loop);
         errdefer self.io.deinit();
-        quic.c.c.picoquic_set_client_cert_verification_policy(self.io.endpoint.getContext(), 1);
         self.handle = null;
         self.io.setCallbacks(self, onReady, onData, onClose);
         self.io.setStreamControlCallback(onControl);
@@ -41,11 +38,7 @@ pub const Raw = struct {
     }
 
     pub fn deinit(self: *Raw) void {
-        if (self.handle) |handle| {
-            var conn = Connection.fromRaw(handle);
-            conn.close();
-            self.io.flush();
-        }
+        if (self.handle) |handle| self.io.closeConnection(handle);
         const allocator = self.io.allocator;
         self.io.deinit();
         self.loop.deinit();
@@ -57,6 +50,7 @@ pub const Raw = struct {
     }
 
     pub fn request(self: *Raw, id: u64, data: []const u8) !void {
+        self.io.flushIfDue(self.handle);
         var conn = Connection.fromRaw(self.handle orelse return error.ConnectionClosed);
         try conn.streamWrite(id, data, true);
         self.io.flush();

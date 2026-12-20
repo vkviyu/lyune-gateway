@@ -39,7 +39,7 @@ Mac 阶段 M0–M18 已通过并冻结：除真实 SQLite IM 闭环外，`lyune/
 1. （已完成）回程映射由绝对超时改为空闲超时；Mac 120 秒活跃流通过，125 秒静默负对照在 60 秒明确返回 `backend response timeout`；deadline 使用 QUIC 单流 discard，不再关闭同连接的正常兄弟流；
 2. （已完成）后端响应写回后主动驱动客户端 QUIC；后端连接/接收池失败按连接精确回收 inflight 并立即回显，不再等待客户端 deadline；
 3. （已完成）认证响应只接纳一个合法的 OPEN，超限时取消单流，归还等待项、缓冲与配额。
-4. 将 UDP 动态发送数组替换为有界队列，明确满载策略和指标；
+4. （已完成）UDP 套接字使用有界 FIFO，忙时暂停从 picoquic 取包，客户端队列已有深度、峰值及满载拒绝计数。
 5. 设计客户端 → 网关 → 后端、后端 → 网关 → 客户端的端到端背压；
 6. （已完成本机回归）成员表已改为原子载荷与版本号发布，单槽一致性和序列号回绕有测试覆盖。
 7. 将热加载改为预分配/staging 后再 publish，兑现全有或全无语义。
@@ -53,7 +53,7 @@ Mac 阶段 M0–M18 已通过并冻结：除真实 SQLite IM 闭环外，`lyune/
 - `zig fmt --check build.zig src`；
 - `zig build test --summary all`。
 
-CI 暂不负责 release、镜像、部署或多平台矩阵。添加前先解决 BoringSSL 本地 path dependency 在干净 runner 上的可复现构建。
+CI 暂不负责 release、镜像、部署或多平台矩阵。OpenSSL 已固定正式源码与 Zig 内容哈希，构建环境需提供 Perl、Make 和目标平台的链接工具。
 
 随后把成本可控的冒烟场景接入独立集成任务，而不是把高成本场景全部塞进每次提交：
 
@@ -76,10 +76,10 @@ CI 暂不负责 release、镜像、部署或多平台矩阵。添加前先解决
 ## 阶段 5：性能验证与优化
 
 - 建立连接数、吞吐、流式延迟、广播扇出和内存预算基准；
-- 根据数据决定后端轮询是否改为事件驱动；
+- （已完成）后端回程改为每轮 I/O 完成后立即消费，已增加长维护间隔对照和[游戏 DATAGRAM 回归](game_regression.md)。
 - 评估 exchange/spill/inflight HashMap 的预分配或定容替代；
 - 评估 peer link 主动预热；
-- 优化发送队列和批量发送，验证 Linux/macOS 行为差异。
+- 在 Linux 实机复验同一套 QUIC 调度、批量发送和背压，比较 io_uring 与 macOS kqueue 的行为。
 
 ## 按需求再决定的能力
 

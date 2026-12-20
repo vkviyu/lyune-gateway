@@ -105,7 +105,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 
 ### reactor/ — 事件反应堆
 
-`ServerDriver` 采用 Reactor 模式：监听 `io/IoLoop` 的 UDP/定时器事件，驱动 `quic/Endpoint` 的「收包 → 协议处理 → 发包 → 定时器」循环，并向上回调连接/流事件；`AsyncClient` 用于网关主动连接后端。
+`ServerDriver` 采用 Reactor 模式：监听 `io/IoLoop` 的 UDP/定时器事件，驱动 `quic/Endpoint` 的「收包 → 协议处理 → 发包 → 定时器」循环，并向上回调连接/流事件；`AsyncClient` 用于网关主动连接后端。两者共用 [packet_pump.zig](../src/reactor/packet_pump.zig)，负责跨连接发包、分段、单轮预算和下一次唤醒。
 
 本层不含应用层业务逻辑（认证、路由键、后端选择都在 worker 层），但承担集群数据面选路：`routeInbound` 按 CID 归属把入站报文分派为「本 Worker 处理 / 同机跨 Worker 交接 / 跨节点隧道转发」——归属判断必须在报文进入 picoquic 之前完成，无法上移。
 
@@ -119,7 +119,7 @@ picoquic 的 Zig 封装。`Endpoint` 在 CID 回调中调用 `io/cid.zig` 签发
 
 [io/socket.zig](../src/io/socket.zig) 统一设置非阻塞和 close-on-exec 标志，负责端口绑定与实际地址查询。多 Worker 监听器复用端口，成员通信与转发隧道独占端口。
 
-`IoLoop` 基于 libxev（macOS kqueue / Linux io_uring），Linux 下 `sendmmsg` 批量发送。`reuseport` 提供内核态 CID 分流；`cid` 负责 CID v1 编解码；`handoff` 提供误分流兜底的有界包交接；`forward` 负责带 HMAC、目标绑定和防重放的 request/response 双向节点隧道 v1，其 Worker 本地回程状态见 `reactor/return_path.zig`。
+`IoLoop` 基于 libxev（macOS kqueue / Linux io_uring），Linux 下 `sendmmsg` 批量发送。[send_queue.zig](../src/io/send_queue.zig) 负责阻塞时留存报文。[readiness.zig](../src/foundation/readiness.zig) 统一 UDP、TCP accept 和 Worker 通知在 kqueue 上的重新注册。`reuseport` 提供内核态 CID 分流；`cid` 负责 CID v1 编解码；`handoff` 提供误分流兜底的有界包交接；`forward` 负责带 HMAC、目标绑定和防重放的 request/response 双向节点隧道 v1，其 Worker 本地回程状态见 `reactor/return_path.zig`。
 
 ### foundation/ — 基础设施
 

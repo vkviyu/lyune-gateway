@@ -61,12 +61,15 @@ if [[ ! "$port" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 echo "Testing $mode with Go Reactor on 127.0.0.1:$port"
+./validation/test-certs.sh "$work" peer
+LYUNE_PEER_TEST_CERT="$work/leaf.pem" LYUNE_PEER_TEST_KEY="$work/leaf.key" LYUNE_PEER_TEST_CA="$work/ca.pem" \
 LYUNE_REACTOR_TEST_PORT="$port" zig build install test client-sdk \
     -Doptimize="$mode" -Denable-integration-tests=true --summary all
 stop_reactor
+./validation/check-client-abi.sh
 
 # Each Go test starts its own gateway and loopback peers on ephemeral ports.
 packages=(./sdk/... ./reactor/... ./reactor/examples/im-sqlite/... ./client-agent/...)
-go -C validation vet -tags=integration "${packages[@]}"
+go -C validation vet -tags=integration,game "${packages[@]}"
 LYUNE_GATEWAY_BIN="$PWD/zig-out/bin/lyune_gateway" go -C validation test \
     -tags=integration -race -count=1 "${packages[@]}"

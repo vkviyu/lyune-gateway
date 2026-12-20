@@ -51,10 +51,11 @@ pub const GatewayWorker = struct {
     peer_links: ?peer_link.PeerLinks,
     session_acceptor: ?client_session.Acceptor = null,
 
-    // Backend receive polling timer.
-    backend_timer: xev.Timer,
-    backend_timer_completion: xev.Completion = undefined,
-    backend_poll_interval_ms: u64,
+    // Periodic maintenance is independent of socket readiness.
+    maintenance_due: bool = false,
+    maintenance_timer: xev.Timer,
+    maintenance_timer_completion: xev.Completion = undefined,
+    maintenance_interval_ms: u64,
     /// 事件循环是否仍应继续；停机时由本 Worker 线程清零。
     /// 用原子类型是为了让 pub 的 stop() 在被跨线程调用时也定义良好。
     running: std.atomic.Value(bool) = .init(false),
@@ -146,8 +147,8 @@ pub const GatewayWorker = struct {
         var message_async = try xev.Async.init();
         errdefer message_async.deinit();
 
-        const backend_timer = xev.Timer.init() catch return error.TimerInitFailed;
-        errdefer backend_timer.deinit();
+        const maintenance_timer = xev.Timer.init() catch return error.TimerInitFailed;
+        errdefer maintenance_timer.deinit();
 
         return .{
             .allocator = allocator,
@@ -157,8 +158,8 @@ pub const GatewayWorker = struct {
             .server_driver = server_driver,
             .peer_driver = peer_driver,
             .peer_links = peer_links,
-            .backend_timer = backend_timer,
-            .backend_poll_interval_ms = options.backend_poll_interval_ms,
+            .maintenance_timer = maintenance_timer,
+            .maintenance_interval_ms = options.backend_poll_interval_ms,
             .drain_timeout_us = @min(config.base.idle_timeout_ms *| std.time.us_per_ms, max_drain_timeout_us),
             .plane = try DataPlane.init(allocator, .{
                 .now_us = quic.c.currentTime,
@@ -181,7 +182,7 @@ pub const GatewayWorker = struct {
         self.plane.coordinator.packetRouter().setNotifier(self.plane.worker_id, null) catch {};
         self.plane.coordinator.messageRouter().setNotifier(self.plane.worker_id, null) catch {};
         self.plane.deinit();
-        self.backend_timer.deinit();
+        self.maintenance_timer.deinit();
         self.message_async.deinit();
         self.handoff_async.deinit();
         if (self.peer_links) |*links| links.deinit();
@@ -237,11 +238,24 @@ pub const GatewayWorker = struct {
             std.log.info("[CLUSTER] peer listener started on worker {}", .{self.plane.worker_id});
         }
         self.plane.backends.start();
-        self.scheduleBackendPoll(self.backend_poll_interval_ms);
+        self.scheduleMaintenance(self.maintenance_interval_ms);
 
         std.log.info("GatewayWorker loop running...", .{});
 
-        try self.event_loop.run(.until_done);
+        // Wait for I/O, then consume all completed backend events *outside*
+        // picoquic callbacks. Multiple responses share one client-side flush.
+        while (!self.event_loop.stopped()) {
+            try self.event_loop.run(.once);
+            if (!self.running.load(.acquire)) break;
+            responses.drainReady(&self.plane);
+            // Consume replies before expiring exchanges from the same turn.
+            if (self.maintenance_due) {
+                self.maintenance_due = false;
+                _ = responses.expire(&self.plane, self.plane.nowUs());
+            }
+            // Also covers peer deliveries, cross-worker handoffs and rehome.
+            self.server_driver.flushApplicationWrites();
+        }
     }
 
     /// 停止收发：清掉 running 并把 socket 从事件循环注销。
@@ -274,7 +288,7 @@ pub const GatewayWorker = struct {
 
     /// 观察停机请求并推进 drain。
     ///
-    /// 由后端轮询定时器在本 Worker 线程内调用，因此整套停机序列都发生在
+    /// 由维护定时器在本 Worker 线程内调用，因此整套停机序列都发生在
     /// 拥有这些状态的线程里——信号处理器只负责翻转一个原子标志。
     ///
     /// 顺序上先广播 left 并停止接受新连接，再等存量连接自然结束，最后才退出
@@ -302,19 +316,14 @@ pub const GatewayWorker = struct {
         self.event_loop.stop();
     }
 
-    /// 武装一次性的后端轮询定时器；每轮回调末尾自己续期。
-    fn scheduleBackendPoll(self: *Self, delay_ms: u64) void {
-        self.backend_timer.run(self.event_loop, &self.backend_timer_completion, delay_ms, Self, self, backendPollCallback);
+    /// 武装一次性的维护定时器；每轮回调末尾自己续期。
+    fn scheduleMaintenance(self: *Self, delay_ms: u64) void {
+        self.maintenance_timer.run(self.event_loop, &self.maintenance_timer_completion, delay_ms, Self, self, maintenanceCallback);
     }
 
-    /// 周期性泵：推进停机流程 + 收割后端响应，然后重新武装自己。
-    ///
-    /// 两次 running 检查不是冗余：第一次挡住已经停机的情况，第二次是因为
-    /// pollShutdown 可能刚好在本次调用里触发了停机，此时不该再续期。
-    ///
-    /// 末尾判断 completion 状态是为了不把同一个 completion 重复推入 xev 的提交队列
-    /// ——responses.poll 路径上可能已经间接续期过了。
-    fn backendPollCallback(
+    /// Only maintenance runs on this timer. Check shutdown again because
+    /// pollShutdown can stop the loop in this callback.
+    fn maintenanceCallback(
         ud: ?*Self,
         loop: *xev.Loop,
         completion: *xev.Completion,
@@ -335,19 +344,14 @@ pub const GatewayWorker = struct {
         self.logMetrics(now);
         self.plane.backends.maintain(now);
         self.maintenance.tick(&self.plane, now);
-        // 后端响应由独立的 UDP client + 本定时器收割，不经过面向客户端的
-        // ServerDriver 收包回调。因此 streamWrite 之后必须显式驱动一次服务端
-        // picoquic；否则字节会滞留到空闲连接最远 10 秒后的协议定时器。
-        if (responses.poll(&self.plane)) self.server_driver.flushApplicationWrites();
+        self.maintenance_due = true;
         // 推进退避中的对等链路。少了它，一条进入退避的链路只能等下一次跨节点投递
         // 来唤醒——而那次投递必然先失败一回，等于每个退避周期至少损失一帧。
         if (self.peer_links) |*links| links.poll(now);
         // 兜底回收静默太久的流式推送会话（后端既不发 eof 也不关流的情形）。
         egress.purgeExpiredSessions(&self.plane, now);
 
-        if (self.backend_timer_completion.state() != .active) {
-            self.scheduleBackendPoll(self.backend_poll_interval_ms);
-        }
+        self.scheduleMaintenance(self.maintenance_interval_ms);
         return .disarm;
     }
 
@@ -359,8 +363,9 @@ pub const GatewayWorker = struct {
 
         const clients = self.plane.conn_manager.stats();
         const pool_stats = self.plane.backends.poolStats();
+        const udp = self.server_driver.io_loop.pending.stats();
         std.log.info(
-            "[METRICS] worker={} clients={} exchanges={} frame_spills={} inflight_routes={} inflight_auth={} backend_connections={} recv_slots={}/{} pending_backend_failures={}",
+            "[METRICS] worker={} clients={} exchanges={} frame_spills={} inflight_routes={} inflight_auth={} backend_connections={} recv_slots={}/{} pending_backend_failures={} client_udp_pending={} client_udp_peak={} client_udp_rejected={}",
             .{
                 self.plane.conn_manager.workerId(),
                 clients.connections,
@@ -372,6 +377,9 @@ pub const GatewayWorker = struct {
                 pool_stats.recv_slots_used,
                 pool_stats.recv_slots_capacity,
                 pool_stats.pending_failures,
+                udp.pending,
+                udp.peak,
+                udp.rejected,
             },
         );
     }
@@ -392,19 +400,17 @@ pub const GatewayWorker = struct {
         completion: *xev.Completion,
         result: xev.Async.WaitError!void,
     ) xev.CallbackAction {
-        _ = loop;
-        _ = completion;
         const self = ud orelse return .disarm;
         _ = result catch |err| {
             err_handler.reportError(.transport, "Packet handoff notification failed", err);
-            return if (self.running.load(.acquire)) .rearm else .disarm;
+            return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
         };
 
         // 一次唤醒可能对应多个积压包，循环排空；notify 可能被合并，所以不能只处理一个。
         while (self.plane.coordinator.packetRouter().pop(self.plane.worker_id)) |packet| {
             self.server_driver.handleHandoffPacket(&packet);
         }
-        return if (self.running.load(.acquire)) .rearm else .disarm;
+        return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
     }
 
     /// 应用消息交接队列的唤醒回调；会被别的 Worker 线程调用，只做线程安全的 notify。
@@ -422,18 +428,16 @@ pub const GatewayWorker = struct {
         completion: *xev.Completion,
         result: xev.Async.WaitError!void,
     ) xev.CallbackAction {
-        _ = loop;
-        _ = completion;
         const self = ud orelse return .disarm;
         _ = result catch |err| {
             err_handler.reportError(.transport, "App message notification failed", err);
-            return if (self.running.load(.acquire)) .rearm else .disarm;
+            return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
         };
 
         while (self.plane.coordinator.messageRouter().pop(self.plane.worker_id)) |message| {
             egress.deliverHandoff(&self.plane, message.realm, message.session, message.bytes());
         }
-        return if (self.running.load(.acquire)) .rearm else .disarm;
+        return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
     }
 
     /// init 失败路径专用：关掉尚未交给 ServerDriver 的 socket。

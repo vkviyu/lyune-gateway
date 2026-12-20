@@ -12,13 +12,12 @@ const auth = @import("auth.zig");
 const egress = @import("egress.zig");
 const Recv = backend.transport.TransportRecv;
 
-/// Return true when the client driver may have new writes to flush.
-pub fn poll(plane: *DataPlane) bool {
-    if (plane.backends.idle()) return expire(plane, plane.nowUs());
+/// Run after an I/O turn, outside the callbacks that own the receive slots.
+/// An idle direct pool skips the registry traversal entirely.
+pub fn drainReady(plane: *DataPlane) void {
+    if (plane.backends.idle()) return;
     var it = plane.backends.entries();
     while (it.next()) |entry| drain(plane, entry.transport, entry.scope.realm);
-    _ = expire(plane, plane.nowUs());
-    return true;
 }
 
 /// The event borrows a slot from its transport. Release it exactly once, even

@@ -20,7 +20,21 @@ func (p *Peer) Push(ctx context.Context, targets []uint64, payload []byte) error
 	if err != nil {
 		return err
 	}
-	frame, err := protocol.NewOpen(protocol.DestPeer, 0, 0, protocol.ResponseNone, protocol.FlagEOF, body)
+	return p.send(ctx, protocol.DestPeer, 0, body)
+}
+
+// JoinGroup grants room membership to the specified connections. Tokens come
+// from ParseAuthContext on this gateway. As with Push, the write is asynchronous.
+func (p *Peer) JoinGroup(ctx context.Context, group uint64, members []protocol.ConnToken) error {
+	body, err := protocol.BuildGroupBinding(group, members)
+	if err != nil {
+		return err
+	}
+	return p.send(ctx, protocol.DestGateway, protocol.ControlJoinGroup, body)
+}
+
+func (p *Peer) send(ctx context.Context, dest protocol.DestKind, route uint8, body []byte) error {
+	frame, err := protocol.NewOpen(dest, 0, route, protocol.ResponseNone, protocol.FlagEOF, body)
 	if err != nil {
 		return err
 	}
