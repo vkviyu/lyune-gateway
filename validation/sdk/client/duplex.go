@@ -46,7 +46,7 @@ func (c *Client) OpenStream(ctx context.Context, group, routeKey uint8, first []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	wire, err := c.conn.OpenStreamSync(ctx)
+	wire, err := c.OpenBidiStream(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("open service stream: %w", err)
 	}
@@ -150,7 +150,7 @@ func (s *Stream) sendFrame(f *protocol.Frame) error {
 	if err := s.checkSend(); err != nil {
 		return err
 	}
-	if err := protocol.WriteFrame(s.wire, f); err != nil {
+	if err := writeFrame(s.wire, f, f.Header.Flags.IsEOF()); err != nil {
 		if s.ctx.Err() != nil {
 			return s.ctx.Err()
 		}
@@ -163,13 +163,6 @@ func (s *Stream) sendFrame(f *protocol.Frame) error {
 		return fmt.Errorf("send service frame: %w", err)
 	}
 	if f.Header.Flags.IsEOF() {
-		if err := FinishUpload(s.wire); err != nil {
-			s.Close()
-			if s.ctx.Err() != nil {
-				return s.ctx.Err()
-			}
-			return fmt.Errorf("finish upload: %w", err)
-		}
 		s.finish(true)
 	}
 	return nil

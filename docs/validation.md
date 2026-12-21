@@ -691,3 +691,28 @@ Direct 和 Core NATS 分别跑完完整 IM 回归。每轮通过 38 项前端与
 | 关闭额外观测再跑一轮 | 突发与错峰均为 60.00 Hz，全部通过 | 两组缺失、迟到、重复和乱序均为 0，P99 分别为 4.174 ms 和 0.477 ms |
 
 复验保留原有门槛。首次失败来自实测发送速率，单次样本不足以判断调度停顿的来源。最后一轮后端维护周期设为 250 ms 时，echo P50 为 203 µs，P95 为 242 µs。以上时延只描述本机回环。
+
+## Go 客户端 WSS 与 QUIC 回退
+
+2026-12-22 在 macOS arm64 本机验证，基线为 `0df51eb` 加工作区改动。`lyune/2`、`lyune.v2`、WSS 信封版本和原生 C ABI 均保持不变。入口为 [Go 客户端](go_sdk.md#go-客户端建连与回退) 和 [IM 验收脚本](../validation/run-client-sdk-im.sh)。
+
+```bash
+./validation/run-core-tests.sh Debug
+./validation/run-core-tests.sh ReleaseSafe
+./validation/run-nats-regression.sh
+SDK_GO_IM_RUNS=10 ./validation/run-client-sdk-im.sh --go-only
+SDK_GO_IM_RUNS=10 ./validation/run-client-sdk-im.sh --go-only --nats
+```
+
+每条 IM 命令独立启动网关、Reactor 和临时 SQLite。`SDK_GO_IM_RUNS` 默认 1，只控制 Go 群聊的重复次数。省略 `--go-only` 可同时跑 Node SDK。Go 使用实际 TLS 证书链和指定 Origin。UDP 回退用只收包、不响应握手的回环套接字复现，不改变本机网络设置。
+
+| 验证 | 结果 |
+| --- | --- |
+| [登录与群聊](../validation/client-agent/sdk_im_test.go) | QUIC 优先、WSS 直连和 UDP 超时回退 WSS 的三名用户进入同一群。错误密码被拒，typing 收到空 FIN。Direct 和 Core NATS 各连续通过 10 轮 |
+| 并发与恢复 | 每人并发发出 8 条消息，三人都按 ID 核对这 24 条推送和回执。另有 6 条顺序消息，覆盖离线期间发信、重新拨号、跨传输登录和恢复实时推送。每轮三份历史均与 30 条消息一致 |
+| 同一连接复用 | 两种传输各完成 294,912 字节双工分块、主动取消、缺失路由拒绝、心跳、65,535 字节 Ping 和 24 个并发 Ping |
+| [频道与控制](../validation/client-agent/game/sdk_interop_test.go) | 独立直连后端执行 QUIC 与 WSS 频道互发、后端数据报、99,000 字节增量组播和踢下线。两端均能识别 `client.ErrKicked` |
+| [方向独立性](../validation/client-agent/backend_halfclose_loopback_test.go) | 先读完服务端响应 FIN 仍能继续上传。对端 STOP 结束上传时，完整业务回复仍可读 |
+| 拨号与异常路径 | 本机 TLS 测试覆盖证书错误不回退、Host 与 SNI、Origin、子协议、握手取消、双路径错误、静默超时和关闭前最后一条通知。模拟对端下并发提交 160 个请求，核对流号与回复，和真实群聊的并发量分开统计 |
+
+Debug 和 ReleaseSafe 各通过 381 项 Zig 测试，另通过 C ABI、Go vet、Go 竞态和 NATS 集成检查。Go 客户端包可交叉编译至 Linux amd64/arm64、Windows amd64、macOS amd64、Android arm64 和 iOS arm64。以上交叉编译只覆盖 Go 包，其他平台的应用链接、设备联网和远程 Linux 测试尚未执行。

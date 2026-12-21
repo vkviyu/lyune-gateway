@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A separate gateway, Reactor and SQLite database for the native SDK acceptance run.
+# A separate gateway, Reactor and SQLite database for Go and Node SDK acceptance.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -44,8 +44,19 @@ wait_for_log() {
 }
 
 use_nats=false
-if [[ "${1:-}" == --nats ]]; then use_nats=true; shift; fi
-if (( $# )); then echo "Usage: $0 [--nats]" >&2; exit 2; fi
+go_only=false
+for arg in "$@"; do
+  case "$arg" in
+    --nats) use_nats=true ;;
+    --go-only) go_only=true ;;
+    *) echo "Usage: $0 [--nats] [--go-only]" >&2; exit 2 ;;
+  esac
+done
+go_im_runs=${SDK_GO_IM_RUNS:-1}
+if [[ ! "$go_im_runs" =~ ^[1-9][0-9]*$ ]]; then
+  echo 'SDK_GO_IM_RUNS must be a positive integer' >&2
+  exit 2
+fi
 export SDK_RAW_PORT=${SDK_RAW_PORT:-18443}
 wss_port=${SDK_WSS_PORT:-18444}
 backend_port=${SDK_REACTOR_PORT:-19443}
@@ -106,11 +117,15 @@ if [[ -z "${SDK_REACTOR_BIN:-}" ]]; then
 fi
 if [[ -z "${SDK_GATEWAY_BIN:-}" ]]; then zig build -Doptimize=ReleaseSafe; fi
 gateway=${SDK_GATEWAY_BIN:-"$root/zig-out/bin/lyune_gateway"}
-node bindings/node/build.mjs
-node --test validation/client-sdk.test.mjs
+if [[ "$go_only" == false ]]; then
+  node bindings/node/build.mjs
+  node --test validation/client-sdk.test.mjs
+fi
 if [[ "$use_nats" == false ]]; then
+  interop='^Test(Go|Native)Interop$'
+  if [[ "$go_only" == true ]]; then interop='^TestGoInterop$'; fi
   LYUNE_GATEWAY_BIN="$gateway" LYUNE_SDK_CERT_DIR="$work" SDK_WSS_PORT="$wss_port" \
-    go -C validation/client-agent test -tags=game,sdkinterop -count=1 -v -run '^TestNativeInterop$' ./game
+    go -C validation/client-agent test -race -tags=game,sdkinterop -count=1 -v -run "$interop" ./game
 fi
 "$reactor" --config "$work/im-reactor.json" > "$work/reactor.log" 2>&1 &
 pids+=("$!")
@@ -120,6 +135,9 @@ default_gateway_pid=$!
 pids+=("$default_gateway_pid")
 wait_for_log "$default_gateway_pid" "$work/gateway.log" "[WSS] listener started"
 wait_for_log "$default_gateway_pid" "$work/gateway.log" "[BACKEND] transport ready"
+
+go -C validation/client-agent test -race -tags=sdkinterop -count="$go_im_runs" -v -run '^TestGoSDKIM$' .
+if [[ "$go_only" == true ]]; then exit 0; fi
 
 node validation/client-sdk-im.cjs
 if [[ -n "${ELECTRON_BIN:-}" ]]; then

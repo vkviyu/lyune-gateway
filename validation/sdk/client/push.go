@@ -7,7 +7,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/sequence"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
@@ -118,20 +117,15 @@ func ReadPeerPush(r io.Reader) (Push, error) {
 
 func (c *Client) acceptPushes() {
 	for {
-		stream, err := c.conn.AcceptStream(c.conn.Context())
+		stream, err := c.conn.accept(context.Background())
 		if err != nil {
-			c.mu.Lock()
-			if c.closedErr == "" {
-				c.closedErr = fmt.Sprint(context.Cause(c.conn.Context()))
-			}
-			c.mu.Unlock()
 			return
 		}
 		go c.readPushStream(stream)
 	}
 }
 
-func (c *Client) readPushStream(stream *quic.Stream) {
+func (c *Client) readPushStream(stream RequestStream) {
 	defer stream.Close()
 	complete, err := c.consumeIncoming(stream)
 	if !complete {

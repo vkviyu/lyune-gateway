@@ -43,6 +43,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 | NATS 中继与服务端适配器 | [网关](../src/backend/nats) 与 [Go SDK](../validation/sdk/backend/nats) | `factory.zig`、`transport.zig`、`request.zig`、`broker.zig` 及 `server.go` |
 | 直连副本与后端调度 | [src/backend/mod.zig](../src/backend/mod.zig) | `router.zig`、`direct.zig`、`replica.zig` 和 `integration_test.zig` |
 | 原生客户端及语言绑定 | [src/client/mod.zig](../src/client/mod.zig) | `src/client_sdk.zig`、`src/client/lyune_client.h` 和 `bindings/node/` |
+| Go 客户端传输 | [sdk/client](../validation/sdk/client) 与 [internal/wss](../validation/sdk/internal/wss) | `dial.go` 决定建连和回退，`transport.go` 统一流操作，[protocol/wss.go](../validation/sdk/protocol/wss.go) 编解码信封 |
 | Go 客户端、后端及示例应用 | [validation/go.work](../validation/go.work) | [Go SDK](go_sdk.md)、`validation/client-agent/`、`validation/reactor/`、`validation/web-client/` |
 
 ## 4. 网关组件职责

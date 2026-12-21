@@ -1,6 +1,6 @@
 # Lyune Validation Client Agent
 
-这是浏览器旁的轻量 Go 验证代理，用于 Mac 与 Linux 两阶段真实环境验证。浏览器不能直接打开自定义 ALPN `lyune/2` 的原生 QUIC，因此代理引用共享的 [Go SDK](../../docs/go_sdk.md) 中的 `sdk/protocol` 与 `sdk/client`，由 `internal/agent` 在其之上暴露本地 HTTP API 与 Gateway 互操作；Gateway 与 Reactor 之间仍是另一段真实 QUIC。
+这是浏览器旁的轻量 Go 验证代理，用于 Mac 与 Linux 两阶段真实环境验证。浏览器不能直接打开自定义 ALPN `lyune/2` 的原生 QUIC，因此代理引用共享的 [Go SDK](../../docs/go_sdk.md) 中的 `sdk/protocol` 与 `sdk/client`，由 `internal/agent` 在其之上暴露本地 HTTP API 与 Gateway 互操作；Gateway 根据路由选择 Direct QUIC 或 Core NATS 连接 Reactor。
 
 两类入口同时保留：
 
@@ -24,6 +24,10 @@ go run . --config config/client-agent.json
 ```
 
 `gateway_address` 是 Gateway 的 UDP/QUIC 地址，`server_name` 必须匹配 Gateway 证书的 SAN。只有开发自签名证书无法在本机信任时才使用 `insecure_skip_verify: true`。agent 只应监听 loopback，不是远程管理 API，也不是生产客户端 SDK。
+
+## Go 客户端独立验证
+
+Go 应用可以直接拨号 WSS 或配置 QUIC 优先和 WSS 回退。浏览器的 Raw QUIC 验证代理仍只负责 QUIC。运行 `./validation/run-client-sdk-im.sh --go-only`，可在独立网关与临时数据库上复验 [三用户 IM](sdk_im_test.go) 和 [跨传输频道与组播](game/sdk_interop_test.go)。追加 `--nats` 时只运行 Core NATS 后端的 IM 场景。
 
 ## 代码入口
 

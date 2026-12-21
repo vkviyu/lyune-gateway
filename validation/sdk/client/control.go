@@ -34,8 +34,8 @@ func (c *Client) Authenticate(ctx context.Context, credentials []byte) (AuthGran
 		return AuthGrant{}, fmt.Errorf("parse auth grant: %w", err)
 	}
 	c.mu.Lock()
-	c.destID = destID
-	c.ttl = ttl
+	c.status.DestID = destID
+	c.status.AdmissionTTL = ttl
 	c.mu.Unlock()
 	return AuthGrant{
 		DestID:     destID,

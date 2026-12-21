@@ -3,6 +3,7 @@ module github.com/vkviyu/lyune-gateway/validation/sdk
 go 1.25.1
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats.go v1.53.0
 	github.com/nats-io/nkeys v0.4.17

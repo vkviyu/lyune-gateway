@@ -34,6 +34,8 @@ UDP `127.0.0.1:8443`；两个 listener 可同时工作。
 
 [浏览器实现](../validation/web-client/src/wss) 将握手、逻辑流、信封和帧拆开，`wss_session.ts` 只对接 IM 命令与事件。Zig 客户端通过 [src/client/wss.zig](../src/client/wss.zig) 接收宿主送入的完整二进制消息。
 
+[Go 客户端](go_sdk.md#go-客户端建连与回退) 通过 [internal/wss](../validation/sdk/internal/wss) 建立 TLS 和 HTTP Upgrade，用一个读取循环和一个写入循环调度逻辑流。`gorilla/websocket` 负责 WebSocket，标准库实现的 [protocol/wss.go](../validation/sdk/protocol/wss.go) 负责编解码每条 Lyune 记录。QUIC 和 WSS 共用 `sdk/client` 中的认证、请求和推送逻辑。
+
 ## 2. 握手边界
 
 - TLS 使用与 Raw QUIC listener 相同的证书和私钥；HTTP `Host` 必须与 TLS SNI

@@ -6,7 +6,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
@@ -83,15 +82,15 @@ func (c *Client) Exchange(parent context.Context, request *protocol.Frame) (*pro
 type requestStream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	stream *quic.Stream
+	stream RequestStream
 }
 
 func (c *Client) openRequest(parent context.Context, timeout time.Duration) (requestStream, error) {
 	ctx, cancel := withDefaultTimeout(parent, timeout)
-	stream, err := c.conn.OpenStreamSync(ctx)
+	stream, err := c.OpenBidiStream(ctx)
 	if err != nil {
 		cancel()
-		return requestStream{}, fmt.Errorf("open QUIC stream: %w", err)
+		return requestStream{}, fmt.Errorf("open gateway stream: %w", err)
 	}
 	return requestStream{ctx: ctx, cancel: cancel, stream: stream}, nil
 }

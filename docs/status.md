@@ -35,7 +35,7 @@
 ### SDK 和验证应用
 
 - [原生 SDK](client_sdk.md) 的 Zig 会话独立管理上传和回复。C ABI v1 提供 18 个函数。Node/Electron 可以按整条消息、异步迭代器或底层事件使用，支持双工、增量推送、频道绑定和 DATAGRAM。
-- [Go SDK](go_sdk.md) 提供完整请求、增量读写、帧编解码三种调用层次。Reactor 支持单帧、限长聚合与流式处理。Direct 和 NATS 共用 `Peer` 的定向推送、组播、投递报告与连接控制。SQLite、账号和群聊逻辑留在 IM 示例。
+- [Go SDK](go_sdk.md) 支持 Raw QUIC、直连 WSS 和 QUIC 建连不可达时回退 WSS。两条链路共用认证、完整请求、双工流、推送和频道 API。断线后由应用重新认证、补历史，SDK 不重放业务消息。Reactor 支持单帧、限长聚合与流式处理。Direct 和 NATS 共用 `Peer` 的定向推送、组播、投递报告与连接控制。SQLite、账号和群聊逻辑留在 IM 示例。
 - React 界面共用会话接口和房间状态逻辑。WSS 直连网关，Raw QUIC 通过 Go 代理。历史记录、发送回执和实时推送按消息编号去重。
 
 ### 多 Worker 与集群

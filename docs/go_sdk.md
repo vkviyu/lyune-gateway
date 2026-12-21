@@ -4,9 +4,10 @@
 
 | 包 | 职责 |
 | --- | --- |
-| `sdk/protocol` | 使用标准库读写 OPEN/DATA、DATAGRAM、组成员与频道绑定，定义认证、生命周期和推送前缀。 |
+| `sdk/protocol` | 使用标准库读写 OPEN/DATA、WSS 信封、DATAGRAM、组成员与频道绑定，定义认证、生命周期和推送前缀。 |
 | `sdk/internal/sequence` | 只在 SDK 内部使用。客户端和后端复用同一套 OPEN 首帧与 DATA 续帧读取检查。 |
-| `sdk/client` | 建立客户端会话，处理认证、交换、推送与流半关闭。 |
+| `sdk/internal/wss` | 管理 TLS 升级、WebSocket 读写、逻辑流和有界队列。 |
+| `sdk/client` | 选择 QUIC 或 WSS，统一处理认证、交换、推送与流半关闭。 |
 | `sdk/backend` | 接受网关连接，为每个交换提供独立的请求读取、响应写入和停止上传能力。 |
 | `sdk/backend/nats` | 按路由订阅 Core NATS，管理副本绑定、双向收尾、背压与推送报告。 |
 | `reactor` | 将认证、业务路由、流式处理和生命周期事件分派给调用方注册的函数。 |
@@ -17,6 +18,56 @@
 Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/DATA 字节样本，便于发现帧布局漂移。[协议样本](../validation/sdk/protocol/testdata/service-stream.bin)
 
 本地工作区使用 `validation/go.work` 同时开发四个模块。常规服务只引用 reactor 或 sdk/backend，SQLite 驱动属于示例模块。
+
+## Go 客户端建连与回退
+
+导入 `github.com/vkviyu/lyune-gateway/validation/sdk/client`。Go 应用可以直接连网关，不依赖浏览器、client-agent、Node 或原生动态库。
+
+| 传给 `client.Dial` 的地址 | 连接策略 |
+| --- | --- |
+| 只填 `Address` | 只拨 Raw QUIC，保持已有 Go 调用的行为 |
+| 只填 `WSS` | 直接使用 TLS 上的 WebSocket，跳过 UDP |
+| 同时填两项 | 先尝试 QUIC，网络不可达或握手超时后尝试一次 WSS |
+| 都不填 | 返回配置错误 |
+
+下面的地址对应 [本地 IM 配置](../config/validation-im-macos.json)。`roots` 是用 `x509.NewCertPool()` 创建并用 `AppendCertsFromPEM` 导入仓库 `server.crt` 的证书池。检查导入结果。公网可信证书可用系统根证书池，传 `nil` 即可。`credentials` 是后端约定的字节，SQLite 示例使用带 `action`、`username`、`password` 的 JSON。
+
+```go
+func login(ctx context.Context, roots *x509.CertPool, credentials []byte,
+    onPush func(client.Push)) (*client.Client, client.AuthGrant, error) {
+    c, err := client.Dial(ctx, client.DialConfig{
+        Address:    "127.0.0.1:8443",
+        ServerName: "localhost",
+        RootCAs:    roots,
+        WSS: &client.WSSConfig{
+            URL:    "wss://localhost:8444/lyune/v2",
+            Origin: "http://localhost:5173",
+        },
+    }, client.Options{OnPush: onPush})
+    if err != nil { return nil, client.AuthGrant{}, err }
+    grant, err := c.Authenticate(ctx, credentials)
+    if err != nil {
+        c.Close("authentication failed")
+        return nil, client.AuthGrant{}, err
+    }
+    return c, grant, nil
+}
+```
+
+成功后由调用方在退出登录时调用 `c.Close("logout")`。从 `grant.Opaque` 解析业务会话，`grant.DestID` 标识网关的推送目标。`c.Transport()` 返回 `client.TransportQUIC` 或 `client.TransportWSS`。`c.Status()` 包含实际地址、TLS ALPN 和 WSS 子协议。只有 QUIC 失败且 WSS 成功时，`FallbackReason` 才有内容。
+
+### 拨号边界
+
+- 显式设置 `ServerName` 可让两个入口使用同一证书身份和 realm。URL 指向 IP 时必须用 `ServerName` 指定域名，供 WSS 设置 TLS SNI 和 HTTP Host。`WSS.URL` 只接受 `wss://`，省略路径时自动补 `/lyune/v2`，升级须协商 `lyune.v2`。`Origin` 需匹配网关白名单，只有监听器允许缺省时可以省略。
+- `Timeout` 默认 8 秒，包含解析、QUIC 和 WSS 两次尝试。调用方更早的截止时间优先。双入口下 `QUICAttemptTimeout` 默认取 1.5 秒和剩余总时间一半中的较小值。显式设定时需给 WSS 留出时间。已取消或总时间耗尽时不会继续拨号。
+- 可回退的失败包括 DNS 解析失败、UDP 不可用、网络不可达和 QUIC 尝试超时。地址格式错误、证书或主机名校验失败、ALPN 不匹配、对端明确拒绝均直接返回。两个入口都失败时用 `errors.As` 取得 `*client.DialError` 的 `QUIC` 与 `WSS` 字段。认证发生在建连后，错误密码不会触发回退。
+- `KeepAlivePeriod` 默认 10 秒。WSS 客户端用 WebSocket Ping/Pong 保活，三个周期没有 Pong 会终止连接。应用层 `Ping` 与 `Heartbeat` 仍可用于网关检查。
+
+### IM 断线处理
+
+连接建立后固定使用一条传输，不会在后台切换、自动重新登录或重发消息。监听 `c.Closed()`，用 `errors.Is(c.CloseCause(), client.ErrKicked)` 识别被踢下线，用 `client.ErrRedirected` 识别重定向。`OnControl` 可以接收网关通知，关闭和通知可能同时发生。
+
+普通断线后，应用可退避重拨，再次认证并恢复频道绑定。推送回调可能并发执行，应用应按业务消息 ID 合并实时推送与历史。发送失败时，消息可能已经落库，重试需业务幂等键或先查历史确认。详见[三用户混合传输联调](../validation/client-agent/sdk_im_test.go)。
 
 ## 先选调用方式
 
@@ -29,11 +80,11 @@ Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/
 | 单帧请求，逐块读取回复 | `RequestStream` 或 `RequestTo` | `HandleStream` 配合 `Respond` 或 `RespondFrom` |
 | 边上传边接收 | `OpenStream` 配合 `Send`、`End`、`Recv` | `HandleStream` 配合 `Open.Body`、`ReadData`、`Respond` |
 | 接收后端推送 | `Options.OnPush` 或 `OnPushStream` | `Peer.Push`、`Multicast` 及其流式和回报方法 |
-| 自行处理帧或接入传输 | `Exchange`、`Conn`、`ExchangeOnStream`、`protocol` | `WriteFrame`、`Peer.SendFrames`、`backend.Stream`、`ServeExchange` |
+| 自行处理帧或接入传输 | `Exchange`、`OpenBidiStream`、`AcceptStream`、`ExchangeOnStream`、`protocol` | `WriteFrame`、`Peer.SendFrames`、`backend.Stream`、`ServeExchange` |
 
 ### 客户端请求
 
-下面假设 `c` 已经通过 `client.Dial` 建立连接，并完成该 realm 所要求的认证。使用 `errors.As` 可以分别识别 `*client.AuthError`（后端拒绝凭据）和 `*client.GatewayError`（网关拒绝这次交换）。`Heartbeat` 只检查网关存活，`Ping` 回显载荷。Go 客户端使用 Raw QUIC，WSS 客户端入口见[原生 SDK](client_sdk.md)。
+下面假设 `c` 已经通过 `client.Dial` 建立连接，并完成该 realm 所要求的认证。使用 `errors.As` 可以分别识别 `*client.AuthError`（后端拒绝凭据）和 `*client.GatewayError`（网关拒绝这次交换）。`Heartbeat` 只检查网关存活，`Ping` 回显载荷。QUIC 和 WSS 共用以下接口。
 
 ```go
 func ask(ctx context.Context, c *client.Client, prompt []byte, dst io.Writer) error {
@@ -68,21 +119,27 @@ func upload(ctx context.Context, c *client.Client, meta []byte, content io.Reade
 ## 协议与处理器边界
 
 - [frame.go](../validation/sdk/protocol/frame.go) 构造并验证帧，保留位错误在构造时返回。`codec.go` 负责读写。`body.go` 与 `targets.go` 维护准入、生命周期和目标列表等前缀。
-- [客户端](../validation/sdk/client) 的 `dial.go` 配置连接，`control.go` 处理认证和 Ping，`request.go` 选择请求接口，`duplex.go` 管理双向流，`stream.go` 保留直接操作 QUIC 流的低级方法，`push.go` 读取网关主动流。客户端 context 被取消时，在阻塞的读写上也会生效。
+- [客户端](../validation/sdk/client) 的 `dial.go` 配置连接，`control.go` 处理认证和 Ping，`request.go` 选择请求接口，`duplex.go` 管理双向流，`transport.go` 适配两种传输，`stream.go` 实现低级流操作，`push.go` 读取网关主动流。客户端 context 被取消时，在阻塞的读写上也会生效。
 - [后端](../validation/sdk/backend) 的 `server.go` 负责监听与连接寿命。`exchange.go` 独立维护请求与响应状态。`handler.go` 在处理器返回时收尾。要求响应却未发送首帧时，SDK 返回通用错误。已发送部分响应后失败时，仅重置该流。
 - [Peer.Push](../validation/sdk/backend/peer.go) 将 `[]uint64` 的目标列表和业务字节组成 `.peer` 单帧推送。调用成功只表示传输层接纳了这次写入。业务需要送达确认时应单独定义确认机制。
 - [可嵌入 Reactor](../validation/reactor) 的 `reactor.go` 注册并分派路由，`control.go` 处理认证与生命周期。该模块不依赖 SQLite 或 IM 示例。
 
-## QUIC 拨号与房间 DATAGRAM
+## 低级流与频道数据报
 
-`client.DialConn` 根据解析出的目的 IP 选择 udp4 或 udp6，证书校验使用原始主机名或显式 `ServerName`。拨号失败或会话结束后释放 UDP 套接字。`client.Dial` 复用这条连接路径。
+需要自行读写帧时，通过 `c.OpenBidiStream(ctx)` 开流。申请成功后及时写完 OPEN 或取消两个方向。WSS 按流号顺序提交完整 OPEN，各流的 DATA 可以交错。`c.AcceptStream(ctx)` 用于手动接收主动流，请勿与 `OnPush`、`OnPushStream` 或 `OnControl` 同时使用。低级流的 context 只约束申请或接收操作，后续可用 `SetReadDeadline` 和 `SetWriteDeadline` 分设读写截止时间，或用 `SetDeadline` 同时设置。需要中止某个方向时调用 `CancelRead` 或 `CancelWrite`。读完推送需用 `Close` 返回空 FIN。
+
+`client.DialConn` 专用于 QUIC，按目的地址选择 udp4 或 udp6，拨号失败或会话结束后释放 UDP 套接字。WSS 上 `c.Conn()` 返回 `nil`，`c.ActiveConn()` 返回 `client.ErrNotQUIC`。WSS 信封编解码见 [protocol/wss.go](../validation/sdk/protocol/wss.go)。
+
+WSS 每个方向最多 64 条活跃逻辑流，本地开流满额后等待空位或 context 取消。单流未读上限为 128 条记录或 1 MiB，每连接未读载荷上限为 8 MiB。超限流返回 `client.ErrWSSSlowReader`，其他流仍可收发。详见 [WSS 传输](wss_transport.md)。
+
+### 房间数据报
 
 1. 后端从认证上下文取得 `ConnToken`，通过 `Peer.JoinGroup(ctx, groupID, tokens)` 发送加组控制帧。成功返回表示该控制帧已被提交，网关异步应用成员关系。
 2. 客户端调用 `c.BindChannel(ctx, channel, groupID)` 并等待回执。先于成员变更到达的绑定会被拒绝。每条连接独立选择 0 到 7 号频道，同一组的两台设备可分别使用 2 和 6。
 3. 使用 `c.SendDatagram(channel, payload)` 和 `c.ReceiveDatagram(ctx)`。后端可调用 `peer.MulticastDatagram(ctx, groupIDs, payload)`。应用需要遵守协商大小并容忍丢失、乱序和过期。
 4. `c.UnbindChannel(ctx, channel)` 解除本机映射。后端调用 `peer.LeaveGroup(ctx, groupID, tokens)` 撤销成员资格。低级接口保留 `protocol.BuildChannelBinding`、`AppendDatagram` 和 `ParseDatagram`，同一连接只启用一个数据报读取循环。
 
-完整示例见[认证与加组](../validation/client-agent/game/room_test.go)、[收发与计时](../validation/client-agent/game/game_test.go)和[运行说明](game_regression.md)。游戏测试走 Raw QUIC，WSS 的临时消息使用已有的传输封装。
+完整示例见[认证与加组](../validation/client-agent/game/room_test.go)、[收发与计时](../validation/client-agent/game/game_test.go)和[运行说明](game_regression.md)。游戏性能测试走 Raw QUIC。[混合频道测试](../validation/client-agent/game/sdk_interop_test.go) 验证 QUIC DATAGRAM 与 WSS EPHEMERAL 互通。WSS 的 1,200 字节限制包含 2 字节频道头，队列繁忙时可返回 `client.ErrWSSQueueFull`。WSS 经过 TCP，存在队头阻塞，适合允许丢弃的短时状态。
 
 ## 接入业务服务
 
@@ -188,6 +245,13 @@ cfg.Options = []nats.Option{
 ```sh
 ./run-im-demo.sh
 go -C validation test ./sdk/... ./client-agent/... ./reactor/... ./reactor/examples/im-sqlite/...
+```
+
+单独验证 Go App 链路时运行下面任一条命令。脚本通过 Node 生成隔离配置，`--go-only` 跳过 Node 原生绑定的构建与测试。每轮使用临时证书、测试账号和独立 SQLite 库，不要求修改系统钥匙串。
+
+```sh
+./validation/run-client-sdk-im.sh --go-only
+./validation/run-client-sdk-im.sh --go-only --nats
 ```
 
 在其他本地 Go 项目复用时，把业务模块与本仓库的 `validation/reactor`、`validation/sdk` 加入同一个 Go workspace，或在业务项目的 `go.mod` 中为需要的本地模块配置 `replace`。示例的 `go.mod` 展示了独立构建用的相对路径。[示例注册入口](../validation/reactor/examples/im-sqlite/im/service.go) 只组装应用处理器。认证和账户见 `auth.go` 与 `accounts.go`，命令分派见 `commands.go`，群权限、历史、在线租约和推送分别见 `groups.go`、`messages.go`、`presence.go` 和 [delivery.go](../validation/reactor/examples/im-sqlite/im/delivery.go)。`store.go` 负责 SQLite 连接与表结构。

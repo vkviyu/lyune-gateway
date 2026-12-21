@@ -1,5 +1,7 @@
 # 原生客户端 SDK
 
+本文介绍 Zig 核心、C ABI 和 Node / Electron 绑定。Go 应用可直接使用 [Go 客户端 SDK](go_sdk.md#go-客户端建连与回退)，其中包含完整的 WSS 拨号、逻辑流和 QUIC 建连回退。
+
 Electron 桌面端的连接由主进程持有。渲染进程通过 preload 暴露的业务方法登录、发消息、订阅推送。Flutter、KMP、React Native 等原生宿主可以绑定同一份 C 头文件。当前可运行的绑定是 Node / Electron。
 
 ```text
@@ -69,7 +71,7 @@ ELECTRON_BIN="/path/to/Electron.app/Contents/MacOS/Electron" ./validation/run-cl
 
 脚本启动独立的 Gateway 和 Go Reactor，生成临时 P-256 CA、多域名证书以及两个独立 SQLite 数据库，保留现有 IM demo 配置。默认使用 UDP 18443、TCP 18444、UDP 19443 和 19444。可分别用 `SDK_RAW_PORT`、`SDK_WSS_PORT`、`SDK_REACTOR_PORT`、`SDK_SECOND_REACTOR_PORT` 覆盖。如需指定已经构建的二进制，使用 `SDK_GATEWAY_BIN` 和 `SDK_REACTOR_BIN`。运行失败时日志和数据库留在打印出的临时目录，成功后自动清理。
 
-验收用两个用户注册、建群、入群，双向发送消息，并将推送 ID 与 SQLite 历史逐条核对。另测错误密码、并发请求、单请求取消、typing 的空 FIN、UDP 无响应时的 WSS 回退、错误主机名和不受信任的签发者。仓库 IM demo 的 `server.crt` 是自签的服务端叶证书，本次 Raw 客户端使用验证链的 CA 文件；验收脚本会准备完整链。
+默认脚本还会先运行 Go 三用户混合群聊，`--go-only` 可单独验证 Go 链路。Node 验收用两个用户注册、建群、入群，双向发送消息，并将推送 ID 与 SQLite 历史逐条核对。另测错误密码、并发请求、单请求取消、typing 的空 FIN、UDP 无响应时的 WSS 回退、错误主机名和不受信任的签发者。仓库 IM demo 的 `server.crt` 是自签的服务端叶证书，本次 Raw 客户端使用验证链的 CA 文件；验收脚本会准备完整链。
 
 两个模式都检查打包后的 Node 接口、上传结束前收到回复、双向传输超过聚合上限的数据、单向接口和迭代中断。`--nats` 在本地启动 Core NATS，端口由 `SDK_NATS_PORT` 指定，默认 14222。NATS 多 realm 与故障回归由 `./validation/run-nats-regression.sh` 单独覆盖。
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -12,7 +13,7 @@ import (
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
-// RequestStream describes a bidirectional QUIC stream whose read and write sides can be
+// RequestStream describes a bidirectional stream whose read and write sides can be
 // closed or canceled independently. *quic.Stream implements it. Callers can also
 // provide their own streams, including test streams that simulate errors and
 // half-closes.
@@ -25,16 +26,26 @@ type RequestStream interface {
 	CancelWrite(quic.StreamErrorCode)
 }
 
+// BidiStream is the low-level stream returned by OpenBidiStream and
+// AcceptStream. Deadlines are independent and can interrupt blocked I/O.
+// A zero time clears a deadline. Context tracks the local send direction.
+type BidiStream interface {
+	RequestStream
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
 // RemoteStreamError reports whether the peer canceled a stream direction, for example
 // with STOP_SENDING or RESET_STREAM. A peer can stop an upload and still send a
 // complete response, so a remote write-side error allows the caller to continue
 // reading.
 func RemoteStreamError(err error) bool {
 	var streamErr *quic.StreamError
-	return errors.As(err, &streamErr) && streamErr.Remote
+	var wssErr *WSSStreamError
+	return errors.As(err, &streamErr) && streamErr.Remote || errors.As(err, &wssErr) && wssErr.Remote
 }
 
-// FinishUpload closes the send side with a QUIC FIN. If a remote STOP_SENDING has
+// FinishUpload closes the send side with a transport FIN. If a remote STOP_SENDING has
 // already ended the upload, it returns nil so the caller can still read the response.
 //
 // quic-go may report the remote stream error from Close or as the cancellation cause in
@@ -92,11 +103,11 @@ func abort(stream RequestStream) {
 }
 
 func upload(stream RequestStream, request *protocol.Frame) error {
-	if err := protocol.WriteFrame(stream, request); err != nil && !RemoteStreamError(err) {
+	if err := writeFrame(stream, request, true); err != nil {
+		if RemoteStreamError(err) {
+			return FinishUpload(stream)
+		}
 		return fmt.Errorf("write request: %w", err)
-	}
-	if err := FinishUpload(stream); err != nil {
-		return fmt.Errorf("finish request: %w", err)
 	}
 	return nil
 }
@@ -114,10 +125,11 @@ func isInvalidResponse(err error) bool {
 		errors.Is(err, sequence.ErrExpectedOpen) || errors.Is(err, sequence.ErrExpectedData) ||
 		errors.Is(err, protocol.ErrUnknownFrameType) || errors.Is(err, protocol.ErrUnknownDestKind) ||
 		errors.Is(err, protocol.ErrUnknownResponse) || errors.Is(err, protocol.ErrReservedBits) ||
-		errors.Is(err, io.ErrUnexpectedEOF)
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sequence.ErrTrailingBytes) ||
+		errors.Is(err, os.ErrDeadlineExceeded)
 }
 
-// ExchangeOnStream sends one request frame and reads one response frame. It applies the
+// ExchangeOnStream sends one request frame and reads one frame through FIN. It applies the
 // context deadline to the stream and uses FinishUpload to close the send side. If the
 // response lacks FlagEOF, it cancels the read side and returns an error.
 func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) (*protocol.Frame, error) {
@@ -131,7 +143,7 @@ func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protoc
 			return errMissingEOF
 		}
 		response = first
-		return nil
+		return sequence.Finish(stream)
 	})
 	if err != nil {
 		return nil, err
@@ -160,7 +172,7 @@ func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *prot
 			}
 			body = append(body, chunk.Body...)
 		}
-		return nil
+		return sequence.Finish(stream)
 	})
 	if err != nil {
 		return protocol.Header{}, nil, err
@@ -181,6 +193,12 @@ func SendNoResponseOnStream(ctx context.Context, stream RequestStream, request *
 			return fmt.Errorf("finish no-response exchange: %w", err)
 		}
 		if response.Header.DestKind == protocol.DestGateway && response.Header.RouteKey == protocol.ControlGatewayError {
+			if !response.Header.Flags.IsEOF() {
+				return errMissingEOF
+			}
+			if err := sequence.Finish(stream); err != nil {
+				return err
+			}
 			return &GatewayError{Reason: string(response.Body)}
 		}
 		return errUnexpectedResponse

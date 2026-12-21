@@ -43,13 +43,16 @@ func ReadData(r io.Reader) (*protocol.Frame, error) {
 	return f, nil
 }
 
+// ErrTrailingBytes indicates data after an application EOF.
+var ErrTrailingBytes = errors.New("trailing bytes after final frame")
+
 // Finish consumes the transport FIN even if it arrived after the last frame.
 // QUIC keeps a receive stream alive until the application consumes that FIN.
 func Finish(r io.Reader) error {
 	var trailing [1]byte
 	n, err := io.ReadFull(r, trailing[:])
 	if n > 0 {
-		return errors.New("trailing bytes after final frame")
+		return ErrTrailingBytes
 	}
 	if err == io.EOF {
 		return nil

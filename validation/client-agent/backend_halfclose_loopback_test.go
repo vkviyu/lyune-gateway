@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -23,8 +22,8 @@ import (
 	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/agent"
 	agentconfig "github.com/vkviyu/lyune-gateway/validation/client-agent/internal/config"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/backend"
+	sdkclient "github.com/vkviyu/lyune-gateway/validation/sdk/client"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
-	"golang.org/x/net/websocket"
 )
 
 // Run with -tags=integration -run TestBackendHalfCloseLoopback -count=1.
@@ -271,6 +270,25 @@ func rawHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfClos
 	conn := connectHalfCloseAgent(t, ctx, addr)
 	s, err := conn.OpenStreamSync(ctx)
 	halfCloseCheck(t, err)
+	return halfCloseStream(t, ctx, s)
+}
+
+func wssHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfCloseClient {
+	t.Helper()
+	c, err := sdkclient.Dial(ctx, sdkclient.DialConfig{
+		WSS:                &sdkclient.WSSConfig{URL: "wss://" + addr + protocol.WSSPath, Origin: "http://127.0.0.1"},
+		ServerName:         "localhost",
+		InsecureSkipVerify: true, // Ephemeral loopback identity, as in the raw test.
+	}, sdkclient.Options{})
+	halfCloseCheck(t, err)
+	t.Cleanup(func() { c.Close("test done") })
+	s, err := c.OpenBidiStream(ctx)
+	halfCloseCheck(t, err)
+	return halfCloseStream(t, ctx, s)
+}
+
+func halfCloseStream(t *testing.T, ctx context.Context, s sdkclient.RequestStream) halfCloseClient {
+	t.Helper()
 	deadline, _ := ctx.Deadline()
 	halfCloseCheck(t, s.SetDeadline(deadline))
 	return halfCloseClient{
@@ -287,8 +305,7 @@ func rawHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfClos
 			if stop {
 				select {
 				case <-s.Context().Done():
-					var stopped *quic.StreamError
-					if !errors.As(context.Cause(s.Context()), &stopped) || !stopped.Remote {
+					if !sdkclient.RemoteStreamError(context.Cause(s.Context())) {
 						t.Fatalf("expected remote STOP_SENDING, got %v", context.Cause(s.Context()))
 					}
 				case <-ctx.Done():
@@ -296,72 +313,6 @@ func rawHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfClos
 				}
 			}
 			return b
-		},
-	}
-}
-
-func wssHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfCloseClient {
-	t.Helper()
-	_, port, err := net.SplitHostPort(addr)
-	halfCloseCheck(t, err)
-	cfg, err := websocket.NewConfig("wss://localhost:"+port+"/lyune/v2", "http://127.0.0.1")
-	halfCloseCheck(t, err)
-	cfg.Protocol = []string{"lyune.v2"}
-	cfg.TlsConfig = &tls.Config{ServerName: "localhost", InsecureSkipVerify: true} // ephemeral loopback cert
-	// Dial numeric loopback directly, while HTTP Host agrees with TLS SNI.
-	dialer := tls.Dialer{Config: cfg.TlsConfig}
-	socket, err := dialer.DialContext(ctx, "tcp", addr)
-	halfCloseCheck(t, err)
-	t.Cleanup(func() { _ = socket.Close() })
-	deadline, _ := ctx.Deadline()
-	halfCloseCheck(t, socket.SetDeadline(deadline))
-	ws, err := websocket.NewClient(cfg, socket)
-	halfCloseCheck(t, err)
-	t.Cleanup(func() { _ = ws.Close() })
-	halfCloseCheck(t, ws.SetDeadline(deadline))
-	// One physical connection per case, hence client logical stream ID 0.
-	return halfCloseClient{
-		send: func(payload []byte, fin bool) {
-			record := make([]byte, 20+len(payload))
-			record[0], record[1] = 1, 1
-			if fin {
-				record[2] = 1
-			}
-			binary.BigEndian.PutUint32(record[16:20], uint32(len(payload)))
-			copy(record[20:], payload)
-			halfCloseCheck(t, websocket.Message.Send(ws, record))
-		},
-		response: func(expectStop bool) []byte {
-			var body []byte
-			var fin, stopped bool
-			for !fin || (expectStop && !stopped) {
-				var record []byte
-				if err := websocket.Message.Receive(ws, &record); err != nil {
-					t.Fatalf("read WSS stream 0 (FIN=%t STOP=%t response=%q): %v", fin, stopped, body, err)
-				}
-				if len(record) < 20 || record[0] != 1 || record[3] != 0 || record[2]&^byte(1) != 0 ||
-					binary.BigEndian.Uint64(record[4:12]) != 0 || int(binary.BigEndian.Uint32(record[16:20])) != len(record)-20 {
-					t.Fatalf("unexpected WSS envelope: %x", record)
-				}
-				switch record[1] {
-				case 1:
-					if fin {
-						t.Fatal("STREAM after response FIN")
-					}
-					body = append(body, record[20:]...)
-					fin = record[2]&1 != 0
-				case 3: // STOP upload; acknowledge RESET but keep reading response.
-					if !expectStop || stopped || len(record) != 20 || record[2] != 0 {
-						t.Fatalf("unexpected STOP: %x", record)
-					}
-					stopped = true
-					record[1] = 2
-					halfCloseCheck(t, websocket.Message.Send(ws, record))
-				default:
-					t.Fatalf("unexpected WSS record type %d on response", record[1])
-				}
-			}
-			return body
 		},
 	}
 }

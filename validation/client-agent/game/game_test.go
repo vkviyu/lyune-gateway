@@ -45,6 +45,11 @@ func TestMultiWorkerAdmission(t *testing.T) {
 // channel numbers for the same room. Keep the benchmark below on the raw path.
 func TestSDKDatagrams(t *testing.T) {
 	cs := join(t, roomConfig{players: 2, workers: 1, maintenanceMS: 10})
+	verifyDatagrams(t, cs)
+}
+
+func verifyDatagrams(t *testing.T, cs []*client.Client) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	for i, c := range cs {

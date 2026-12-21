@@ -4,117 +4,186 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/wss"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 const (
-	// DefaultDialTimeout is the handshake timeout when DialConfig.Timeout is zero
-	// or negative.
-	DefaultDialTimeout = 8 * time.Second
-	// DefaultKeepAlivePeriod is the QUIC keep-alive interval when
-	// DialConfig.KeepAlivePeriod is zero or negative.
-	DefaultKeepAlivePeriod = 10 * time.Second
+	DefaultDialTimeout        = 8 * time.Second
+	DefaultKeepAlivePeriod    = 10 * time.Second
+	DefaultQUICAttemptTimeout = 1500 * time.Millisecond
 )
 
-// DialConfig specifies the gateway address and the QUIC and TLS settings.
+// WSSConfig specifies a secure WebSocket endpoint. A bare wss://host[:port]
+// receives the standard /lyune/v2 path. Leave Origin empty only if the
+// listener allows native clients to omit it.
+type WSSConfig struct {
+	URL    string
+	Origin string
+}
+
+// DialConfig selects QUIC with Address, WSS with WSS, or QUIC first when
+// both are supplied. Neither transport is tried after a TLS verification error.
 type DialConfig struct {
-	// Address is the gateway's UDP address in host:port form, for example
-	// "127.0.0.1:8443" or "gw.example.com:8443".
+	// Address is the QUIC endpoint in host:port form.
 	Address string
-	// ServerName is the TLS server name. The gateway uses SNI to select the realm.
-	// Certificate verification checks this name against the certificate's subject
-	// alternative names.
+	WSS     *WSSConfig
+	// ServerName selects the realm and TLS identity on both transports. For
+	// WSS it also sets HTTP Host. Supply a DNS name when the URL uses an IP.
 	ServerName string
-	// RootCAs contains the roots used to verify the gateway certificate. A nil pool
-	// uses the system roots.
-	RootCAs *x509.CertPool
-	// InsecureSkipVerify disables certificate chain and hostname verification. Use
-	// it only for local development with a self-signed certificate.
+	RootCAs    *x509.CertPool
+	// InsecureSkipVerify is for local development only. Prefer a trusted CA.
 	InsecureSkipVerify bool
-	// Timeout limits the QUIC and TLS 1.3 handshake. A zero or negative value uses
-	// DefaultDialTimeout.
+	// Timeout covers the whole dial, including resolution and fallback.
+	// The earlier of this deadline and the caller's context wins.
 	Timeout time.Duration
-	// KeepAlivePeriod sets the QUIC keep-alive interval for idle connections. A
-	// zero or negative value uses DefaultKeepAlivePeriod.
+	// QUICAttemptTimeout bounds the first attempt only in dual-endpoint mode.
+	// Zero selects min(1.5s, half of the remaining dial budget).
+	QUICAttemptTimeout time.Duration
+	// KeepAlivePeriod controls QUIC keep-alive and WebSocket ping intervals.
+	// Non-positive values select DefaultKeepAlivePeriod.
 	KeepAlivePeriod time.Duration
 }
 
-// DialConn opens a QUIC connection with TLS 1.3, protocol.ALPN, datagram support and
-// keep-alives. Use it to manage streams directly, or use Dial to obtain a Client.
-func DialConn(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = DefaultDialTimeout
+func (cfg DialConfig) withDefaults() DialConfig {
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = DefaultDialTimeout
 	}
-	keepAlive := cfg.KeepAlivePeriod
-	if keepAlive <= 0 {
-		keepAlive = DefaultKeepAlivePeriod
+	if cfg.KeepAlivePeriod <= 0 {
+		cfg.KeepAlivePeriod = DefaultKeepAlivePeriod
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	conn, err := dialQUIC(dialCtx, cfg.Address, &tls.Config{
-		ServerName:         cfg.ServerName,
-		RootCAs:            cfg.RootCAs,
-		NextProtos:         []string{protocol.ALPN},
-		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: cfg.InsecureSkipVerify,
-	}, &quic.Config{
-		EnableDatagrams: true,
-		KeepAlivePeriod: keepAlive,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("QUIC dial %s: %w", cfg.Address, err)
-	}
-	return conn, nil
+	return cfg
 }
 
-// Bind a socket in the destination's address family. On Darwin a dual-stack
-// wildcard socket can be assigned a port already in use by an IPv4 listener.
-// Initial packets leave normally, but the IPv4 replies go to the other socket.
-func dialQUIC(ctx context.Context, address string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
-	remote, err := net.ResolveUDPAddr("udp", address)
-	if err != nil {
+func (cfg DialConfig) tlsConfig() *tls.Config {
+	return &tls.Config{
+		ServerName: cfg.ServerName, RootCAs: cfg.RootCAs,
+		MinVersion: tls.VersionTLS13, InsecureSkipVerify: cfg.InsecureSkipVerify,
+	}
+}
+
+// DialError preserves both network errors when neither attempt connected.
+type DialError struct{ QUIC, WSS error }
+
+func (e *DialError) Error() string {
+	return fmt.Sprintf("QUIC failed (%v), WSS fallback failed (%v)", e.QUIC, e.WSS)
+}
+func (e *DialError) Unwrap() []error { return []error{e.QUIC, e.WSS} }
+
+// Dial returns a connected, unauthenticated client. Automatic fallback only
+// applies to reachability errors during the initial handshake. A new dial and
+// authentication are required after an established session disconnects.
+func Dial(ctx context.Context, cfg DialConfig, opts Options) (*Client, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if tlsConfig.ServerName == "" {
-		// quic.Dial receives an IP. Preserve the original host for SNI and
-		// certificate verification just as DialAddr does.
-		tlsConfig.ServerName, _, err = net.SplitHostPort(address)
+	if cfg.Address == "" && cfg.WSS == nil {
+		return nil, errors.New("a QUIC address or WSS endpoint is required")
+	}
+	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	var endpoint wss.Endpoint
+	if cfg.WSS != nil {
+		var err error
+		endpoint, err = wss.ParseEndpoint(cfg.WSS.URL, cfg.WSS.Origin, cfg.ServerName)
 		if err != nil {
 			return nil, err
 		}
 	}
-	network := "udp6"
-	if remote.IP.To4() != nil || remote.IP == nil {
-		network = "udp4"
+	var failedQUIC error
+	if cfg.Address != "" {
+		attempt := ctx
+		if cfg.WSS != nil {
+			limit := cfg.QUICAttemptTimeout
+			if limit <= 0 {
+				until, _ := ctx.Deadline()
+				limit = min(DefaultQUICAttemptTimeout, time.Until(until)/2)
+			}
+			var stop context.CancelFunc
+			attempt, stop = context.WithTimeout(ctx, limit)
+			defer stop()
+		}
+		raw, err := connectQUIC(attempt, cfg)
+		if err == nil {
+			if ctx.Err() != nil {
+				_ = raw.CloseWithError(0, "dial canceled")
+				return nil, ctx.Err()
+			}
+			name := cfg.ServerName
+			if name == "" {
+				name, _, _ = net.SplitHostPort(cfg.Address)
+			}
+			return New(raw, cfg.Address, name, opts), nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cfg.WSS == nil || !canFallback(err) {
+			return nil, err
+		}
+		failedQUIC = err
 	}
-	socket, err := net.ListenUDP(network, nil)
+	conn, err := endpoint.Dial(ctx, cfg.tlsConfig(), wss.Config{KeepAlivePeriod: cfg.KeepAlivePeriod})
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if failedQUIC != nil {
+			return nil, &DialError{QUIC: failedQUIC, WSS: err}
+		}
 		return nil, err
 	}
-	conn, err := quic.Dial(ctx, socket, remote, tlsConfig, config)
-	if err != nil {
-		socket.Close()
-		return nil, err
+	status := Status{Target: endpoint.URL, ServerName: endpoint.ServerName, Transport: TransportWSS}
+	if failedQUIC != nil {
+		status.FallbackReason = failedQUIC.Error()
 	}
-	// quic.Dial leaves the caller-supplied socket open. It must outlive the
-	// dial timeout and close on both remote and local termination.
-	context.AfterFunc(conn.Context(), func() { _ = socket.Close() })
-	return conn, nil
+	return newClient(wssSession{conn}, status, opts), nil
 }
 
-// Dial connects to the gateway and returns a Client ready for authentication or service
-// calls. If a push handler is set, the client also accepts incoming push streams.
-func Dial(ctx context.Context, cfg DialConfig, opts Options) (*Client, error) {
-	conn, err := DialConn(ctx, cfg)
-	if err != nil {
-		return nil, err
+// Keep this allowlist narrow. Peer refusal, TLS, ALPN and protocol errors
+// must remain visible to the caller, even if a secondary endpoint is set.
+func canFallback(err error) bool {
+	var transport *quic.TransportError
+	var application *quic.ApplicationError
+	var cert *tls.CertificateVerificationError
+	if errors.Is(err, context.Canceled) || errors.As(err, &transport) || errors.As(err, &application) || errors.As(err, &cert) {
+		return false
 	}
-	return New(conn, cfg.Address, cfg.ServerName, opts), nil
+	var dns *net.DNSError
+	var timeout net.Error
+	if errors.As(err, &dns) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	for _, cause := range []syscall.Errno{syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ECONNREFUSED, syscall.EAFNOSUPPORT, syscall.EPROTONOSUPPORT, syscall.EACCES, syscall.EPERM} {
+		if errors.Is(err, cause) {
+			return true
+		}
+	}
+	return false
+}
+
+// DialConn always returns a raw QUIC connection. Use Dial for fallback.
+func DialConn(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
+	cfg = cfg.withDefaults()
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	return connectQUIC(ctx, cfg)
+}
+
+func connectQUIC(ctx context.Context, cfg DialConfig) (*quic.Conn, error) {
+	tlsConfig := cfg.tlsConfig()
+	tlsConfig.NextProtos = []string{protocol.ALPN}
+	conn, err := dialQUIC(ctx, cfg.Address, tlsConfig, &quic.Config{EnableDatagrams: true, KeepAlivePeriod: cfg.KeepAlivePeriod})
+	if err != nil {
+		return nil, fmt.Errorf("QUIC dial %s: %w", cfg.Address, err)
+	}
+	return conn, nil
 }

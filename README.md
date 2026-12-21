@@ -151,11 +151,13 @@ Mac 上可以从项目根目录一键启动。两条命令使用相同的端口�
 
 | 场景 | 高级接口 | 底层入口 |
 | --- | --- | --- |
-| [Go 客户端](docs/go_sdk.md) | `Request`、`SendNoResponse`、`RequestTo`、`OpenStream`、频道数据报 | `Exchange`、`Conn`、`sdk/protocol` |
+| [Go 客户端](docs/go_sdk.md) | `Request`、`SendNoResponse`、`RequestTo`、`OpenStream`、频道数据报 | `Exchange`、`OpenBidiStream`、`AcceptStream`、`sdk/protocol` |
 | [Go 服务端与 Reactor](docs/go_sdk.md) | `HandleService`、`HandleBuffered`、`HandleStream`，`Peer` 定向推送、组播、投递报告与连接管理 | `backend.Exchange`、`Peer.SendFrames`、`backend.Stream` |
 | [Node / Electron](docs/client_sdk.md) | `Client.request`、`send`、`stream`、`openStream`、增量推送和频道事件 | `native.mjs`、Zig 客户端及 C ABI v1 |
 
-Go 客户端通过 Raw QUIC 连接。Zig 原生核心与 Node 绑定支持 Raw QUIC 和 WSS。`node bindings/node/build.mjs` 将 Node 运行文件和 TypeScript 声明放入 `zig-out/lib`。运行 `./validation/run-client-sdk-im.sh` 或加上 `--nats`，用独立网关和临时 SQLite 数据库验证实际调用。
+Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.DialConfig` 中同时指定 `Address` 与 `WSS` 即可优先尝试 QUIC。证书错误、认证拒绝和已建立连接的断线都不会触发切换或请求重放。详见 [Go 客户端接入与 IM 重连](docs/go_sdk.md#go-客户端建连与回退)。
+
+运行 `./validation/run-client-sdk-im.sh --go-only`，通过独立网关和临时 SQLite 数据库验证三用户混合群聊。加 `--nats` 可改用 Core NATS 后端。省略 `--go-only` 可同时验证 Node 绑定。Zig 原生核心的 WSS 套接字由宿主管理，`node bindings/node/build.mjs` 将 Node 运行文件和 TypeScript 声明放入 `zig-out/lib`。
 
 ## 集群部署模式
 

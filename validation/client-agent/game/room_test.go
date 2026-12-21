@@ -38,7 +38,7 @@ type member struct {
 
 type roomConfig struct {
 	players, workers, maintenanceMS int
-	wssPort                         int // optional native SDK interop listener
+	wssPort                         int // optional SDK interop listener
 }
 
 type lobby struct {
@@ -229,6 +229,17 @@ func startLobby(t *testing.T, cfg roomConfig) *lobby {
 
 func join(t *testing.T, cfg roomConfig) []*client.Client {
 	t.Helper()
+	return joinRoom(t, cfg, nil).clients
+}
+
+type joinedRoom struct {
+	clients []*client.Client
+	peer    *backend.Peer
+	members []protocol.ConnToken
+}
+
+func joinRoom(t *testing.T, cfg roomConfig, setup func(int, *client.DialConfig) client.Options) joinedRoom {
+	t.Helper()
 	l := startLobby(t, cfg)
 	players := cfg.players
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -238,7 +249,12 @@ func join(t *testing.T, cfg roomConfig) []*client.Client {
 	var wg sync.WaitGroup
 	for i := range players {
 		wg.Go(func() {
-			c, err := client.Dial(ctx, l.dial, client.Options{})
+			dial := l.dial
+			var opts client.Options
+			if setup != nil {
+				opts = setup(i, &dial)
+			}
+			c, err := client.Dial(ctx, dial, opts)
 			if err != nil {
 				admissionErrors[i] = err
 				return
@@ -305,7 +321,7 @@ func join(t *testing.T, cfg roomConfig) []*client.Client {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	return clients
+	return joinedRoom{clients: clients, peer: peers[0], members: tokens}
 }
 
 // Close the clients before the gateway, and the gateway before the backend.

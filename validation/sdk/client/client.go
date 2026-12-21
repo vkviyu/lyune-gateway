@@ -1,12 +1,6 @@
-// Package client connects Go applications to Lyune Gateway over QUIC using the
-// "lyune/2" protocol.
-//
-// It handles the handshake, keep-alives, admission, service requests, pings and
-// backend-initiated peer and multicast pushes. Applications choose the encoding of credentials and
-// payloads.
-//
-// A Client is safe for concurrent use. Each outgoing request opens its own
-// bidirectional stream on the shared connection.
+// Package client connects Go applications to Lyune Gateway over Raw QUIC
+// or secure WebSockets. Each call uses an independent bidirectional stream.
+// Credentials and service payloads remain opaque application bytes.
 package client
 
 import (
@@ -16,6 +10,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
 // DefaultMessageLimit caps aggregated responses and pushes. Incremental readers
@@ -26,154 +21,139 @@ const DefaultMessageLimit = 8 << 20
 type Options struct {
 	// OnPush receives a complete peer or multicast message in its own
 	// goroutine. The callback must be safe for concurrent use.
-	// Leave OnPush, OnPushStream and OnControl nil to handle incoming
-	// streams directly with Conn().AcceptStream.
+	// Leave all three incoming handlers nil to use Client.AcceptStream.
 	OnPush func(Push)
 	// OnPushStream takes precedence over OnPush. Consume the stream before
 	// returning. Early return cancels the remaining push.
 	OnPushStream func(*PushStream) error
 	// OnControl receives gateway notices separately from application pushes.
-	// Setting any inbound callback gives the client ownership of AcceptStream.
 	OnControl func(Control)
 	// MaxMessageBytes bounds each complete Request response and OnPush body.
 	// A non-positive value selects DefaultMessageLimit.
 	MaxMessageBytes int
 	// OnError receives unexpected errors while reading or decoding a push stream.
-	// If nil, the client silently drops malformed pushes.
 	OnError func(error)
 }
 
 // Status is a snapshot of the client's connection and admission state.
 type Status struct {
-	// Connected reports whether the underlying QUIC connection is active.
 	Connected bool
-	// Target is the gateway address supplied when dialing.
-	Target string
-	// ServerName is the TLS server name used for the handshake.
+	Transport Transport
+	// FallbackReason is set only after QUIC failed and WSS connected.
+	FallbackReason string
+	// Target is the active UDP address or normalized wss:// URL.
+	Target     string
 	ServerName string
-	// ALPN is the protocol negotiated during the TLS handshake, normally "lyune/2".
-	ALPN string
-	// LocalAddress is the local UDP address while connected.
-	LocalAddress string
-	// RemoteAddress is the gateway's UDP address while connected.
+	// ALPN is the actual TLS negotiation. Subprotocol is set only on WSS.
+	ALPN          string
+	Subprotocol   string
+	LocalAddress  string
 	RemoteAddress string
-	// ConnectedAt records when the Client was created.
-	ConnectedAt time.Time
-	// DestID is the destination ID from the last successful authentication. It is
-	// zero before admission.
-	DestID uint64
-	// AdmissionTTL is the lease duration in seconds from the last successful
-	// authentication. It is zero before admission.
-	AdmissionTTL uint32
-	// ConnectionClosedBy records the local close reason or the underlying QUIC
-	// error.
+	ConnectedAt   time.Time
+	// DestID and AdmissionTTL (seconds) are zero before authentication.
+	DestID             uint64
+	AdmissionTTL       uint32
 	ConnectionClosedBy string
 }
 
-// Client manages a lyune/2 QUIC connection to the gateway. Multiple goroutines can
-// share a Client. Call Close on logout or shutdown to release its resources.
+// Client owns one connection. A successful dial never migrates, reconnects
+// or replays requests. Call Close on logout or shutdown.
 type Client struct {
-	conn            *quic.Conn
-	target          string
-	serverName      string
-	connectedAt     time.Time
+	conn            transportSession
+	status          Status
 	onPush          func(Push)
 	onControl       func(Control)
 	onPushStream    func(*PushStream) error
 	maxMessageBytes int
 	onError         func(error)
-
-	mu        sync.RWMutex
-	destID    uint64
-	ttl       uint32
-	closedErr string
+	closeOnce       sync.Once
+	mu              sync.RWMutex
 }
 
-// New wraps an established QUIC connection. The target and serverName arguments supply
-// metadata for Status.
+// New wraps an established QUIC connection. The target and serverName arguments
+// supply metadata for Status.
 func New(conn *quic.Conn, target, serverName string, opts Options) *Client {
+	return newClient(quicSession{conn}, Status{Target: target, ServerName: serverName, Transport: TransportQUIC}, opts)
+}
+
+func newClient(conn transportSession, status Status, opts Options) *Client {
 	if opts.MaxMessageBytes <= 0 {
 		opts.MaxMessageBytes = DefaultMessageLimit
 	}
-	c := &Client{
-		onPushStream:    opts.OnPushStream,
-		maxMessageBytes: opts.MaxMessageBytes,
-		conn:            conn,
-		target:          target,
-		serverName:      serverName,
-		connectedAt:     time.Now(),
-		onPush:          opts.OnPush,
-		onControl:       opts.OnControl,
-		onError:         opts.OnError,
+	status.ConnectedAt = time.Now()
+	status.ALPN = conn.ALPN()
+	if status.Transport == TransportWSS {
+		status.Subprotocol = protocol.WSSSubprotocol
 	}
-	if opts.OnPush != nil || opts.OnPushStream != nil || opts.OnControl != nil {
+	status.LocalAddress = conn.LocalAddr().String()
+	status.RemoteAddress = conn.RemoteAddr().String()
+	c := &Client{conn: conn, status: status, onPush: opts.OnPush, onControl: opts.OnControl,
+		onPushStream: opts.OnPushStream, maxMessageBytes: opts.MaxMessageBytes, onError: opts.OnError}
+	if c.handlesIncoming() {
 		go c.acceptPushes()
 	}
 	return c
 }
 
-// Conn returns the underlying QUIC connection for direct stream or datagram access.
+func (c *Client) handlesIncoming() bool {
+	return c.onPush != nil || c.onPushStream != nil || c.onControl != nil
+}
+
+// Transport reports the established binding for the lifetime of this Client.
+func (c *Client) Transport() Transport { return c.status.Transport }
+
+// Conn exposes the raw QUIC connection, or nil on WSS. Use OpenBidiStream,
+// AcceptStream and the datagram methods for portable I/O.
 func (c *Client) Conn() *quic.Conn {
-	return c.conn
-}
-
-// ActiveConn returns the underlying connection while it is active. After it closes, the
-// returned error wraps the cause.
-func (c *Client) ActiveConn() (*quic.Conn, error) {
-	select {
-	case <-c.conn.Context().Done():
-		return nil, fmt.Errorf("QUIC connection is closed: %w", context.Cause(c.conn.Context()))
-	default:
-		return c.conn, nil
+	if q, ok := c.conn.(quicSession); ok {
+		return q.Conn
 	}
+	return nil
 }
 
-// Status returns a concurrency-safe snapshot of the connection, negotiated protocol,
-// local and remote addresses, and admission state.
+// ActiveConn returns an active raw QUIC connection, or ErrNotQUIC for WSS.
+func (c *Client) ActiveConn() (*quic.Conn, error) {
+	conn := c.Conn()
+	if conn == nil {
+		return nil, ErrNotQUIC
+	}
+	if err := context.Cause(conn.Context()); err != nil {
+		return nil, fmt.Errorf("QUIC connection is closed: %w", err)
+	}
+	return conn, nil
+}
+
+// Status returns a concurrency-safe snapshot including the selected endpoint.
 func (c *Client) Status() Status {
 	c.mu.RLock()
-	closedErr := c.closedErr
-	destID := c.destID
-	ttl := c.ttl
+	status := c.status
 	c.mu.RUnlock()
-
-	status := Status{
-		Target:       c.target,
-		ServerName:   c.serverName,
-		ConnectedAt:  c.connectedAt,
-		DestID:       destID,
-		AdmissionTTL: ttl,
-	}
-	select {
-	case <-c.conn.Context().Done():
-		if closedErr == "" {
-			closedErr = fmt.Sprint(context.Cause(c.conn.Context()))
+	if err := c.CloseCause(); err != nil {
+		if status.ConnectionClosedBy == "" {
+			status.ConnectionClosedBy = err.Error()
 		}
-		status.ConnectionClosedBy = closedErr
-		return status
-	default:
-		state := c.conn.ConnectionState()
+	} else {
 		status.Connected = true
-		status.ALPN = state.TLS.NegotiatedProtocol
-		status.LocalAddress = c.conn.LocalAddr().String()
-		status.RemoteAddress = c.conn.RemoteAddr().String()
-		status.ConnectionClosedBy = closedErr
-		return status
 	}
+	return status
 }
 
-// Close closes the QUIC connection with application error code 0 and the supplied
-// reason. It unblocks pending stream operations and signals Closed. It is safe to call
-// Close more than once.
+// Close terminates the connection and wakes pending operations. It is idempotent.
 func (c *Client) Close(reason string) {
-	_ = c.conn.CloseWithError(0, reason)
-	c.mu.Lock()
-	c.closedErr = reason
-	c.mu.Unlock()
+	c.closeOnce.Do(func() {
+		if c.CloseCause() != nil {
+			return
+		}
+		c.mu.Lock()
+		c.status.ConnectionClosedBy = reason
+		c.mu.Unlock()
+		c.conn.close(reason)
+	})
 }
 
-// Closed returns a channel that closes when the underlying QUIC connection ends,
-// including on local close, idle timeout or peer disconnect.
-func (c *Client) Closed() <-chan struct{} {
-	return c.conn.Context().Done()
-}
+// Closed is closed when the session ends for any reason.
+func (c *Client) Closed() <-chan struct{} { return c.conn.Context().Done() }
+
+// CloseCause returns nil while connected. After Closed, check errors.Is
+// for ErrKicked or ErrRedirected and errors.As for the transport error.
+func (c *Client) CloseCause() error { return classifyClose(context.Cause(c.conn.Context())) }

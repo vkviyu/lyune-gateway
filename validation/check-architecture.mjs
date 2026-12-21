@@ -89,7 +89,8 @@ function checkGo() {
   const allowed = {
     'sdk/protocol': [],
     'sdk/internal/sequence': ['sdk/protocol'],
-    'sdk/client': transport,
+    'sdk/internal/wss': ['sdk/protocol', 'github.com/gorilla/websocket'],
+    'sdk/client': [...transport, 'sdk/internal/wss'],
     'sdk/backend': transport,
     'sdk/backend/nats': ['sdk/backend', 'sdk/protocol', 'github.com/nats-io/nats.go'],
     reactor: ['sdk/protocol', 'sdk/backend'],
