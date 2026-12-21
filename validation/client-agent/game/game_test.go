@@ -41,6 +41,25 @@ func TestMultiWorkerAdmission(t *testing.T) {
 	join(t, roomConfig{players: 20, workers: 4, maintenanceMS: 10})
 }
 
+// The SDK routes by local channel, so two participants can use different
+// channel numbers for the same room. Keep the benchmark below on the raw path.
+func TestSDKDatagrams(t *testing.T) {
+	cs := join(t, roomConfig{players: 2, workers: 1, maintenanceMS: 10})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for i, c := range cs {
+		check(t, c.SendDatagram(channel(i), []byte{byte(i)}))
+		ch, payload, err := cs[1-i].ReceiveDatagram(ctx)
+		check(t, err)
+		if ch != channel(1-i) || len(payload) != 1 || payload[0] != byte(i) {
+			t.Fatalf("bad datagram on channel %d: %x", ch, payload)
+		}
+	}
+	for i, c := range cs {
+		check(t, c.UnbindChannel(ctx, channel(i)))
+	}
+}
+
 // A long maintenance interval should not affect a healthy backend response.
 func TestBackendWakeup(t *testing.T) {
 	cs := join(t, roomConfig{players: 2, workers: 1, maintenanceMS: 250})

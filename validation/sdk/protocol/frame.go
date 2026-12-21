@@ -12,6 +12,10 @@ import (
 	"fmt"
 )
 
+// ErrMessageTooLarge reports that a buffered receiver reached its configured
+// aggregate limit. Individual frame limits are enforced independently.
+var ErrMessageTooLarge = errors.New("message exceeds aggregate byte limit")
+
 const (
 	// ALPN is the protocol identifier negotiated during the QUIC TLS handshake.
 	ALPN                        = "lyune/2"

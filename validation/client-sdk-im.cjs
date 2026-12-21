@@ -6,6 +6,48 @@ const { setTimeout: delay } = require('node:timers/promises')
 const dgram = require('node:dgram')
 const path = require('node:path')
 
+// A round-trip barrier after the first chunk proves this is truly duplex.
+// Neither the local write FIN nor the rest of the response exists at that point.
+async function exerciseStreams(client) {
+  const text = async stream => {
+    const chunk = await stream.next()
+    assert.equal(chunk.done, false)
+    return chunk.value.toString()
+  }
+  const stream = client.openStream(1, 0, 'first', { timeoutMs: 10000 })
+  assert.equal(await text(stream), 'echo: first')
+  assert.equal(stream.writable, true)
+  const payload = Buffer.alloc(16384, 0x61)
+  for (let i = 0; i < 18; i++) {
+    payload[0] = i
+    stream.write(payload)
+    const { value } = await stream.next()
+    assert.ok(value.subarray(6).equals(payload), 'echo body changed')
+  }
+  stream.end('last')
+  assert.equal(await text(stream), 'echo: last')
+  assert.equal((await stream.next()).done, true)
+  assert.throws(() => stream.write('closed'), /UploadClosed/)
+  assert.equal((await client.stream(1, 0, 'prompt').collect()).toString(), 'echo: prompt')
+  const oneWay = client.openStream(1, 0, 'start', { noResponse: true })
+  oneWay.end('end')
+  assert.equal((await oneWay.next()).done, true)
+  const abort = new AbortController()
+  const canceled = client.openStream(1, 0, 'abort', { signal: abort.signal })
+  assert.equal(await text(canceled), 'echo: abort')
+  const pending = canceled.next()
+  abort.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  for await (const chunk of client.openStream(1, 0, 'break')) {
+    assert.equal(chunk.toString(), 'echo: break')
+    break
+  }
+  await assert.rejects(client.stream(255, 255, 'missing').next(), { name: 'GatewayError' })
+  await client.heartbeat()
+  assert.equal((await client.ping('live')).toString(), 'live')
+  console.log(JSON.stringify({ transport: client.transport, duplex: true, streamedBytes: 18 * payload.length, canceled: true }))
+}
+
 async function main() {
   const { Client, GatewayError } = await import('../bindings/node/client.mjs')
   const rawOptions = {
@@ -101,6 +143,7 @@ async function main() {
     const name = 'sdk_raw_' + suffix
     const [a, b] = await Promise.all([auth(raw, name, 'register'), auth(wss, 'sdk_wss_' + suffix, 'register')])
     assert.notEqual(a.destId, b.destId)
+    await Promise.all([exerciseStreams(raw), exerciseStreams(wss)])
     const login = await Client.connectWss(wssOptions)
     clients.push(login)
     assert.equal((await auth(login, name, 'login')).destId, a.destId)

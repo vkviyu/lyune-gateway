@@ -153,3 +153,10 @@
 | --- | --- | --- |
 | AUDIT-012 | 单向 OPEN 已进入发布队列，随后分配本地 FIN 所需空间失败。故障注入复现了调用方收到内存错误但队列仍有 1 条消息的情况，调用方重试可能重复执行业务。 | [Transport.open](../src/backend/nats/transport.zig) 在发布前预留完成通知容量。取消请求时同步删掉待处理的 FIN。[分配失败与批量取消测试](../src/backend/nats/transport_test.zig) 逐次注入内存不足，检查所有拒绝路径都没有遗留发布、在途额度或待处理路由。 |
 | AUDIT-013 | Go 服务端超时回调已经排队后，上传或响应刷新了空闲期限。旧回调仍可能误取消活跃流。 | [stream.go](../validation/sdk/backend/nats/stream.go) 在锁内核对当前期限和取消状态，过早触发时重新设置剩余时间，退出锁后才发送 RESET。[回归用例](../validation/sdk/backend/nats/adapter_test.go) 在刷新期限及回收流之后主动调用过期回调，另验证退出期间的准入和迟到回报。 |
+
+### 2026-12-22 原生客户端与增量推送
+
+| 编号 | 触发条件 | 修复及验证 |
+| --- | --- | --- |
+| AUDIT-014 | Direct 后端发起多帧推送，提交尾帧后放弃读取可选的投递报告。STOP_SENDING 先于剩余 DATA 到达时，网关中止了整条推送，WSS 在群消息中途收到了 RESET。 | [回程处理](../src/worker/responses.zig) 分别处理 STOP 和 RESET。[推送回归](../src/worker/tests/push.zig) 检查 STOP 后续帧仍可达、RESET 仍终止会话。[真实房间联调](../validation/client-agent/game/sdk_interop_test.go) 验证两端均收到 99,000 字节。 |
+| AUDIT-015 | 原生客户端读取组播时按固定 8 字节剥离目标信息，实际 OPEN 携带计数和一组 64 位目标。 | [增量解码](../src/client/incoming.zig) 对定向和组播共同使用 `TargetList`。同时验证了多个组 ID、跨回调分帧、独立 FIN、慢读取和取消。 |

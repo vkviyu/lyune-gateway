@@ -42,14 +42,13 @@ func (s directStream) CancelWrite(code uint64) {
 // QUIC FIN may arrive after the application EOF. Read it so quic-go can
 // retire the stream, rejecting any unexpected trailing bytes.
 func (s directStream) FinishRead() {
-	var trailing [1]byte
-	if n, err := s.Read(trailing[:]); n != 0 || err != io.EOF {
+	if err := sequence.Finish(s); err != nil {
 		s.CancelRead(1)
 	}
 }
 
 func directPeer(conn *quic.Conn) *Peer {
-	return NewPeer(conn.RemoteAddr().String(), func(ctx context.Context, frames []*protocol.Frame) (*protocol.Frame, error) {
+	return NewStreamingPeer(conn.RemoteAddr().String(), func(ctx context.Context, reportRequested bool, produce FrameProducer) (*protocol.Frame, error) {
 		stream, err := conn.OpenStreamSync(ctx)
 		if err != nil {
 			return nil, err
@@ -60,16 +59,20 @@ func directPeer(conn *quic.Conn) *Peer {
 			stream.CancelRead(1)
 		})
 		defer stop()
-		for _, f := range frames {
-			if err := protocol.WriteFrame(stream, f); err != nil {
-				stream.CancelWrite(1)
-				return nil, err
+		err = produce(func(f *protocol.Frame) error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
+			return protocol.WriteFrame(stream, f)
+		})
+		if err != nil {
+			stream.CancelWrite(1)
+			return nil, err
 		}
 		if err := stream.Close(); err != nil {
 			return nil, err
 		}
-		if frames[0].Header.Flags&protocol.FlagReport == 0 {
+		if !reportRequested {
 			return nil, ctx.Err()
 		}
 		report, err := sequence.ReadData(stream)

@@ -10,14 +10,13 @@ import (
 )
 
 func (s *server) peer(addr gatewayAddress) *backend.Peer {
-	return backend.NewPeer(addr.connection, func(ctx context.Context, frames []*protocol.Frame) (*protocol.Frame, error) {
-		return s.push(ctx, addr, frames)
+	return backend.NewStreamingPeer(addr.connection, func(ctx context.Context, report bool, produce backend.FrameProducer) (*protocol.Frame, error) {
+		return s.push(ctx, addr, report, produce)
 	})
 }
 
-// Peer.SendFrames already validated the frame sequence. Register the optional
-// report before publishing OPEN because the gateway can reply immediately.
-func (s *server) push(ctx context.Context, addr gatewayAddress, frames []*protocol.Frame) (*protocol.Frame, error) {
+// Register the optional report before OPEN. The gateway may reply immediately.
+func (s *server) push(ctx context.Context, addr gatewayAddress, wantReport bool, produce backend.FrameProducer) (*protocol.Frame, error) {
 	if err := context.Cause(s.ctx); err != nil {
 		return nil, err
 	}
@@ -25,7 +24,7 @@ func (s *server) push(ctx context.Context, addr gatewayAddress, frames []*protoc
 	subject := addr.push(id)
 	var reply string
 	var report deliveryReport
-	if frames[0].Header.Flags&protocol.FlagReport != 0 {
+	if wantReport {
 		reply = s.inbox + id
 		var err error
 		report, err = s.registerReport(reply)
@@ -34,15 +33,21 @@ func (s *server) push(ctx context.Context, addr gatewayAddress, frames []*protoc
 		}
 		defer s.removeReport(reply)
 	}
-	for i, f := range frames {
+	opened := false
+	err := produce(func(f *protocol.Frame) error {
 		if err := s.publishFrame(ctx, subject, reply, f); err != nil {
-			if i > 0 {
-				// Retire an incomplete push without inventing an EOF.
-				_ = s.nc.Publish(subject, nil)
-			}
-			return nil, err
+			return err
 		}
+		opened = true
 		reply = "" // Only OPEN carries the optional reply subject.
+		return nil
+	})
+	if err != nil {
+		if opened {
+			// Retire only this incomplete push, without inventing an EOF.
+			_ = s.nc.Publish(subject, nil)
+		}
+		return nil, err
 	}
 	if report == nil {
 		return nil, nil

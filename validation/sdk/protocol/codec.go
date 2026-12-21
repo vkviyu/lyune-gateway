@@ -64,13 +64,19 @@ func UnmarshalFrame(data []byte) (*Frame, error) {
 	return frame, nil
 }
 
+// Validate checks header values and actual body size without allocating a wire buffer.
+// As in MarshalFrame, the length is derived from Body.
+func (frame *Frame) Validate() error {
+	if frame == nil {
+		return errors.New("cannot marshal a nil frame")
+	}
+	return frame.Header.validate(len(frame.Body))
+}
+
 // MarshalFrame validates the frame and encodes its header and body in one contiguous
 // byte slice.
 func MarshalFrame(frame *Frame) ([]byte, error) {
-	if frame == nil {
-		return nil, errors.New("cannot marshal a nil frame")
-	}
-	if err := frame.Header.validate(len(frame.Body)); err != nil {
+	if err := frame.Validate(); err != nil {
 		return nil, err
 	}
 	headerSize := DataHeaderSize

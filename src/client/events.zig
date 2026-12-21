@@ -4,7 +4,7 @@ const std = @import("std");
 const frame = @import("../protocol/mod.zig").frame;
 
 // Keep the numeric values in sync with lyune_event_kind in lyune_client.h.
-pub const Kind = enum(u32) { response = 1, push, rejected, reset, wire, accepted, ephemeral };
+pub const Kind = enum(u32) { response = 1, push, rejected, reset, wire, accepted, ephemeral, chunk, stream_end, stopped, push_chunk, push_end, overflow };
 pub const Message = struct {
     kind: Kind,
     id: u64,

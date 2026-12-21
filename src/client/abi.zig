@@ -18,9 +18,34 @@ comptime {
         .{ Kind.wire, header.LYUNE_WSS_WRITE },
         .{ Kind.accepted, header.LYUNE_ACCEPTED },
         .{ Kind.ephemeral, header.LYUNE_EPHEMERAL },
+        .{ Kind.chunk, header.LYUNE_CHUNK },
+        .{ Kind.stream_end, header.LYUNE_STREAM_END },
+        .{ Kind.stopped, header.LYUNE_STOPPED },
+        .{ Kind.push_chunk, header.LYUNE_PUSH_CHUNK },
+        .{ Kind.push_end, header.LYUNE_PUSH_END },
+        .{ Kind.overflow, header.LYUNE_OVERFLOW },
     };
     for (kinds) |pair| {
         if (@intFromEnum(pair[0]) != pair[1]) @compileError("lyune_event_kind mismatch");
+    }
+    const controls = [_]struct { frame.ControlType, c_int }{
+        .{ .heartbeat, header.LYUNE_HEARTBEAT },
+        .{ .heartbeat_ack, header.LYUNE_HEARTBEAT_ACK },
+        .{ .ping, header.LYUNE_PING },
+        .{ .pong, header.LYUNE_PONG },
+        .{ .auth_request, header.LYUNE_AUTH_REQUEST },
+        .{ .auth_success, header.LYUNE_AUTH_SUCCESS },
+        .{ .auth_failure, header.LYUNE_AUTH_FAILURE },
+        .{ .kick_off, header.LYUNE_KICK_OFF },
+        .{ .disconnect, header.LYUNE_DISCONNECT },
+        .{ .force_close, header.LYUNE_FORCE_CLOSE },
+        .{ .redirect, header.LYUNE_REDIRECT },
+        .{ .bind_channel, header.LYUNE_BIND_CHANNEL },
+        .{ .unbind_channel, header.LYUNE_UNBIND_CHANNEL },
+        .{ .gateway_error, header.LYUNE_GATEWAY_ERROR },
+    };
+    for (controls) |pair| {
+        if (@intFromEnum(pair[0]) != pair[1]) @compileError("lyune_control_type mismatch");
     }
     if (@intFromEnum(frame.DestKind.gateway) != header.LYUNE_GATEWAY or
         @intFromEnum(frame.DestKind.service) != header.LYUNE_SERVICE or
@@ -76,6 +101,58 @@ export fn lyune_client_request(client: *Client, dest: u8, group: u8, key: u8, mo
     const d = frame.DestKind.decode(dest) catch |err| return @errorName(err).ptr;
     const m = frame.ResponseMode.decode(mode) catch |err| return @errorName(err).ptr;
     out.* = client.request(d, .init(group, key), m, bytes) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_control(client: *Client, kind: u8, data: ?[*]const u8, len: usize, out: *u64) Result {
+    const bytes = slice(data, len) catch |err| return @errorName(err).ptr;
+    out.* = client.control(@enumFromInt(kind), bytes) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_open_stream(client: *Client, group: u8, key: u8, mode: u8, final: u8, data: ?[*]const u8, len: usize, out: *u64) Result {
+    if (final > 1) return "InvalidBoolean";
+    const bytes = slice(data, len) catch |err| return @errorName(err).ptr;
+    const m = frame.ResponseMode.decode(mode) catch |err| return @errorName(err).ptr;
+    out.* = client.openStream(.init(group, key), m, bytes, final != 0) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_write_stream(client: *Client, id: u64, final: u8, data: ?[*]const u8, len: usize) Result {
+    if (final > 1) return "InvalidBoolean";
+    const bytes = slice(data, len) catch |err| return @errorName(err).ptr;
+    client.writeStream(id, bytes, final != 0) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_stream_pushes(client: *Client, enabled: u8) Result {
+    if (enabled > 1) return "InvalidBoolean";
+    client.streamPushes(enabled != 0);
+    return null;
+}
+
+export fn lyune_client_bind_channel(client: *Client, channel: u8, group_id: u64, out: *u64) Result {
+    out.* = client.bindChannel(channel, group_id) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_unbind_channel(client: *Client, channel: u8, out: *u64) Result {
+    out.* = client.unbindChannel(channel) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_send_datagram(client: *Client, channel: u8, data: ?[*]const u8, len: usize) Result {
+    const bytes = slice(data, len) catch |err| return @errorName(err).ptr;
+    client.sendDatagram(channel, bytes) catch |err| return @errorName(err).ptr;
+    return null;
+}
+
+export fn lyune_client_decode_datagram(data: ?[*]const u8, len: usize, channel: *u8, payload: *[*]const u8, payload_len: *usize) Result {
+    const bytes = slice(data, len) catch |err| return @errorName(err).ptr;
+    const packet = @import("../protocol/mod.zig").datagram.decode(bytes) catch |err| return @errorName(err).ptr;
+    channel.* = packet.channel;
+    payload.* = packet.payload.ptr;
+    payload_len.* = packet.payload.len;
     return null;
 }
 

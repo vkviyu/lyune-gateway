@@ -192,7 +192,8 @@ func runRelay(t *testing.T, auth credentials) {
 	t.Run("Denied", func(t *testing.T) {
 		bad := dial(t, fixture.gateway, "b.test")
 		_, err := bad.Authenticate(t.Context(), []byte("7"))
-		if err == nil || !strings.Contains(err.Error(), "denied") {
+		var denied *client.AuthError
+		if !errors.As(err, &denied) || denied.Reason != "denied" {
 			t.Fatalf("cross-realm credential: %v", err)
 		}
 	})
@@ -237,6 +238,11 @@ func runRelay(t *testing.T, auth credentials) {
 	t.Run("HalfClose", func(t *testing.T) { halves(t, c, svc) })
 	t.Run("IndependentPush", func(t *testing.T) { push(t, c, d, svc) })
 	t.Run("Multicast", func(t *testing.T) { multicast(t, c, svc, sessions[7].ConnToken) })
+	t.Run("LayeredSDK", func(t *testing.T) { exerciseSDK(t, c, svc, sessions[7].ConnToken) })
+	t.Run("ConnectionControl", func(t *testing.T) {
+		extra := dial(t, fixture.gateway, "localhost")
+		checkConnectionControl(t, g, c, extra, svc)
+	})
 	t.Run("Cancel", func(t *testing.T) {
 		tmp := dial(t, fixture.gateway, "localhost")
 		_, err := tmp.Authenticate(t.Context(), []byte("7"))

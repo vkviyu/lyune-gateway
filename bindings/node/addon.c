@@ -117,6 +117,17 @@ static bool buffer(napi_env env, napi_value v, const uint8_t **p, size_t *len) {
     return true;
 }
 
+static bool uint64_arg(napi_env env, napi_value v, uint64_t *out) {
+    bool exact;
+    return napi_get_value_bigint_uint64(env, v, out, &exact) == napi_ok && exact;
+}
+
+static napi_value stream_id(napi_env env, uint64_t id) {
+    napi_value result;
+    CHECK(napi_create_bigint_uint64(env, id, &result));
+    return result;
+}
+
 static napi_value request(napi_env env, napi_callback_info info) {
     CLIENT_ARGS(6);
     uint32_t dest, group, key, mode;
@@ -127,17 +138,89 @@ static napi_value request(napi_env env, napi_callback_info info) {
         !buffer(env, argv[5], &bytes, &len)) return fail(env, "InvalidRequest");
     uint64_t id;
     CORE(lyune_client_request(h->client, dest, group, key, mode, bytes, len, &id));
-    napi_value result;
-    CHECK(napi_create_bigint_uint64(env, id, &result));
-    return result;
+    return stream_id(env, id);
+}
+
+static napi_value control(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(3);
+    uint32_t kind;
+    const uint8_t *bytes;
+    size_t len;
+    if (!number(env, argv[1], 255, &kind) || !buffer(env, argv[2], &bytes, &len))
+        return fail(env, "InvalidControl");
+    uint64_t id;
+    CORE(lyune_client_control(h->client, kind, bytes, len, &id));
+    return stream_id(env, id);
+}
+
+static napi_value open_stream(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(6);
+    uint32_t group, key, mode;
+    bool final;
+    const uint8_t *bytes;
+    size_t len;
+    if (!number(env, argv[1], 255, &group) || !number(env, argv[2], 255, &key) ||
+        !number(env, argv[3], 1, &mode) || napi_get_value_bool(env, argv[4], &final) != napi_ok ||
+        !buffer(env, argv[5], &bytes, &len)) return fail(env, "InvalidStream");
+    uint64_t id;
+    CORE(lyune_client_open_stream(h->client, group, key, mode, final, bytes, len, &id));
+    return stream_id(env, id);
+}
+
+static napi_value write_stream(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(4);
+    uint64_t id;
+    bool final;
+    const uint8_t *bytes;
+    size_t len;
+    if (!uint64_arg(env, argv[1], &id) || napi_get_value_bool(env, argv[2], &final) != napi_ok ||
+        !buffer(env, argv[3], &bytes, &len)) return fail(env, "InvalidChunk");
+    CORE(lyune_client_write_stream(h->client, id, final, bytes, len));
+    return NULL;
+}
+
+static napi_value stream_pushes(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(2);
+    bool enabled;
+    if (napi_get_value_bool(env, argv[1], &enabled) != napi_ok) return fail(env, "InvalidBoolean");
+    CORE(lyune_client_stream_pushes(h->client, enabled));
+    return NULL;
+}
+
+static napi_value bind_channel(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(3);
+    uint32_t channel;
+    uint64_t group, id;
+    if (!number(env, argv[1], 255, &channel) || !uint64_arg(env, argv[2], &group))
+        return fail(env, "InvalidBinding");
+    CORE(lyune_client_bind_channel(h->client, channel, group, &id));
+    return stream_id(env, id);
+}
+
+static napi_value unbind_channel(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(2);
+    uint32_t channel;
+    uint64_t id;
+    if (!number(env, argv[1], 255, &channel)) return fail(env, "InvalidChannel");
+    CORE(lyune_client_unbind_channel(h->client, channel, &id));
+    return stream_id(env, id);
+}
+
+static napi_value send_datagram(napi_env env, napi_callback_info info) {
+    CLIENT_ARGS(3);
+    uint32_t channel;
+    const uint8_t *bytes;
+    size_t len;
+    if (!number(env, argv[1], 255, &channel) || !buffer(env, argv[2], &bytes, &len))
+        return fail(env, "InvalidDatagram");
+    CORE(lyune_client_send_datagram(h->client, channel, bytes, len));
+    return NULL;
 }
 
 static napi_value cancel(napi_env env, napi_callback_info info) {
     CLIENT_ARGS(2);
     uint64_t id;
-    bool exact;
-    if (napi_get_value_bigint_uint64(env, argv[1], &id, &exact) != napi_ok || !exact)
-        return fail(env, "InvalidStreamId");
+    if (!uint64_arg(env, argv[1], &id)) return fail(env, "InvalidStreamId");
     CORE(lyune_client_cancel(h->client, id));
     return NULL;
 }
@@ -167,36 +250,73 @@ static napi_value next(napi_env env, napi_callback_info info) {
     FIELD("group", napi_create_uint32(env, m.group, &v));
     FIELD("routeKey", napi_create_uint32(env, m.route_key, &v));
     FIELD("body", napi_create_buffer_copy(env, m.len, m.data, NULL, &v));
+    if (m.kind == LYUNE_EPHEMERAL) {
+        uint8_t channel;
+        const uint8_t *payload;
+        size_t len;
+        if (!lyune_client_decode_datagram(m.data, m.len, &channel, &payload, &len)) {
+            FIELD("channel", napi_create_uint32(env, channel, &v));
+            FIELD("payloadOffset", napi_create_uint32(env, (uint32_t)(m.len - len), &v));
+        }
+    }
     lyune_client_pop(h->client);
     return obj;
 }
 
-/* Read event codes from the ABI header so JavaScript never guesses their order. */
-static napi_value event_kinds(napi_env env) {
-    static const struct { const char *name; enum lyune_event_kind kind; } table[] = {
-        {"RESPONSE", LYUNE_RESPONSE}, {"PUSH", LYUNE_PUSH}, {"REJECTED", LYUNE_REJECTED},
-        {"RESET", LYUNE_RESET}, {"WIRE", LYUNE_WSS_WRITE}, {"ACCEPTED", LYUNE_ACCEPTED},
-        {"EPHEMERAL", LYUNE_EPHEMERAL},
-    };
-    napi_value kinds;
-    CHECK(napi_create_object(env, &kinds));
-    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
-        napi_value code;
-        CHECK(napi_create_uint32(env, table[i].kind, &code));
-        CHECK(napi_set_named_property(env, kinds, table[i].name, code));
+/* Derive the numeric constants from the installed header. */
+typedef struct { const char *name; uint32_t kind; } NamedCode;
+
+static napi_value codes(napi_env env, const NamedCode *table, size_t count) {
+    napi_value result;
+    CHECK(napi_create_object(env, &result));
+    for (size_t i = 0; i < count; ++i) {
+        napi_value value;
+        CHECK(napi_create_uint32(env, table[i].kind, &value));
+        CHECK(napi_set_named_property(env, result, table[i].name, value));
     }
-    return kinds;
+    CHECK(napi_object_freeze(env, result));
+    return result;
 }
 
 NAPI_MODULE_INIT() {
+    static const NamedCode controls[] = {
+        {"HEARTBEAT", LYUNE_HEARTBEAT},
+        {"HEARTBEAT_ACK", LYUNE_HEARTBEAT_ACK},
+        {"PING", LYUNE_PING},
+        {"PONG", LYUNE_PONG},
+        {"AUTH_REQUEST", LYUNE_AUTH_REQUEST},
+        {"AUTH_SUCCESS", LYUNE_AUTH_SUCCESS},
+        {"AUTH_FAILURE", LYUNE_AUTH_FAILURE},
+        {"KICK_OFF", LYUNE_KICK_OFF},
+        {"DISCONNECT", LYUNE_DISCONNECT},
+        {"FORCE_CLOSE", LYUNE_FORCE_CLOSE},
+        {"REDIRECT", LYUNE_REDIRECT},
+        {"BIND_CHANNEL", LYUNE_BIND_CHANNEL},
+        {"UNBIND_CHANNEL", LYUNE_UNBIND_CHANNEL},
+        {"GATEWAY_ERROR", LYUNE_GATEWAY_ERROR},
+    };
+    static const NamedCode events[] = {
+        {"RESPONSE", LYUNE_RESPONSE}, {"PUSH", LYUNE_PUSH}, {"REJECTED", LYUNE_REJECTED},
+        {"RESET", LYUNE_RESET}, {"WIRE", LYUNE_WSS_WRITE}, {"ACCEPTED", LYUNE_ACCEPTED},
+        {"EPHEMERAL", LYUNE_EPHEMERAL}, {"CHUNK", LYUNE_CHUNK},
+        {"END", LYUNE_STREAM_END}, {"STOPPED", LYUNE_STOPPED},
+        {"PUSH_CHUNK", LYUNE_PUSH_CHUNK}, {"PUSH_END", LYUNE_PUSH_END},
+        {"OVERFLOW", LYUNE_OVERFLOW},
+    };
     if (lyune_client_abi_version() != 1) return fail(env, "UnsupportedClientABI");
 #define METHOD(name, fn) { name, NULL, fn, NULL, NULL, NULL, napi_default, NULL }
     napi_property_descriptor methods[] = {
         METHOD("raw", raw), METHOD("wss", wss), METHOD("close", close_client), METHOD("poll", poll),
+        METHOD("control", control), METHOD("openStream", open_stream), METHOD("writeStream", write_stream),
+        METHOD("streamPushes", stream_pushes), METHOD("bindChannel", bind_channel),
+        METHOD("unbindChannel", unbind_channel), METHOD("sendDatagram", send_datagram),
         METHOD("request", request), METHOD("cancel", cancel), METHOD("feed", feed), METHOD("next", next)
     };
     CHECK(napi_define_properties(env, exports, sizeof(methods)/sizeof(methods[0]), methods));
-    napi_value kinds = event_kinds(env);
+    napi_value control_codes = codes(env, controls, sizeof(controls)/sizeof(controls[0]));
+    if (!control_codes) return NULL;
+    CHECK(napi_set_named_property(env, exports, "controls", control_codes));
+    napi_value kinds = codes(env, events, sizeof(events)/sizeof(events[0]));
     if (!kinds) return NULL;
     CHECK(napi_set_named_property(env, exports, "events", kinds));
     return exports;

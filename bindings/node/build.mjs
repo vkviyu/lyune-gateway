@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -27,6 +27,12 @@ const args = [
   '-o', 'zig-out/lib/lyune_client.node',
 ]
 run(compiler, args)
+
+// The output directory doubles as a self-contained Node/Electron distribution.
+// A consumer can import client.mjs without depending on the repository layout.
+for (const file of ['client.mjs', 'native.mjs', 'stream.mjs', 'client.d.mts', 'native.d.mts']) {
+  copyFileSync(resolve(root, 'bindings/node', file), resolve(root, 'zig-out/lib', file))
+}
 
 // clangd discovers the compilation database next to addon.c.
 const database = [{ directory: root, file: source, arguments: [compiler, ...args] }]

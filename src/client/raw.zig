@@ -8,6 +8,8 @@ const Connection = quic.connection.Connection;
 const Event = quic.c.CallbackEvent;
 
 pub const Raw = struct {
+    pub const max_datagram_bytes = 1200;
+
     session: *Session,
     loop: xev.Loop,
     io: AsyncClient,
@@ -26,6 +28,7 @@ pub const Raw = struct {
         errdefer allocator.free(self.ca_path);
         self.io = try AsyncClient.init(allocator, .{ .base = .{
             .max_connections = 1,
+            .max_datagram_frame_size = max_datagram_bytes,
             .root_cert_file = self.ca_path,
             .verify_cert = true,
         } }, &self.loop);
@@ -33,6 +36,7 @@ pub const Raw = struct {
         self.handle = null;
         self.io.setCallbacks(self, onReady, onData, onClose);
         self.io.setStreamControlCallback(onControl);
+        self.io.setDatagramCallback(onDatagram);
         self.io.start();
         self.handle = try self.io.connectAddress(addr, sni, null);
     }
@@ -49,10 +53,20 @@ pub const Raw = struct {
         try self.loop.run(.no_wait);
     }
 
-    pub fn request(self: *Raw, id: u64, data: []const u8) !void {
+    pub fn write(self: *Raw, id: u64, data: []const u8, final: bool) !void {
         self.io.flushIfDue(self.handle);
         var conn = Connection.fromRaw(self.handle orelse return error.ConnectionClosed);
-        try conn.streamWrite(id, data, true);
+        try conn.streamWrite(id, data, final);
+        self.io.flush();
+    }
+
+    pub fn datagram(self: *Raw, data: []const u8) !void {
+        self.io.flushIfDue(self.handle);
+        var conn = Connection.fromRaw(self.handle orelse return error.ConnectionClosed);
+        const remote = quic.c.c.picoquic_get_transport_parameters(conn.inner, 0);
+        if (remote == null or remote.*.max_datagram_frame_size == 0) return error.DatagramUnavailable;
+        if (data.len > remote.*.max_datagram_frame_size) return error.DatagramTooLarge;
+        try conn.sendDatagram(data);
         self.io.flush();
     }
 
@@ -75,7 +89,18 @@ pub const Raw = struct {
         const session = fromContext(ctx).session;
         if (session.state == .failed) return;
         const action = session.receive(id, data, fin) catch |err| return session.fail(err);
-        if (action == .finish_push) conn.streamWrite(id, &.{}, true) catch |err| session.fail(err);
+        switch (action) {
+            .none => {},
+            .finish_push => conn.streamWrite(id, &.{}, true) catch |err| session.fail(err),
+            .abort_upload => conn.closeStream(id),
+            .abort_read, .abort_both => conn.discardStream(id),
+        }
+    }
+
+    fn onDatagram(ctx: ?*anyopaque, _: *Connection, data: []const u8) void {
+        const session = fromContext(ctx).session;
+        // A lossy update cannot consume the last reliable queue slots.
+        session.datagram(data);
     }
 
     fn onControl(ctx: ?*anyopaque, conn: *Connection, id: u64, event: Event) void {
@@ -84,10 +109,11 @@ pub const Raw = struct {
         switch (event) {
             .stream_reset => {
                 const code = quic.c.c.picoquic_get_remote_stream_error(conn.inner, id);
-                session.reset(id, code) catch |err| session.fail(err);
+                const action = session.reset(id, code) catch |err| return session.fail(err);
+                if (action == .abort_upload) conn.closeStream(id);
             },
             .stop_sending => {
-                session.stop(id);
+                session.stop(id, 0) catch |err| return session.fail(err);
                 conn.closeStream(id);
             },
             else => {},

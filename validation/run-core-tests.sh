@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Isolated Zig and Go integration tests against the local sources.
+# Isolated Zig, C and Go integration tests against the local sources.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -71,9 +71,13 @@ LYUNE_REACTOR_TEST_PORT="$port" zig build install test client-sdk \
     -Doptimize="$mode" -Denable-integration-tests=true --summary all
 stop_reactor
 ./validation/check-client-abi.sh
+# Exercise the installed header and library as a C host on the native target.
+zig cc -std=c11 -Wall -Wextra -Werror -Izig-out/include validation/client-sdk-abi.c \
+    -Lzig-out/lib -llyune_client -Wl,-rpath,"$PWD/zig-out/lib" -o "$work/client-sdk-abi"
+"$work/client-sdk-abi"
 
 # Each Go test starts its own gateway and loopback peers on ephemeral ports.
 packages=(./sdk/... ./reactor/... ./reactor/examples/im-sqlite/... ./client-agent/...)
-go -C validation vet -tags=integration,game "${packages[@]}"
+go -C validation vet -tags=integration,game,sdkinterop,natsintegration "${packages[@]}"
 LYUNE_GATEWAY_BIN="$PWD/zig-out/bin/lyune_gateway" go -C validation test \
     -tags=integration -race -count=1 "${packages[@]}"

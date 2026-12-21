@@ -7,11 +7,13 @@ import (
 )
 
 const (
-	ControlBindChannel uint8 = 0x24
-	ControlJoinGroup   uint8 = 0x40
-	DatagramChannels         = 8
-	DatagramHeaderSize       = 2
-	datagramType       byte  = 0x02
+	ControlBindChannel   uint8 = 0x24
+	ControlUnbindChannel uint8 = 0x25
+	ControlJoinGroup     uint8 = 0x40
+	ControlLeaveGroup    uint8 = 0x41
+	DatagramChannels           = 8
+	DatagramHeaderSize         = 2
+	datagramType         byte  = 0x02
 )
 
 var ErrInvalidChannel = errors.New("datagram channel out of range")
@@ -19,17 +21,11 @@ var ErrInvalidChannel = errors.New("datagram channel out of range")
 // BuildGroupBinding encodes a backend-authorized room membership change.
 // Membership belongs to a connection token, even for a multi-device user.
 func BuildGroupBinding(group uint64, members []ConnToken) ([]byte, error) {
-	const prefix = 8 + 2
-	const width = len(ConnToken{})
-	if len(members) > (MaxBodySize-prefix)/width {
-		return nil, ErrBodyTooLarge
+	body, err := buildTokenList(8, members)
+	if err != nil {
+		return nil, err
 	}
-	body := make([]byte, prefix+len(members)*width)
 	binary.BigEndian.PutUint64(body, group)
-	binary.BigEndian.PutUint16(body[8:], uint16(len(members)))
-	for i, t := range members {
-		copy(body[prefix+i*width:], t[:])
-	}
 	return body, nil
 }
 

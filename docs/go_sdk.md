@@ -18,10 +18,57 @@ Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/
 
 本地工作区使用 `validation/go.work` 同时开发四个模块。常规服务只引用 reactor 或 sdk/backend，SQLite 驱动属于示例模块。
 
+## 先选调用方式
+
+`backends.<name>.transport` 只决定网关到后端使用直连 QUIC 还是 Core NATS。路由无需增加 `streaming` 配置。请求和响应各自用 OPEN 开始，单帧消息在 OPEN 上标 EOF，多帧消息在最后一个 DATA 上标 EOF。是否需要业务响应由请求的 `ResponseMode` 决定。这几个选择彼此独立。
+
+| 需求 | Go 客户端 | Go 后端 |
+| --- | --- | --- |
+| 一次调用拿到完整结果 | `Request` | `HandleService` 接受单帧请求，`HandleBuffered` 接受指定上限内的多帧请求 |
+| 单向通知 | `SendNoResponse` | 两种完整请求处理器都执行，忽略返回值 |
+| 单帧请求，逐块读取回复 | `RequestStream` 或 `RequestTo` | `HandleStream` 配合 `Respond` 或 `RespondFrom` |
+| 边上传边接收 | `OpenStream` 配合 `Send`、`End`、`Recv` | `HandleStream` 配合 `Open.Body`、`ReadData`、`Respond` |
+| 接收后端推送 | `Options.OnPush` 或 `OnPushStream` | `Peer.Push`、`Multicast` 及其流式和回报方法 |
+| 自行处理帧或接入传输 | `Exchange`、`Conn`、`ExchangeOnStream`、`protocol` | `WriteFrame`、`Peer.SendFrames`、`backend.Stream`、`ServeExchange` |
+
+### 客户端请求
+
+下面假设 `c` 已经通过 `client.Dial` 建立连接，并完成该 realm 所要求的认证。使用 `errors.As` 可以分别识别 `*client.AuthError`（后端拒绝凭据）和 `*client.GatewayError`（网关拒绝这次交换）。`Heartbeat` 只检查网关存活，`Ping` 回显载荷。Go 客户端使用 Raw QUIC，WSS 客户端入口见[原生 SDK](client_sdk.md)。
+
+```go
+func ask(ctx context.Context, c *client.Client, prompt []byte, dst io.Writer) error {
+    ctx, cancel := context.WithTimeout(ctx, time.Minute)
+    defer cancel()
+    _, err := c.RequestTo(ctx, 1, 4, prompt, dst)
+    return err
+}
+```
+
+`Request` 默认最多聚合 8 MiB 响应，可用 `client.Options.MaxMessageBytes` 调整。超出上限返回 `protocol.ErrMessageTooLarge`，不返回部分成功结果。`Request`、`Authenticate`、`Ping`、`Heartbeat` 和 `Exchange` 在 context 没有截止时间时默认 12 秒。`SendNoResponse` 默认为 4 秒，成功表示收到网关的空 FIN，持久化和处理结果由业务协议确认。
+
+流式方法沿用调用方的 context，覆盖建流、写入和读取。用 `defer s.Close()` 清理提前返回的路径。下面配对的后端先发出接收许可，再继续读取上传。
+
+```go
+func upload(ctx context.Context, c *client.Client, meta []byte, content io.Reader) error {
+    s, err := c.OpenStream(ctx, 1, 4, meta, client.StreamOptions{})
+    if err != nil { return err }
+    defer s.Close()
+    receipt, err := s.ReadAll(128)
+    if err != nil { return err }
+    if string(receipt) != "accepted" { return errors.New("upload declined") }
+    return s.SendFrom(content)
+}
+```
+
+- `StreamOptions{}` 保留上传方向。`EndSend: true` 让 OPEN 同时结束上传。`NoResponse: true` 允许分块单向通知，写完后仍须 `Recv` 到 `io.EOF` 或处理网关拒绝。
+- `Send` 和 `End` 各写一帧，载荷最多 65,535 字节。`Write` 自动拆帧，可配合 `io.Copy` 和 `CloseSend`。`SendFrom` 读到 EOF 时自动结束上传。
+- `Recv` 逐块读取，`RecvFrame` 保留头字段。最后一块可以为空，再读才返回 `io.EOF`。`ReadAll(limit)` 和 `WriteTo(dst)` 消费剩余内容。可并行运行一个读者和一个写者。持续双工协议应及时读取，避免两边都在等待发送窗口。
+- 远端 STOP 只停止本地上传，仍可继续读回复。`Close` 或取消 context 会中止未完成的方向。SDK 无法打断应用自行阻塞的 `io.Reader` 或 `io.Writer`，调用方须安排其退出。
+
 ## 协议与处理器边界
 
 - [frame.go](../validation/sdk/protocol/frame.go) 构造并验证帧，保留位错误在构造时返回。`codec.go` 负责读写。`body.go` 与 `targets.go` 维护准入、生命周期和目标列表等前缀。
-- [客户端](../validation/sdk/client) 的 `dial.go` 配置连接，`control.go` 处理认证和 Ping，`request.go` 选择请求接口，`stream.go` 处理上传、取消、超时和响应，`push.go` 读取网关主动流。客户端 context 被取消时，在阻塞的读写上也会生效。
+- [客户端](../validation/sdk/client) 的 `dial.go` 配置连接，`control.go` 处理认证和 Ping，`request.go` 选择请求接口，`duplex.go` 管理双向流，`stream.go` 保留直接操作 QUIC 流的低级方法，`push.go` 读取网关主动流。客户端 context 被取消时，在阻塞的读写上也会生效。
 - [后端](../validation/sdk/backend) 的 `server.go` 负责监听与连接寿命。`exchange.go` 独立维护请求与响应状态。`handler.go` 在处理器返回时收尾。要求响应却未发送首帧时，SDK 返回通用错误。已发送部分响应后失败时，仅重置该流。
 - [Peer.Push](../validation/sdk/backend/peer.go) 将 `[]uint64` 的目标列表和业务字节组成 `.peer` 单帧推送。调用成功只表示传输层接纳了这次写入。业务需要送达确认时应单独定义确认机制。
 - [可嵌入 Reactor](../validation/reactor) 的 `reactor.go` 注册并分派路由，`control.go` 处理认证与生命周期。该模块不依赖 SQLite 或 IM 示例。
@@ -31,8 +78,9 @@ Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/
 `client.DialConn` 根据解析出的目的 IP 选择 udp4 或 udp6，证书校验使用原始主机名或显式 `ServerName`。拨号失败或会话结束后释放 UDP 套接字。`client.Dial` 复用这条连接路径。
 
 1. 后端从认证上下文取得 `ConnToken`，通过 `Peer.JoinGroup(ctx, groupID, tokens)` 发送加组控制帧。成功返回表示该控制帧已被提交，网关异步应用成员关系。
-2. 客户端用 `protocol.BuildChannelBinding` 构造绑定内容，向 `ControlBindChannel` 发起需要应答的交换。先确认回执，再向该频道发包。
-3. `protocol.AppendDatagram` 追加两字节帧头和业务载荷，经 `Client.Conn().SendDatagram` 发送。接收端用 `protocol.ParseDatagram` 解析频道和借用的载荷。每条连接有自己的频道编号。应用仍需遵守协商后的报文大小，处理丢失、乱序和过期。
+2. 客户端调用 `c.BindChannel(ctx, channel, groupID)` 并等待回执。先于成员变更到达的绑定会被拒绝。每条连接独立选择 0 到 7 号频道，同一组的两台设备可分别使用 2 和 6。
+3. 使用 `c.SendDatagram(channel, payload)` 和 `c.ReceiveDatagram(ctx)`。后端可调用 `peer.MulticastDatagram(ctx, groupIDs, payload)`。应用需要遵守协商大小并容忍丢失、乱序和过期。
+4. `c.UnbindChannel(ctx, channel)` 解除本机映射。后端调用 `peer.LeaveGroup(ctx, groupID, tokens)` 撤销成员资格。低级接口保留 `protocol.BuildChannelBinding`、`AppendDatagram` 和 `ParseDatagram`，同一连接只启用一个数据报读取循环。
 
 完整示例见[认证与加组](../validation/client-agent/game/room_test.go)、[收发与计时](../validation/client-agent/game/game_test.go)和[运行说明](game_regression.md)。游戏测试走 Raw QUIC，WSS 的临时消息使用已有的传输封装。
 
@@ -52,7 +100,15 @@ return app.Serve(ctx, cfg)
 
 网关配置决定每个 realm 的认证和生命周期事件发往哪个后端。认证回调可以从 `AuthRequest.Realm` 区分 realm。普通 service 请求的帧只带 group、route_key 和业务负载。IM 示例在业务请求中验证会话 token，再检查群成员资格。后端可以通过 `req.Peer.Push(ctx, destIDs, payload)` 沿当前网关连接发起推送。推送写入成功和收件人收到消息是两个时间点，示例先持久化消息，断线用户重连后可以查历史。
 
-`HandleService` 接受单帧请求。对于 `ResponseNone`，处理器照常执行，框架通过空 FIN 结束响应方向。对分片上传、流式响应或提前回执使用 `HandleStream`。下面的处理器约定调用方请求响应，首帧 body 为上传元数据，后续 DATA 交给业务函数。
+`HandleService` 接受单帧请求。对于 `ResponseNone`，处理器照常执行，框架通过空 FIN 结束响应方向。业务需要等上传完成再处理时，可用 `HandleBuffered` 明确最大请求字节数。完整请求超限时跳过业务处理器。两种处理器都自动拆分大型响应。
+
+```go
+app.HandleBuffered(1, 3, 2 << 20, func(ctx context.Context, req reactor.Request) ([]byte, error) {
+    return processDocument(ctx, req.Body)
+})
+```
+
+需要立即消费首帧、流式响应或提前回执时使用 `HandleStream`。下面的处理器约定调用方请求响应，首帧 body 为上传元数据，后续 DATA 交给业务函数。
 
 ```go
 app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
@@ -73,6 +129,23 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 ```
 
 `Respond(..., true)` 当场发送最后一帧并关闭响应方向。业务可继续读取上传或用 `StopReading()` 停止上传。一次交换可同时有一个读取者和一个写入者，处理器返回前应等待两者结束。取消传给 `Serve` 的 context 后，服务会关闭连接并等待处理器退出。
+
+`x.ReadAll(limit)` 和 `x.CopyRequest(dst)` 都包含首帧。它们与手工读取 `x.Open.Body`、`x.ReadData()` 三选一。`x.RespondBytes` 自动拆分已有字节，`x.RespondFrom` 边读边发，源读取失败时应把错误返回给框架。一次流式响应已经发出尾帧后，上面的上传示例无法再靠这条响应报告落盘结果。
+
+## 服务端推送与连接控制
+
+| `backend.Peer` 方法 | 目标与返回语义 |
+| --- | --- |
+| `Push`、`Multicast` | 发送完整消息，目标分别为 dest ID 列表和网关组 ID 列表。编码前缀与应用数据合计最多 65,535 字节 |
+| `PushWithReport`、`MulticastWithReport` | 返回未投递的目标 ID。组播报告反映本地投递结果，其他节点可能还有成员。业务已读需要独立确认 |
+| `PushFrom`、`MulticastFrom` | 从 `io.Reader` 增量发送，首帧冻结目标，每次最多 `backend.MaxStreamTargets`（8）个 ID，超限可用 `errors.Is(err, backend.ErrTooManyStreamTargets)` 识别 |
+| `JoinGroup`、`LeaveGroup` | 传入组 ID 和连接 token 列表，异步更新网关成员关系 |
+| `KickOff`、`KickOffWithReport` | 传入认证上下文中的 128 位连接 token。后者返回未命中的 token。离线事件代表准入已撤销，QUIC 关闭期间原 token 仍可能被定位，直到连接槽位释放 |
+| `SendFrames` | 调用者提供完整 OPEN/DATA 序列。报告位设在 OPEN 上，回报为终结 DATA。流式推送在 OPEN 阶段结算目标 |
+
+`client.Options.OnPush` 聚合后回调，与 `Request` 共用 `MaxMessageBytes` 上限。`OnPushStream` 优先，回调中可用 `p.Recv()`、`p.ReadAll(limit)` 或 `p.WriteTo(dst)`。检查 `p.Dest` 即可区分 `p.Targets` 中的用户和组。第一块已去掉目标前缀，可能为空。每条推送可并发回调，退出回调会停止未消费的内容。网关主动发出的控制通知单独交给 `OnControl`，避免把二进制通知交给业务解码器。三种回调都未设置时，可自己用 `Conn().AcceptStream` 和 `client.OpenPush`，此时自行管理 FIN 和取消。
+
+自定义适配器可通过 `backend.NewPeer` 接入批量写入，或用 `NewStreamingPeer` 逐帧消费 `FrameProducer`。生产者会复用读取缓冲，回调需要在返回前消费或复制帧。Direct QUIC 与 Core NATS 均支持增量推送。
 
 ## 使用 Core NATS
 

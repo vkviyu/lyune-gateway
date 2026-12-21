@@ -14,6 +14,7 @@ const DataPlane = @import("../data_plane.zig").DataPlane;
 
 /// 记录 transport 收到的每一次上行调用，用来断言"一条客户端流对应一条后端流"。
 pub const StreamRecorder = struct {
+    incoming: ?backend.transport.TransportRecv = null,
     opened: usize = 0,
     appended: usize = 0,
     fins: usize = 0,
@@ -56,8 +57,9 @@ pub const StreamRecorder = struct {
         return self.last_data[0..self.last_len];
     }
 
-    pub fn receiveImpl(_: *@This()) backend.TransportError!?backend.transport.TransportRecv {
-        return null;
+    pub fn receiveImpl(self: *@This()) backend.TransportError!?backend.transport.TransportRecv {
+        defer self.incoming = null;
+        return self.incoming;
     }
 
     pub fn releaseRecvImpl(_: *@This(), _: backend.transport.TransportRecv) void {}

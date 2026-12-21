@@ -271,7 +271,7 @@ func (f *relayFixture) writeConfig(t *testing.T, hot bool) {
 		"runtime": object{"workers": 1},
 		"listeners": object{
 			"tls":  object{"certificate_file": cert("leaf.pem"), "private_key_file": cert("leaf.key")},
-			"quic": object{"host": "127.0.0.1", "port": f.gateway, "idle_timeout_ms": 60000}},
+			"quic": object{"host": "127.0.0.1", "port": f.gateway, "idle_timeout_ms": 60000, "max_datagram_frame_size": 1200}},
 		"backends": object{
 			"direct": object{"transport": "quic", "endpoints": []object{{"host": "127.0.0.1", "port": f.direct}}, "tls": object{"verify_certificate": false}},
 			"broker": object{"transport": "nats", "endpoints": []object{{"host": "127.0.0.1", "port": f.wrongHost}, {"host": "127.0.0.1", "port": f.relay}},

@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -37,12 +38,14 @@ type member struct {
 
 type roomConfig struct {
 	players, workers, maintenanceMS int
+	wssPort                         int // optional native SDK interop listener
 }
 
 type lobby struct {
 	dial    client.DialConfig
 	members chan member
 	offline chan protocol.SessionLifecycle
+	echoes  chan string
 }
 
 func check(t *testing.T, err error) {
@@ -58,6 +61,13 @@ func (l *lobby) serve(ctx context.Context, conn *quic.Conn) {
 	backend.ServeConn(ctx, conn, func(ctx context.Context, x *backend.Exchange) error {
 		h := x.Open.Header
 		if h.DestKind == protocol.DestService {
+			if l.echoes != nil {
+				select {
+				case l.echoes <- string(x.Open.Body):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			return x.Respond(x.Open.Body, true)
 		}
 		if h.RouteKey == protocol.ControlSessionOnline || h.RouteKey == protocol.ControlSessionOffline {
@@ -110,7 +120,12 @@ func startLobby(t *testing.T, cfg roomConfig) *lobby {
 	}
 	dir := t.TempDir()
 	crt, key := filepath.Join(dir, "localhost.pem"), filepath.Join(dir, "localhost.key")
-	if out, err := exec.Command("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", key, "-out", crt).CombinedOutput(); err != nil {
+	var wss string
+	if cfg.wssPort != 0 {
+		dir := os.Getenv("LYUNE_SDK_CERT_DIR")
+		crt, key = filepath.Join(dir, "leaf.pem"), filepath.Join(dir, "leaf.key")
+		wss = fmt.Sprintf(`,"wss":{"host":"127.0.0.1","port":%d,"allowed_origins":["http://localhost:5173"]}`, cfg.wssPort)
+	} else if out, err := exec.Command("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", key, "-out", crt).CombinedOutput(); err != nil {
 		t.Fatalf("generate certificate: %v: %s", err, out)
 	}
 	pair, err := tls.LoadX509KeyPair(crt, key)
@@ -129,6 +144,9 @@ func startLobby(t *testing.T, cfg roomConfig) *lobby {
 	check(t, err)
 	defer udp.Close()
 	l := &lobby{members: make(chan member, cfg.players), offline: make(chan protocol.SessionLifecycle, cfg.players), dial: client.DialConfig{Address: udp.LocalAddr().String(), ServerName: "localhost", RootCAs: roots, Timeout: 4 * time.Second}}
+	if cfg.wssPort != 0 {
+		l.echoes = make(chan string, 2)
+	}
 	servers.Go(func() {
 		for {
 			conn, err := listener.Accept(ctx)
@@ -141,14 +159,14 @@ func startLobby(t *testing.T, cfg roomConfig) *lobby {
 	config := fmt.Sprintf(`{
    "runtime":{"workers":%d,"backend_poll_interval_ms":%d},
    "listeners":{"tls":{"certificate_file":%q,"private_key_file":%q},
-     "quic":{"host":"127.0.0.1","port":%d,"max_datagram_frame_size":1200}},
+     "quic":{"host":"127.0.0.1","port":%d,"max_datagram_frame_size":1200}%s},
    "backends":{"room":{"transport":"quic","endpoints":[{"host":"127.0.0.1","port":%d}],"tls":{"verify_certificate":false}}},
    "realms":[{"id":0,"default":true,"auth":"required","routes":[
      {"group":1,"route_key":0,"backend":"room"},
      {"group":1,"route_key":1,"backend":"room","handles":["auth"]},
      {"group":1,"route_key":3,"backend":"room","handles":["lifecycle"]}
    ]}]
- }`, cfg.workers, cfg.maintenanceMS, crt, key, udp.LocalAddr().(*net.UDPAddr).Port, listener.Addr().(*net.UDPAddr).Port)
+ }`, cfg.workers, cfg.maintenanceMS, crt, key, udp.LocalAddr().(*net.UDPAddr).Port, wss, listener.Addr().(*net.UDPAddr).Port)
 	path := filepath.Join(dir, "gateway.json")
 	check(t, os.WriteFile(path, []byte(config), 0600))
 	log, err := os.Create(filepath.Join(dir, "gateway.log"))
@@ -216,23 +234,23 @@ func join(t *testing.T, cfg roomConfig) []*client.Client {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	clients := make([]*client.Client, players)
-	errors := make([]error, players)
+	admissionErrors := make([]error, players)
 	var wg sync.WaitGroup
 	for i := range players {
 		wg.Go(func() {
 			c, err := client.Dial(ctx, l.dial, client.Options{})
 			if err != nil {
-				errors[i] = err
+				admissionErrors[i] = err
 				return
 			}
 			clients[i] = c
 			grant, err := c.Authenticate(ctx, binary.BigEndian.AppendUint16(nil, uint16(i)))
 			if err != nil {
-				errors[i] = err
+				admissionErrors[i] = err
 				return
 			}
 			if grant.DestID != uint64(i+1) {
-				errors[i] = fmt.Errorf("unexpected destination %d", grant.DestID)
+				admissionErrors[i] = fmt.Errorf("unexpected destination %d", grant.DestID)
 			}
 		})
 	}
@@ -248,7 +266,7 @@ func join(t *testing.T, cfg roomConfig) []*client.Client {
 			l.expectOffline(t, tokens)
 		}
 	})
-	for i, err := range errors {
+	for i, err := range admissionErrors {
 		if err != nil {
 			t.Errorf("player %d: %v", i, err)
 		}
@@ -274,19 +292,15 @@ func join(t *testing.T, cfg roomConfig) []*client.Client {
 	// binding on that worker can race with the asynchronous control message.
 	bound := make(map[*backend.Peer]bool, cfg.workers)
 	for i, c := range clients {
-		data, err := protocol.BuildChannelBinding(channel(i), roomID)
-		check(t, err)
-		bind, err := protocol.NewOpen(protocol.DestGateway, 0, protocol.ControlBindChannel, protocol.ResponseRequired, protocol.FlagEOF, data)
-		check(t, err)
 		for {
-			response, err := c.Exchange(ctx, bind)
-			check(t, err)
-			if response.Header.RouteKey == protocol.ControlBindChannel && bytes.Equal(response.Body, data) {
+			err := c.BindChannel(ctx, channel(i), roomID)
+			if err == nil {
 				bound[peers[i]] = true
 				break
 			}
-			if bound[peers[i]] || response.Header.RouteKey != protocol.ControlGatewayError || string(response.Body) != "not a member of that group" || ctx.Err() != nil {
-				t.Fatalf("bind player %d: %q", i, response.Body)
+			var ge *client.GatewayError
+			if bound[peers[i]] || !errors.As(err, &ge) || ge.Reason != "not a member of that group" || ctx.Err() != nil {
+				t.Fatalf("bind player %d: %v", i, err)
 			}
 			time.Sleep(time.Millisecond)
 		}

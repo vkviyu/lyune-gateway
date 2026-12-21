@@ -1,8 +1,8 @@
 # 当前实现状态
 
-> 2026-12-21 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
+> 2026-12-22 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
 
-原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本次组件化重构保持 `lyune/2`、`lyune.v2`、C ABI v1 和 Go 公开 API。所有者逐行审计仍在进行，远程 Linux 阶段待决定。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
+原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本轮扩展 SDK 接口，保持 `lyune/2`、`lyune.v2` 和 C ABI v1。所有者逐行审计仍在进行，远程 Linux 阶段待决定。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
 
 ## 1. 已形成闭环的能力
 
@@ -34,8 +34,8 @@
 
 ### SDK 和验证应用
 
-- 原生 Zig 客户端共用 `Session` 和有界事件队列，Raw QUIC 与 WSS 各有适配器。C ABI 和 Node/Electron 绑定复用同一组事件常量。
-- Go 客户端与服务端 SDK 共用 `protocol` 和 `internal/sequence`。服务端的 `Peer.Push` 支持按多个 dest_id 投递。可嵌入 Reactor 只处理分派和生命周期，SQLite、账号、群和消息由 IM 示例提供。
+- [原生 SDK](client_sdk.md) 的 Zig 会话独立管理上传和回复。C ABI v1 提供 18 个函数。Node/Electron 可以按整条消息、异步迭代器或底层事件使用，支持双工、增量推送、频道绑定和 DATAGRAM。
+- [Go SDK](go_sdk.md) 提供完整请求、增量读写、帧编解码三种调用层次。Reactor 支持单帧、限长聚合与流式处理。Direct 和 NATS 共用 `Peer` 的定向推送、组播、投递报告与连接控制。SQLite、账号和群聊逻辑留在 IM 示例。
 - React 界面共用会话接口和房间状态逻辑。WSS 直连网关，Raw QUIC 通过 Go 代理。历史记录、发送回执和实时推送按消息编号去重。
 
 ### 多 Worker 与集群
@@ -64,6 +64,8 @@
 - 新路由按 Worker 惰性安装。NATS 按具名后端复用连接，注册表按作用域分别保存传输实例。
 
 ## 2. 已验证范围
+
+[SDK 分层与端到端复验](validation.md#sdk-分层与端到端复验) 覆盖 Go、原生客户端、Node/Electron、两类后端及混合传输群聊，记录了 20 人房间首次未达标的样本与复测结果。
 
 [Core NATS 后端回归](validation.md#core-nats-后端回归) 在 Mac 上覆盖双向 TLS、JWT 用户凭据与主题权限、两副本流亲和、跨域隔离、热加载、连接失效和 SQLite IM。使用两种客户端接入与两类后端的组合，远程 Linux 运行尚未验收。
 

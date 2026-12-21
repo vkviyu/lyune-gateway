@@ -5,6 +5,19 @@ import { fileURLToPath } from 'node:url'
 
 const source = fileURLToPath(new URL('../config/validation-im-macos.json', import.meta.url))
 
+// Update the named backend and derive subscriptions from the very same routes.
+export function configureNats(config, port = 4222) {
+  const subject_prefix = 'lyune.im'
+  config.backends.reactor = {
+    transport: 'nats', endpoints: [{ host: '127.0.0.1', port }],
+    tls: { enabled: false }, idle_timeout_ms: config.backends.reactor.idle_timeout_ms, nats: { subject_prefix },
+  }
+  const routes = config.realms.flatMap(({ id, routes }) => routes
+    .filter(({ backend }) => backend === 'reactor')
+    .map(({ group, route_key }) => ({ realm: id, group, route_key })))
+  return { url: 'nats://127.0.0.1:' + port, subject_prefix, routes }
+}
+
 export function writeIMConfig({ gatewayFile, database, workers = 1, nats = false }) {
   const config = JSON.parse(fs.readFileSync(source, 'utf8'))
   config.runtime.workers = workers
@@ -13,15 +26,7 @@ export function writeIMConfig({ gatewayFile, database, workers = 1, nats = false
   }
   const reactor = { database_path: path.resolve(database), echo_delay: '0s', presence_lease: '45s' }
   if (nats) {
-    const subject_prefix = 'lyune.im'
-    config.backends.reactor = {
-      transport: 'nats', endpoints: [{ host: '127.0.0.1', port: 4222 }],
-      tls: { enabled: false }, idle_timeout_ms: config.backends.reactor.idle_timeout_ms, nats: { subject_prefix },
-    }
-    const routes = config.realms.flatMap(({ id, routes }) => routes
-      .filter(({ backend }) => backend === 'reactor')
-      .map(({ group, route_key }) => ({ realm: id, group, route_key })))
-    reactor.nats = { url: 'nats://127.0.0.1:4222', subject_prefix, routes }
+    reactor.nats = configureNats(config)
   } else {
     Object.assign(reactor, config.listeners.tls, { listen: '127.0.0.1:9443' })
   }

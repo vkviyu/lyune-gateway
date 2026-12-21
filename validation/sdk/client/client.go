@@ -2,7 +2,7 @@
 // "lyune/2" protocol.
 //
 // It handles the handshake, keep-alives, admission, service requests, pings and
-// backend-initiated .peer pushes. Applications choose the encoding of credentials and
+// backend-initiated peer and multicast pushes. Applications choose the encoding of credentials and
 // payloads.
 //
 // A Client is safe for concurrent use. Each outgoing request opens its own
@@ -18,15 +18,26 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Options configures callbacks for incoming push streams.
+// DefaultMessageLimit caps aggregated responses and pushes. Incremental readers
+// are limited only by frame size and the lifetime of the exchange.
+const DefaultMessageLimit = 8 << 20
+
+// Options configures buffered consumption and incoming push streams.
 type Options struct {
-	// OnPush receives each decoded .peer push in its own goroutine. The callback
-	// must be safe for concurrent use. The client closes the send side with an
-	// empty FIN when the callback returns.
-	//
-	// Leave OnPush nil to accept gateway-initiated streams yourself with
-	// Conn().AcceptStream.
+	// OnPush receives a complete peer or multicast message in its own
+	// goroutine. The callback must be safe for concurrent use.
+	// Leave OnPush, OnPushStream and OnControl nil to handle incoming
+	// streams directly with Conn().AcceptStream.
 	OnPush func(Push)
+	// OnPushStream takes precedence over OnPush. Consume the stream before
+	// returning. Early return cancels the remaining push.
+	OnPushStream func(*PushStream) error
+	// OnControl receives gateway notices separately from application pushes.
+	// Setting any inbound callback gives the client ownership of AcceptStream.
+	OnControl func(Control)
+	// MaxMessageBytes bounds each complete Request response and OnPush body.
+	// A non-positive value selects DefaultMessageLimit.
+	MaxMessageBytes int
 	// OnError receives unexpected errors while reading or decoding a push stream.
 	// If nil, the client silently drops malformed pushes.
 	OnError func(error)
@@ -62,12 +73,15 @@ type Status struct {
 // Client manages a lyune/2 QUIC connection to the gateway. Multiple goroutines can
 // share a Client. Call Close on logout or shutdown to release its resources.
 type Client struct {
-	conn        *quic.Conn
-	target      string
-	serverName  string
-	connectedAt time.Time
-	onPush      func(Push)
-	onError     func(error)
+	conn            *quic.Conn
+	target          string
+	serverName      string
+	connectedAt     time.Time
+	onPush          func(Push)
+	onControl       func(Control)
+	onPushStream    func(*PushStream) error
+	maxMessageBytes int
+	onError         func(error)
 
 	mu        sync.RWMutex
 	destID    uint64
@@ -78,15 +92,21 @@ type Client struct {
 // New wraps an established QUIC connection. The target and serverName arguments supply
 // metadata for Status.
 func New(conn *quic.Conn, target, serverName string, opts Options) *Client {
-	c := &Client{
-		conn:        conn,
-		target:      target,
-		serverName:  serverName,
-		connectedAt: time.Now(),
-		onPush:      opts.OnPush,
-		onError:     opts.OnError,
+	if opts.MaxMessageBytes <= 0 {
+		opts.MaxMessageBytes = DefaultMessageLimit
 	}
-	if opts.OnPush != nil {
+	c := &Client{
+		onPushStream:    opts.OnPushStream,
+		maxMessageBytes: opts.MaxMessageBytes,
+		conn:            conn,
+		target:          target,
+		serverName:      serverName,
+		connectedAt:     time.Now(),
+		onPush:          opts.OnPush,
+		onControl:       opts.OnControl,
+		onError:         opts.OnError,
+	}
+	if opts.OnPush != nil || opts.OnPushStream != nil || opts.OnControl != nil {
 		go c.acceptPushes()
 	}
 	return c

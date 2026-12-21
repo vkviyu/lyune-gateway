@@ -628,3 +628,66 @@ export ELECTRON_BIN="$HOME/work/liky/node_modules/electron/dist/Electron.app/Con
 | NATS | WSS → Raw | 1.000 | 1.743 | 3.927 |
 | Direct | Raw → WSS | 1.157 | 2.170 | 2.609 |
 | Direct | WSS → Raw | 0.702 | 1.017 | 1.161 |
+
+## SDK 分层与端到端复验
+
+2026-12-22 在 macOS arm64 上复验。基线为 `4a6fb6e` 加本轮工作区修改。使用 Zig 0.16.0、Go 1.27.4、Node 24.22.3、Electron 41.1.1 与 Core NATS 2.15.4。使用临时数据库、证书和独立进程。`lyune/2`、`lyune.v2` 和 C ABI 版本保持不变。调用示例见 [Go 与 Reactor](go_sdk.md) 及[原生与 Node](client_sdk.md)。
+
+### 如何复跑
+
+在网关根目录按顺序运行。要覆盖 Electron 主进程和 React 双窗口，先将 `ELECTRON_BIN` 设为本机 Electron 可执行文件的绝对路径。`LYUNE_NATS_SERVER` 可指定已安装的 NATS Server。游戏计时期间让机器保持空闲。
+
+```bash
+./validation/run-core-tests.sh Debug
+./validation/run-core-tests.sh ReleaseSafe
+./validation/run-nats-regression.sh -count=2
+./validation/run-client-sdk-im.sh
+./validation/run-client-sdk-im.sh --nats
+./validation/run-im-regression.sh --full
+./validation/run-im-regression.sh --full --nats
+./validation/run-game-regression.sh
+```
+
+### 分层能力
+
+| 验证项 | 实际观测 |
+| --- | --- |
+| 核心、Go 与 Reactor | Debug 和 ReleaseSafe 各通过 381/381 项 Zig 测试。验证架构依赖、真实 Go Reactor、Go vet 及竞态检测。关闭 go.work 后，SDK、Reactor、SQLite 示例和 client-agent 也分别通过只读模块测试。 |
+| SDK 应用接入 | Direct、NATS 两轮各通过打包后的 8 项 Node 测试。Node 和 Electron 主进程在两种后端上均用 Raw QUIC 与 WSS 两个账号双向群聊，核对 SQLite 历史，验证错误密码、证书拒绝和 Raw 超时回退。 |
+| 增量与双工 | 两种接入均在上传结束前读到第一块回复，再传输 18 × 16,384 字节。合计 294,912 字节超过原生整条接收的 256 KiB 限额。验证单流取消、提前退出迭代、单向通知和后续请求复用连接。 |
+| 频道与推送 | Direct 下两个原生客户端分别将同一个组映射到频道 2、6，互发 Raw DATAGRAM 和 WSS EPHEMERAL，并各自收到完整的 99,000 字节流式组播。复现并修复 Direct 后端停止读取回报时，网关提前中止推送 DATA 的问题。 |
+| 认证隔离 | Direct 验证 realm 7、65535、8 的独立认证、跨库密码拒绝、SNI、三种认证模式、新增路由和拒绝热更新后的原策略。 |
+| Core NATS | 双向 TLS 和用户凭据分别通过两轮。覆盖流式请求与早回、144,000 字节定向推送、离线目标报告、频道组播、按连接踢下线、同一用户另一连接继续工作、断线与恢复。 |
+
+### 调用方和构建范围
+
+- C ABI v1 从 10 个函数扩展到 18 个。核对头文件和实际导出表。macOS arm64 执行了 C11 调用、C++17 头文件检查、独立目录 Node 加载和 TypeScript 严格类型检查。新增方法需要同时部署本轮生成的动态库、Node 插件及 JS 文件。
+- macOS x86_64 与 Linux musl 的 x86_64、aarch64 完成交叉构建和符号核对。远程 Linux 与移动端没有执行运行测试。
+- 通过临时 Go 工作区将独立 Reactor、Converyn Desktop、Orchestrator 和 Runner 指向本轮 SDK，四个调用方均通过只读构建。调用方仓库的依赖版本保持不变。
+
+### 完整 IM 场景
+
+Direct 和 Core NATS 分别跑完完整 IM 回归。每轮通过 38 项前端与取消测试。两个 Chromium 窗口分别使用 Raw 代理和 WSS，完成注册、入群、双向推送、刷新、错误密码拒绝、历史查询和重新接收推送。
+
+- 单 Worker 下接纳 64 条 WSS 连接，明确拒绝第 65 条。慢消费者测试持久化 1,200 条消息，正常用户的请求和推送继续工作。活跃流 120 秒内收到 5 次响应，同连接的静默流约 60 秒被独立回收。
+- 双 Worker 的混合负载中，8 名用户各收到 32 条群消息和 64 条输入状态。每种后端完成 3 次 Reactor、2 次网关重启及恢复。NATS 额外完成 2 次代理重启及恢复。
+- 以下为双 Worker 回环的实时群推送延迟，每个方向各 100 条。样本用于复验，不能据此推断公网延迟或后端性能排名。
+
+| 后端 | 方向 | P50（ms） | P95（ms） | P99（ms） |
+| --- | --- | ---: | ---: | ---: |
+| Direct | Raw → WSS | 1.234 | 2.043 | 3.114 |
+| Direct | WSS → Raw | 0.733 | 1.010 | 1.527 |
+| Core NATS | Raw → WSS | 1.292 | 1.989 | 2.592 |
+| Core NATS | WSS → Raw | 0.798 | 1.140 | 1.359 |
+
+### 游戏房间与调度
+
+20 人每人发送 600 次，每次面向另外 19 人，每个模式应收到 228,000 份。单 Worker 计时，`GOMAXPROCS=2`。另测单 Worker 和四 Worker 并发入场，以及 Go SDK 的频道绑定、收发和解绑。
+
+| 运行 | 发包速率 | 接收情况 |
+| --- | --- | --- |
+| 首轮错峰 | 56.82 Hz，低于 57 Hz 门槛，判定失败 | 缺失 0，迟到 2,190 份（0.961%），最大发送偏移 97.17 ms |
+| `-observe-clock -test.count=3` | 六组 59.58–60.00 Hz，全部通过 | 每组缺失、重复和乱序均为 0，迟到率最高 0.508% |
+| 关闭额外观测再跑一轮 | 突发与错峰均为 60.00 Hz，全部通过 | 两组缺失、迟到、重复和乱序均为 0，P99 分别为 4.174 ms 和 0.477 ms |
+
+复验保留原有门槛。首次失败来自实测发送速率，单次样本不足以判断调度停顿的来源。最后一轮后端维护周期设为 250 ms 时，echo P50 为 203 µs，P95 为 242 µs。以上时延只描述本机回环。

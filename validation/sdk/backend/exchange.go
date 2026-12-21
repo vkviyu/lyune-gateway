@@ -40,11 +40,12 @@ const (
 // reader and one writer concurrently, and must join both before returning.
 // Open is the already-decoded request header and first chunk. Treat it as read-only.
 type Exchange struct {
-	Open   *protocol.Frame
-	Peer   *Peer
-	stream Stream
-	input  inputState
-	output outputState
+	Open        *protocol.Frame
+	Peer        *Peer
+	stream      Stream
+	input       inputState
+	output      outputState
+	readStarted bool
 }
 
 func startExchange(p *Peer, first *protocol.Frame, stream Stream) *Exchange {
@@ -57,6 +58,7 @@ func startExchange(p *Peer, first *protocol.Frame, stream Stream) *Exchange {
 
 // ReadData returns subsequent DATA frames, then io.EOF after the application's EOF.
 func (x *Exchange) ReadData() (*protocol.Frame, error) {
+	x.readStarted = true
 	if x.input != receiving {
 		return nil, io.EOF
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
-// Request is a complete, single-frame service request.
+// Request is a complete service request.
 type Request struct {
 	Peer     *backend.Peer
 	Body     []byte
@@ -54,20 +54,42 @@ func (a *App) HandleStream(group, key uint8, h backend.Handler) {
 // HandleService registers a one-frame request handler. For ResponseNone the
 // handler still runs, and its return value is discarded.
 func (a *App) HandleService(group, key uint8, h ServiceHandler) {
+	a.HandleStream(group, key, serviceHandler(h, func(x *backend.Exchange) ([]byte, error) {
+		if !x.Open.Header.Flags.IsEOF() {
+			return nil, errors.New("service requires a single-frame request")
+		}
+		return x.Open.Body, nil
+	}))
+}
+
+// HandleBuffered accepts single-frame and fragmented uploads. The handler runs
+// once, only after a complete request within maxBytes has arrived. Register
+// HandleStream for incremental processing or responses during upload.
+func (a *App) HandleBuffered(group, key uint8, maxBytes int, h ServiceHandler) {
+	if maxBytes < 0 {
+		panic("negative request limit")
+	}
+	a.HandleStream(group, key, serviceHandler(h, func(x *backend.Exchange) ([]byte, error) {
+		return x.ReadAll(maxBytes)
+	}))
+}
+
+func serviceHandler(h ServiceHandler, read func(*backend.Exchange) ([]byte, error)) backend.Handler {
 	if h == nil {
 		panic("nil service handler")
 	}
-	a.HandleStream(group, key, func(ctx context.Context, x *backend.Exchange) error {
-		open := x.Open
-		if !open.Header.Flags.IsEOF() {
-			return errors.New("service requires a single-frame request")
-		}
-		body, err := h(ctx, Request{Peer: x.Peer, Body: open.Body, Response: open.Header.Response})
-		if err != nil || open.Header.Response == protocol.ResponseNone {
+	return func(ctx context.Context, x *backend.Exchange) error {
+		body, err := read(x)
+		if err != nil {
 			return err
 		}
-		return x.Respond(body, true)
-	})
+		req := Request{Peer: x.Peer, Body: body, Response: x.Open.Header.Response}
+		reply, err := h(ctx, req)
+		if err != nil || req.Response == protocol.ResponseNone {
+			return err
+		}
+		return x.RespondBytes(reply)
+	}
 }
 
 // Handler exposes the same application dispatcher to other backend transports.

@@ -2,8 +2,8 @@ package client
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -33,38 +33,18 @@ func (e *GatewayError) Error() string {
 	return e.Reason
 }
 
-// Request sends body to the service route (group, routeKey) in one OPEN frame with
-// FlagEOF. The request body is limited to protocol.MaxBodySize bytes. For a fragmented
-// upload, open a stream with Conn().OpenStreamSync and write the OPEN and DATA frames
-// directly.
-//
-// Request returns the complete response body, joining any DATA frames after the opening
-// frame. A response can therefore exceed the single-frame size limit. A remote
-// STOP_SENDING ends the upload while still allowing the response to be read. A gateway
-// rejection returns a *GatewayError.
-//
-// If parent has no deadline, Request uses DefaultExchangeTimeout.
+// Request sends one service frame and collects the response up to MaxMessageBytes.
+// For large or incremental responses use RequestStream or RequestTo. For an
+// incremental upload use OpenStream. A missing deadline uses DefaultExchangeTimeout.
 func (c *Client) Request(parent context.Context, group, routeKey uint8, body []byte) ([]byte, error) {
-	request, err := protocol.NewOpen(protocol.DestService, group, routeKey, protocol.ResponseRequired, protocol.FlagEOF, body)
+	ctx, cancel := withDefaultTimeout(parent, DefaultExchangeTimeout)
+	defer cancel()
+	s, err := c.RequestStream(ctx, group, routeKey, body)
 	if err != nil {
 		return nil, err
 	}
-	call, err := c.openRequest(parent, DefaultExchangeTimeout)
-	if err != nil {
-		return nil, err
-	}
-	defer call.cancel()
-	header, responseBody, err := ExchangeStreamBody(call.ctx, call.stream, request)
-	if err != nil {
-		return nil, err
-	}
-	if header.DestKind == protocol.DestGateway && header.RouteKey == protocol.ControlGatewayError {
-		return nil, &GatewayError{Reason: string(responseBody)}
-	}
-	if header.DestKind != protocol.DestService {
-		return nil, errors.New("gateway returned an invalid service response")
-	}
-	return responseBody, nil
+	defer s.Close()
+	return s.ReadAll(c.maxMessageBytes)
 }
 
 // SendNoResponse sends a ResponseNone request to the service route (group, routeKey),
@@ -74,16 +54,18 @@ func (c *Client) Request(parent context.Context, group, routeKey uint8, body []b
 // empty FIN. Backend processing may still be in progress. An admission, route or quota
 // rejection returns a *GatewayError.
 func (c *Client) SendNoResponse(parent context.Context, group, routeKey uint8, body []byte) error {
-	request, err := protocol.NewOpen(protocol.DestService, group, routeKey, protocol.ResponseNone, protocol.FlagEOF, body)
+	ctx, cancel := withDefaultTimeout(parent, DefaultNoResponseTimeout)
+	defer cancel()
+	s, err := c.OpenStream(ctx, group, routeKey, body, StreamOptions{EndSend: true, NoResponse: true})
 	if err != nil {
 		return err
 	}
-	call, err := c.openRequest(parent, DefaultNoResponseTimeout)
-	if err != nil {
-		return err
+	defer s.Close()
+	_, err = s.Recv()
+	if err == io.EOF {
+		return nil
 	}
-	defer call.cancel()
-	return SendNoResponseOnStream(call.ctx, call.stream, request)
+	return err
 }
 
 // Exchange sends one request frame on a new bidirectional stream and returns a single

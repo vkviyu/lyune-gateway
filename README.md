@@ -147,9 +147,15 @@ Mac 上可以从项目根目录一键启动。两条命令使用相同的端口�
 
 ## 客户端和服务端 SDK
 
-Go 客户端和后端共用 `validation/sdk/protocol`。Direct 与 `validation/sdk/backend/nats` 都调用 `backend.Handler`。服务端可在 `validation/reactor` 注册自己的认证、路由和生命周期处理器。仓库内的 IM 示例提供独立的 SQLite 实现。[Go SDK 与 Reactor](docs/go_sdk.md)
+先按业务选择一次性调用、逐块接收或双向流。`backends.<name>.transport` 决定后端链路，Direct QUIC 与 Core NATS 都支持这三种调用方式。单向通知可以独立选择 `ResponseNone`。
 
-桌面和移动宿主可通过 C ABI 调用 `src/client/` 的 Zig 客户端核心。现有 Node-API addon 已接入 Electron 主进程，支持 Raw QUIC、WSS、认证、服务请求与实时推送。构建、主进程调用示例及独立 SQLite 群聊验收见[原生客户端 SDK](docs/client_sdk.md)。
+| 场景 | 高级接口 | 底层入口 |
+| --- | --- | --- |
+| [Go 客户端](docs/go_sdk.md) | `Request`、`SendNoResponse`、`RequestTo`、`OpenStream`、频道数据报 | `Exchange`、`Conn`、`sdk/protocol` |
+| [Go 服务端与 Reactor](docs/go_sdk.md) | `HandleService`、`HandleBuffered`、`HandleStream`，`Peer` 定向推送、组播、投递报告与连接管理 | `backend.Exchange`、`Peer.SendFrames`、`backend.Stream` |
+| [Node / Electron](docs/client_sdk.md) | `Client.request`、`send`、`stream`、`openStream`、增量推送和频道事件 | `native.mjs`、Zig 客户端及 C ABI v1 |
+
+Go 客户端通过 Raw QUIC 连接。Zig 原生核心与 Node 绑定支持 Raw QUIC 和 WSS。`node bindings/node/build.mjs` 将 Node 运行文件和 TypeScript 声明放入 `zig-out/lib`。运行 `./validation/run-client-sdk-im.sh` 或加上 `--nats`，用独立网关和临时 SQLite 数据库验证实际调用。
 
 ## 集群部署模式
 

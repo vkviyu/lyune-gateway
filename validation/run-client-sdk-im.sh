@@ -43,6 +43,9 @@ wait_for_log() {
   return 1
 }
 
+use_nats=false
+if [[ "${1:-}" == --nats ]]; then use_nats=true; shift; fi
+if (( $# )); then echo "Usage: $0 [--nats]" >&2; exit 2; fi
 export SDK_RAW_PORT=${SDK_RAW_PORT:-18443}
 wss_port=${SDK_WSS_PORT:-18444}
 backend_port=${SDK_REACTOR_PORT:-19443}
@@ -57,23 +60,40 @@ done
 
 ./validation/test-certs.sh "$work" sdk
 
-node - "$work" "$wss_port" "$backend_port" "$second_port" <<'JS'
-const fs = require('node:fs')
-const path = require('node:path')
-const [work, wssPort, backendPort, secondPort] = process.argv.slice(2)
+reactor_marker="QUIC server listening"
+broker_port=0
+if [[ "$use_nats" == true ]]; then
+  broker_port=${SDK_NATS_PORT:-14222}
+  if lsof -nP -iTCP:"$broker_port"; then echo "Test port already in use: $broker_port" >&2; exit 1; fi
+  broker=$(bash validation/nats-server.sh "$work")
+  "$broker" -a 127.0.0.1 -p "$broker_port" >"$work/nats.log" 2>&1 &
+  pids+=("$!")
+  wait_for_log "$!" "$work/nats.log" 'Server is ready'
+  reactor_marker="NATS subscriptions ready"
+fi
+
+node --input-type=module - "$work" "$wss_port" "$backend_port" "$second_port" "$broker_port" <<'JS'
+import fs from 'node:fs'
+import path from 'node:path'
+import { configureNats } from './validation/im-config.mjs'
+const [work, wssPort, backendPort, secondPort, brokerPort] = process.argv.slice(2)
 const g = JSON.parse(fs.readFileSync('config/validation-im-macos.json'))
 const tls = { certificate_file: path.join(work, 'leaf.pem'), private_key_file: path.join(work, 'leaf.key') }
 g.listeners.tls = tls
 g.listeners.quic.port = Number(process.env.SDK_RAW_PORT)
 g.listeners.wss.port = Number(wssPort)
 g.backends.reactor.endpoints[0].port = Number(backendPort)
-fs.writeFileSync(path.join(work, 'gateway.json'), JSON.stringify(g))
 for (const [name, port] of [['im', backendPort], ['second', secondPort]]) {
+  if (name === 'second' && Number(brokerPort)) break
+  const transport = Number(brokerPort)
+    ? { nats: configureNats(g, Number(brokerPort)) }
+    : { ...tls, listen: '127.0.0.1:' + port }
   fs.writeFileSync(path.join(work, name + '-reactor.json'), JSON.stringify({
-    ...tls, listen: '127.0.0.1:' + port, database_path: path.join(work, name + '.sqlite'),
-    echo_delay: '0s', presence_lease: '45s',
+    ...transport, database_path: path.join(work, name + '.sqlite'), echo_delay: '0s', presence_lease: '45s',
   }))
 }
+fs.writeFileSync(path.join(work, 'gateway.json'), JSON.stringify(g))
+if (Number(brokerPort)) process.exit(0)
 g.realms[0].id = 7
 delete g.realms[0].default
 g.realms[0].server_names = ['localhost']
@@ -87,9 +107,14 @@ fi
 if [[ -z "${SDK_GATEWAY_BIN:-}" ]]; then zig build -Doptimize=ReleaseSafe; fi
 gateway=${SDK_GATEWAY_BIN:-"$root/zig-out/bin/lyune_gateway"}
 node bindings/node/build.mjs
+node --test validation/client-sdk.test.mjs
+if [[ "$use_nats" == false ]]; then
+  LYUNE_GATEWAY_BIN="$gateway" LYUNE_SDK_CERT_DIR="$work" SDK_WSS_PORT="$wss_port" \
+    go -C validation/client-agent test -tags=game,sdkinterop -count=1 -v -run '^TestNativeInterop$' ./game
+fi
 "$reactor" --config "$work/im-reactor.json" > "$work/reactor.log" 2>&1 &
 pids+=("$!")
-wait_for_log "$!" "$work/reactor.log" "QUIC server listening"
+wait_for_log "$!" "$work/reactor.log" "$reactor_marker"
 "$gateway" server --config "$work/gateway.json" > "$work/gateway.log" 2>&1 &
 default_gateway_pid=$!
 pids+=("$default_gateway_pid")
@@ -100,6 +125,9 @@ node validation/client-sdk-im.cjs
 if [[ -n "${ELECTRON_BIN:-}" ]]; then
   "$ELECTRON_BIN" --user-data-dir="$work/electron-profile" validation/client-sdk-im.cjs
 fi
+
+# Relay-specific multi-realm and failover cases are in run-nats-regression.sh.
+if [[ "$use_nats" == true ]]; then exit 0; fi
 
 # Repeat on the same listener ports with named realms and two independent Reactor databases.
 kill "$default_gateway_pid"

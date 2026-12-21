@@ -90,7 +90,9 @@ fn handleControl(plane: *DataPlane, key: inflight.StreamKey, event: Recv) void {
         return;
     }
     if (event.peer_initiated) {
-        egress.abortBackendPush(plane, key);
+        // STOP_SENDING declines only the optional delivery report. A sender
+        // can close that half while its DATA is still in flight.
+        if (event.kind != .stop_sending) egress.abortBackendPush(plane, key);
     } else {
         std.log.warn("[ROUTE] control event for orphan backend stream={}", .{event.stream_id});
     }

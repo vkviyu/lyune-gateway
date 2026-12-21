@@ -110,7 +110,7 @@ func dialQUIC(ctx context.Context, address string, tlsConfig *tls.Config, config
 }
 
 // Dial connects to the gateway and returns a Client ready for authentication or service
-// calls. If opts.OnPush is set, the client also starts accepting .peer streams.
+// calls. If a push handler is set, the client also accepts incoming push streams.
 func Dial(ctx context.Context, cfg DialConfig, opts Options) (*Client, error) {
 	conn, err := DialConn(ctx, cfg)
 	if err != nil {

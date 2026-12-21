@@ -30,6 +30,7 @@ pub const AsyncClient = struct {
     // 用户回调
     on_connected: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection) void = null,
     on_stream_data: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, data: []const u8, is_fin: bool) void = null,
+    on_datagram: ?*const fn (?*anyopaque, *QUICConnection, []const u8) void = null,
     on_stream_control: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, event: quic_c.CallbackEvent) void = null,
     on_close: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, event: quic_c.CallbackEvent) void = null,
     user_context: ?*anyopaque = null,
@@ -89,6 +90,11 @@ pub const AsyncClient = struct {
         self.on_close = on_close;
     }
 
+    /// Deliver QUIC DATAGRAM payloads independently of stream events.
+    pub fn setDatagramCallback(self: *Self, callback: ?*const fn (?*anyopaque, *QUICConnection, []const u8) void) void {
+        self.on_datagram = callback;
+    }
+
     /// 单独注册流控制事件，避免把 RESET_STREAM / STOP_SENDING 伪装成空数据 FIN。
     pub fn setStreamControlCallback(
         self: *Self,
@@ -108,6 +114,7 @@ pub const AsyncClient = struct {
         self.endpoint.onConnection(emitConnected);
         self.endpoint.onStreamData(emitStreamData);
         self.endpoint.onStreamControl(emitStreamControl);
+        self.endpoint.onDatagram(emitDatagram);
         self.endpoint.onConnectionClose(emitClose);
 
         // 3. 启动 IO 监听（只注册 fd 到 loop，不阻塞）
@@ -236,7 +243,7 @@ pub const AsyncClient = struct {
     // =========================================================================
     // Endpoint 回调 -> 上层用户回调
     //
-    // 名字与 on_* 字段一一对应，三个都只做类型还原与转交——客户端不持有连接状态，
+    // 名字与 on_* 字段一一对应，只做类型还原与转交——客户端不持有连接状态，
     // 所以没有任何需要在回调里维护的东西。
     //
     // 共同约束：conn 指向 endpoint.zig 回调栈上的临时包装（Connection.fromRaw），
@@ -264,6 +271,11 @@ pub const AsyncClient = struct {
         if (self.on_stream_data) |cb| {
             cb(self.user_context, conn, stream_id, data, is_fin);
         }
+    }
+
+    fn emitDatagram(ctx: ?*anyopaque, conn: *QUICConnection, data: []const u8) void {
+        const self = castSelf(ctx.?);
+        if (self.on_datagram) |callback| callback(self.user_context, conn, data);
     }
 
     fn emitStreamControl(ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, event: quic_c.CallbackEvent) void {

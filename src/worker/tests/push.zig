@@ -115,7 +115,11 @@ test "a streaming push settles its report at OPEN and closes the session on eof"
     try std.testing.expectEqual(@as(u16, 1), unreachable_list.count);
     try std.testing.expectEqual(@as(u64, 7), unreachable_list.get(0));
 
-    // 会话留在表里等后续 DATA。
+    // Declining the optional report cannot discard the pending DATA.
+    var stop = testStreamEvent(backend_stream, &.{});
+    stop.kind = .stop_sending;
+    recorder.incoming = stop;
+    @import("../responses.zig").drain(&worker, transport, test_realm);
     try std.testing.expectEqual(@as(usize, 1), worker.egress.sessions.liveCount());
 
     var data_buf: [64]u8 = undefined;
@@ -126,6 +130,16 @@ test "a streaming push settles its report at OPEN and closes the session on eof"
     // eof 之后会话被回收，而且回报不写第二遍。
     try std.testing.expectEqual(@as(usize, 0), worker.egress.sessions.liveCount());
     try std.testing.expectEqual(@as(usize, 1), recorder.appended);
+
+    // A sender RESET, on the other hand, makes the body incomplete.
+    const next = backend_stream + 4;
+    egress.handlePush(&worker, transport, test_realm, testStreamEvent(next, head));
+    try std.testing.expectEqual(@as(usize, 1), worker.egress.sessions.liveCount());
+    var reset = testStreamEvent(next, &.{});
+    reset.kind = .stream_reset;
+    recorder.incoming = reset;
+    @import("../responses.zig").drain(&worker, transport, test_realm);
+    try std.testing.expectEqual(@as(usize, 0), worker.egress.sessions.liveCount());
 }
 
 // 目标数超过上限的流式推送整个被拒，不留会话、不投一帧。
