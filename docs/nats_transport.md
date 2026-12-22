@@ -124,7 +124,7 @@ Go 服务端通过 `backend.Handler`、`Exchange` 和 `Peer` 复用 Direct 的�
 
 网关和该 C 库链接同一套静态 OpenSSL。nats.c 读取 .creds 文件并解析 NKey，[credentials.c](../src/backend/nats/credentials.c) 调用 [OpenSSL EVP](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-ED25519/) 完成代理随机质询的 Ed25519 签名。原生客户端库没有引入 NATS。
 
-[Go SDK](../validation/sdk/backend/nats) 使用 [nats.go v1.53.0](https://github.com/nats-io/nats.go/releases/tag/v1.53.0)，保持 SDK 的 Go 1.25.1 基线。服务入口和处理器示例见 [Go SDK](go_sdk.md)。处理器应监听传入的 context，收到取消信号后尽快返回。网关默认在请求空闲 60 秒后取消，Go 端默认 90 秒清理没有收到取消信号的交换。
+[Go SDK](../validation/sdk/backend/nats) 使用 [nats.go v1.53.0](https://github.com/nats-io/nats.go/releases/tag/v1.53.0)，与其余 SDK 包统一使用 Go `1.27.4`。服务入口和处理器示例见 [Go SDK](go_sdk.md)。处理器应监听传入的 context，收到取消信号后尽快返回。网关默认在请求空闲 60 秒后取消，Go 端默认 90 秒清理没有收到取消信号的交换。
 
 网关日志的 `[NATS_METRICS]` 按 Worker 汇总。`ready` 表示就绪连接数与具名连接总数。`streams` 是在途数量，`waiting` 是等待副本绑定的 DATA 数，`incoming` 和 `outgoing` 是接收与发送队列中的消息数。`rejected` 统计本地限额和接收失败，`no_responders` 统计代理返回的无人订阅通知，`reconnects` 统计成功恢复次数。原 `[METRICS]` 内的 `backend_connections` 和 `recv_slots` 只统计 Direct。
 

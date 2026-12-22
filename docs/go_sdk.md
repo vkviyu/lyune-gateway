@@ -5,6 +5,7 @@
 | 包 | 职责 |
 | --- | --- |
 | `sdk/protocol` | 使用标准库读写 OPEN/DATA、WSS 信封、DATAGRAM、组成员与频道绑定，定义认证、生命周期和推送前缀。 |
+| `sdk/internal/jsonbody` | 客户端和后端共用的 JSON 解码逻辑。解码失败时丢弃未完成的结果。 |
 | `sdk/internal/sequence` | 只在 SDK 内部使用。客户端和后端复用同一套 OPEN 首帧与 DATA 续帧读取检查。 |
 | `sdk/internal/wss` | 管理 TLS 升级、WebSocket 读写、逻辑流和有界队列。 |
 | `sdk/client` | 选择 QUIC 或 WSS，统一处理认证、交换、推送与流半关闭。 |
@@ -17,7 +18,7 @@
 
 Go 编码测试和穿过真实 Zig 网关的半关闭测试使用同一份 OPEN/DATA 字节样本，便于发现帧布局漂移。[协议样本](../validation/sdk/protocol/testdata/service-stream.bin)
 
-本地工作区使用 `validation/go.work` 同时开发四个模块。常规服务只引用 reactor 或 sdk/backend，SQLite 驱动属于示例模块。
+SDK、client-agent、Reactor 和 SQLite IM 示例的最低 Go 版本都是 **1.27.4**。`validation/go.work` 统一这四个模块的开发版本。使用 GVM 时可执行 `gvm use go1.27.4`。常规服务只引用 reactor 或 sdk/backend，SQLite 驱动属于示例模块。
 
 ## Go 客户端建连与回退
 
@@ -81,6 +82,42 @@ func login(ctx context.Context, roots *x509.CertPool, credentials []byte,
 | 边上传边接收 | `OpenStream` 配合 `Send`、`End`、`Recv` | `HandleStream` 配合 `Open.Body`、`ReadData`、`Respond` |
 | 接收后端推送 | `Options.OnPush` 或 `OnPushStream` | `Peer.Push`、`Multicast` 及其流式和回报方法 |
 | 自行处理帧或接入传输 | `Exchange`、`OpenBidiStream`、`AcceptStream`、`ExchangeOnStream`、`protocol` | `WriteFrame`、`Peer.SendFrames`、`backend.Stream`、`ServeExchange` |
+
+### 用泛型方法收发 JSON
+
+业务已经约定 JSON 时，可以直接指定结果类型。下例以 IM 的 `history` 命令为例，`token` 来自 IM 认证成功后的会话，`groupID` 是用户已加入的群。每条消息的 ID 直接解析到 `uint64`。
+
+```go
+type Message struct {
+    ID   uint64 `json:"id"`
+    Text string `json:"text"`
+}
+
+type History struct {
+    OK       bool      `json:"ok"`
+    Error    string    `json:"error"`
+    Messages []Message `json:"messages"`
+}
+
+func history(ctx context.Context, c *client.Client, token string, groupID uint64) ([]Message, error) {
+    reply, err := c.RequestJSON[History](ctx, 1, 2, map[string]any{
+        "type": "history", "token": token, "group_id": groupID,
+    })
+    if err != nil {
+        return nil, err
+    }
+    if !reply.OK {
+        return nil, errors.New(reply.Error)
+    }
+    return reply.Messages, nil
+}
+```
+
+- `c.RequestJSON[T]` 先用 `encoding/json.Marshal` 编码请求，再调用 `Request` 并解码完整回复。请求必须装进一帧，回复沿用 `MaxMessageBytes`。已经编码好的字节可以直接交给 `Request`。普通 `[]byte` 传给 `RequestJSON` 时遵循 Go 的 JSON 规则，会编码成 Base64 字符串。
+- `push.DecodeJSON[T]()` 只解析 `client.Push.Payload`，保留 `Dest` 和 `Targets`。推送体可能还包含事件类型和消息外层对象，请按完整事件定义 `T`。可参考[混合传输群聊测试](../validation/client-agent/sdk_im_test.go)。
+- `x.ReadJSON[T](limit)` 供 `backend.Exchange` 处理器使用。它按字节数限制 OPEN 和所有 DATA 的总长度，再解码一次。超限会返回 `protocol.ErrMessageTooLarge`。如果 JSON 无效，仍可用 `x.RespondBytes` 向需要回复的客户端返回业务错误。
+
+三个方法出错时都返回 `T` 的零值。用 `errors.AsType[*client.GatewayError](err)` 或 `errors.AsType[*json.UnmarshalTypeError](err)` 区分网关拒绝与字段类型错误。JSON 解码沿用标准库对 `null`、缺失字段和未知字段的规则，业务仍需检查必填字段、权限和成功状态。认证凭据、二进制帧、流式分块和 DATAGRAM 继续使用已有字节接口。
 
 ### 客户端请求
 
@@ -187,7 +224,7 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 
 `Respond(..., true)` 当场发送最后一帧并关闭响应方向。业务可继续读取上传或用 `StopReading()` 停止上传。一次交换可同时有一个读取者和一个写入者，处理器返回前应等待两者结束。取消传给 `Serve` 的 context 后，服务会关闭连接并等待处理器退出。
 
-`x.ReadAll(limit)` 和 `x.CopyRequest(dst)` 都包含首帧。它们与手工读取 `x.Open.Body`、`x.ReadData()` 三选一。`x.RespondBytes` 自动拆分已有字节，`x.RespondFrom` 边读边发，源读取失败时应把错误返回给框架。一次流式响应已经发出尾帧后，上面的上传示例无法再靠这条响应报告落盘结果。
+读取请求时，可选 `x.ReadAll(limit)`、`x.ReadJSON[T](limit)` 或 `x.CopyRequest(dst)`，三者都包含首帧且只能消费一次。手工读取时使用 `x.Open.Body` 和 `x.ReadData()`。`x.RespondBytes` 自动拆分已有字节，`x.RespondFrom` 边读边发，源读取失败时应把错误返回给框架。一次流式响应已经发出尾帧后，上面的上传示例无法再靠这条响应报告落盘结果。
 
 ## 服务端推送与连接控制
 
@@ -200,7 +237,7 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 | `KickOff`、`KickOffWithReport` | 传入认证上下文中的 128 位连接 token。后者返回未命中的 token。离线事件代表准入已撤销，QUIC 关闭期间原 token 仍可能被定位，直到连接槽位释放 |
 | `SendFrames` | 调用者提供完整 OPEN/DATA 序列。报告位设在 OPEN 上，回报为终结 DATA。流式推送在 OPEN 阶段结算目标 |
 
-`client.Options.OnPush` 聚合后回调，与 `Request` 共用 `MaxMessageBytes` 上限。`OnPushStream` 优先，回调中可用 `p.Recv()`、`p.ReadAll(limit)` 或 `p.WriteTo(dst)`。检查 `p.Dest` 即可区分 `p.Targets` 中的用户和组。第一块已去掉目标前缀，可能为空。每条推送可并发回调，退出回调会停止未消费的内容。网关主动发出的控制通知单独交给 `OnControl`，避免把二进制通知交给业务解码器。三种回调都未设置时，可自己用 `Conn().AcceptStream` 和 `client.OpenPush`，此时自行管理 FIN 和取消。
+`client.Options.OnPush` 聚合后回调，与 `Request` 共用 `MaxMessageBytes` 上限。`OnPushStream` 优先，回调中可用 `p.Recv()`、`p.ReadAll(limit)` 或 `p.WriteTo(dst)`。检查 `p.Dest` 即可区分 `p.Targets` 中的用户和组。第一块已去掉目标前缀，可能为空。每条推送可并发回调，退出回调会停止未消费的内容。网关主动发出的控制通知单独交给 `OnControl`，避免把二进制通知交给业务解码器。三种回调都未设置时，可自己用 `c.AcceptStream(ctx)` 和 `client.OpenPush`，此时自行管理 FIN 和取消。
 
 自定义适配器可通过 `backend.NewPeer` 接入批量写入，或用 `NewStreamingPeer` 逐帧消费 `FrameProducer`。生产者会复用读取缓冲，回调需要在返回前消费或复制帧。Direct QUIC 与 Core NATS 均支持增量推送。
 

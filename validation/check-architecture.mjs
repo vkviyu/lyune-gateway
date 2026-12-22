@@ -83,20 +83,30 @@ function checkZig() {
 }
 
 function checkGo() {
+  const cwd = path.join(root, 'validation')
+  // Only check the modules in this repository, even when invoked from an IDE workspace.
+  const env = { ...process.env, GOWORK: path.join(cwd, 'go.work') }
+  const go = (...args) => execFileSync('go', args, { cwd, env, encoding: 'utf8' })
+  const workspace = JSON.parse(go('work', 'edit', '-json'))
+  for (const line of go('list', '-m', '-f', '{{.Path}} {{.GoVersion}}').trim().split('\n')) {
+    const [module, version] = line.split(' ')
+    if (version !== workspace.Go) issues.push(module + ' uses Go ' + version + ', expected ' + workspace.Go)
+  }
+
   const prefix = 'github.com/vkviyu/lyune-gateway/validation/'
   const shared = ['sdk/protocol', 'sdk/internal/sequence']
   const transport = [...shared, 'github.com/quic-go/quic-go']
   const allowed = {
     'sdk/protocol': [],
+    'sdk/internal/jsonbody': [],
     'sdk/internal/sequence': ['sdk/protocol'],
     'sdk/internal/wss': ['sdk/protocol', 'github.com/gorilla/websocket'],
-    'sdk/client': [...transport, 'sdk/internal/wss'],
-    'sdk/backend': transport,
+    'sdk/client': [...transport, 'sdk/internal/wss', 'sdk/internal/jsonbody'],
+    'sdk/backend': [...transport, 'sdk/internal/jsonbody'],
     'sdk/backend/nats': ['sdk/backend', 'sdk/protocol', 'github.com/nats-io/nats.go'],
     reactor: ['sdk/protocol', 'sdk/backend'],
   }
-  const output = execFileSync('go', ['list', '-f', '{{.ImportPath}} {{join .Imports " "}}', './sdk/...', './reactor/...'],
-    { cwd: path.join(root, 'validation'), encoding: 'utf8' })
+  const output = go('list', '-f', '{{.ImportPath}} {{join .Imports " "}}', './sdk/...', './reactor/...')
   const seen = new Set()
   for (const line of output.trim().split('\n')) {
     const [name, ...imports] = line.split(' ')

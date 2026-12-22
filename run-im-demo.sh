@@ -91,24 +91,12 @@ done
 [[ -f "${SCRIPT_DIR}/server.crt" && -f "${SCRIPT_DIR}/server.key" ]] ||
     fail "缺少本地开发证书 server.crt/server.key"
 
-# 非交互 shell 未必加载 GVM。若本机安装了预期版本，在隔离的子 shell 中读取
-# GOROOT，避免 GVM 覆盖 cd 等内建命令并污染这个严格模式的启动脚本。
-# 如果目标版本不存在，则继续使用 PATH 中的 Go，由 go build 给出准确错误。
-if [[ -f "${HOME}/.gvm/scripts/gvm" ]]; then
-    gvm_go_root="$(
-        (
-            set +e
-            set +u
-            # shellcheck disable=SC1091
-            source "${HOME}/.gvm/scripts/gvm" >/dev/null 2>&1
-            gvm use go1.27.0 >/dev/null 2>&1 || exit 0
-            go env GOROOT
-        ) 2>/dev/null
-    )"
-    if [[ -n "${gvm_go_root}" && -x "${gvm_go_root}/bin/go" ]]; then
-        export GOROOT="${gvm_go_root}"
-        export PATH="${gvm_go_root}/bin:${PATH}"
-    fi
+# 与 SDK 工作区共用 Go 版本。优先取 GVM 已安装的工具链，否则沿用 PATH。
+go_version="$(awk '$1 == "go" { print $2; exit }' "${SCRIPT_DIR}/validation/go.work")"
+gvm_go_root="${GVM_ROOT:-${HOME}/.gvm}/gos/go${go_version}"
+if [[ -n "${go_version}" && -x "${gvm_go_root}/bin/go" ]]; then
+    export GOROOT="${gvm_go_root}"
+    export PATH="${GOROOT}/bin:${PATH}"
 fi
 
 for required_command in zig go node npm curl lsof; do

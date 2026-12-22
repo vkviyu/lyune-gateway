@@ -226,10 +226,8 @@ func credentials(t *testing.T, action, name, password string) []byte {
 func (u *imClient) command(t *testing.T, ctx context.Context, kind string, cmd fields) imResponse {
 	t.Helper()
 	cmd["token"], cmd["type"] = u.token, kind
-	body, err := u.Request(ctx, 1, 2, marshalIM(t, cmd))
+	result, err := u.RequestJSON[imResponse](ctx, 1, 2, cmd)
 	requireIM(t, err)
-	var result imResponse
-	requireIM(t, json.Unmarshal(body, &result))
 	if !result.OK {
 		t.Fatalf("%s: %s", kind, result.Error)
 	}
@@ -242,17 +240,17 @@ func concurrentMessages(t *testing.T, ctx context.Context, group uint64, users .
 	t.Helper()
 	type reply struct {
 		expected string
-		body     []byte
+		ack      imResponse
 		err      error
 	}
 	results := make(chan reply, 8*len(users))
 	for _, u := range users {
 		for i := range 8 {
 			text := fmt.Sprintf("user-%d concurrent-%d", u.id, i)
-			cmd := marshalIM(t, fields{"type": "send_message", "token": u.token, "group_id": group, "text": text})
+			cmd := fields{"type": "send_message", "token": u.token, "group_id": group, "text": text}
 			go func() {
-				body, err := u.Request(ctx, 1, 2, cmd)
-				results <- reply{text, body, err}
+				ack, err := u.RequestJSON[imResponse](ctx, 1, 2, cmd)
+				results <- reply{text, ack, err}
 			}()
 		}
 	}
@@ -260,8 +258,7 @@ func concurrentMessages(t *testing.T, ctx context.Context, group uint64, users .
 	for i := range batch {
 		r := <-results
 		requireIM(t, r.err)
-		var ack imResponse
-		requireIM(t, json.Unmarshal(r.body, &ack))
+		ack := r.ack
 		if !ack.OK || ack.Message.ID == 0 || ack.Message.GroupID != group || ack.Message.Text != r.expected {
 			t.Fatalf("wrong concurrent receipt for %q: %v %s", r.expected, ack.Message, ack.Error)
 		}
@@ -294,8 +291,8 @@ func (u *imClient) expectPush(t *testing.T, ctx context.Context, messages ...imM
 		case <-u.Closed():
 			t.Fatal(u.CloseCause())
 		case p := <-u.pushes:
-			var e imResponse
-			requireIM(t, json.Unmarshal(p.Payload, &e))
+			e, err := p.DecodeJSON[imResponse]()
+			requireIM(t, err)
 			if want, ok := missing[e.Message.ID]; ok && e.Type == "message" {
 				if e.Message != want {
 					t.Fatalf("push %v does not match acknowledgement %v", e.Message, want)

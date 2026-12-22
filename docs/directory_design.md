@@ -131,10 +131,10 @@ picoquic 的 Zig 封装。`Endpoint` 在 CID 回调中调用 `io/cid.zig` 签发
 ## 5. 客户端、服务端 SDK 和依赖约束
 
 - Zig 客户端的 `session.zig` 独立管理收发状态，`incoming.zig` 解析分片并选择聚合或增量交付，`events.zig` 管事件寿命，`raw.zig` 和 `wss.zig` 实现不同传输。`client.zig` 选择适配器，`abi.zig` 在 C ABI 边界转换类型。Node 侧 `native.mjs` 加载低级接口，`stream.mjs` 管理等待和取消，`client.mjs` 负责连接、轮询和业务调用。详见 [原生客户端 SDK](client_sdk.md)。
-- Go 的 `sdk/protocol` 负责帧和业务无关的二进制前缀，`sdk/internal/sequence` 管帧序、限长聚合与增量复制。`sdk/client` 和 `sdk/backend` 共同依赖这两层。`client/duplex.go` 管客户端双向交换，`backend/body.go` 组合读写方法，`backend/peer.go` 和 `backend/control.go` 组织下行调用。`reactor` 在服务端 SDK 上提供处理器注册。SQLite、群和账号属于 `reactor/examples/im-sqlite`，HTTP 代理属于 `client-agent`。
+- Go 的 `sdk/protocol` 负责帧和业务无关的二进制前缀，`sdk/internal/sequence` 管帧序、限长聚合与增量复制。`sdk/client` 和 `sdk/backend` 共同依赖这两层，泛型 JSON 方法共用 [sdk/internal/jsonbody](../validation/sdk/internal/jsonbody) 解码完整的应用消息。`client/duplex.go` 管客户端双向交换，`backend/body.go` 组合读写方法，`backend/peer.go` 和 `backend/control.go` 组织下行调用。`reactor` 在服务端 SDK 上提供处理器注册。SQLite、群和账号属于 `reactor/examples/im-sqlite`，HTTP 代理属于 `client-agent`。
 - React 的 `im/session.ts` 选择 `AgentSession` 或 `WssImSession`。`im/room.ts` 合并历史、命令响应和实时推送。`wss/` 独立处理握手、帧、信封与待完成的交换，界面不操作流号。
 
-在根目录运行 `node validation/check-architecture.mjs`。检查覆盖 `src/` 内显式 Zig 文件导入的路径、环和组件入口，以及 Go SDK 与 Reactor 的直接生产依赖。`protocol` 和 `session` 没有仓库内下层依赖。`io` 只依赖 `foundation`，QUIC 时钟由驱动层接入。具体的检查规则见 [check-architecture.mjs](../validation/check-architecture.mjs)。新增组件时同步说明它的职责和允许的依赖。
+在根目录运行 `node validation/check-architecture.mjs`。检查覆盖 `src/` 内显式 Zig 文件导入的路径、环和组件入口，以及 Go SDK 与 Reactor 的直接生产依赖。它也会检查 `validation/go.work` 与各工作区模块声明的 Go 版本是否一致。`protocol` 和 `session` 没有仓库内下层依赖。`io` 只依赖 `foundation`，QUIC 时钟由驱动层接入。具体的检查规则见 [check-architecture.mjs](../validation/check-architecture.mjs)。新增组件时同步说明它的职责和允许的依赖。
 
 ## 6. 实现状态
 

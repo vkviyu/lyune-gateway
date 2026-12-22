@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/jsonbody"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/sequence"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
@@ -45,8 +46,20 @@ func (x *Exchange) ReadAll(limit int) ([]byte, error) {
 	return b, err
 }
 
-// CopyRequest streams OPEN and DATA to dst. Use this OR ReadAll OR manually
-// consume x.Open.Body and subsequent ReadData frames.
+// ReadJSON reads the entire request once, enforcing the same byte limit and
+// exclusive ownership as ReadAll. A decoding error consumes the request but
+// leaves the response side writable. On error it returns the zero value of T.
+func (x *Exchange) ReadJSON[T any](limit int) (T, error) {
+	body, err := x.ReadAll(limit)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return jsonbody.Decode[T](body)
+}
+
+// CopyRequest streams OPEN and DATA to dst. Choose this, ReadAll, ReadJSON,
+// or manually consume x.Open.Body and subsequent ReadData frames.
 func (x *Exchange) CopyRequest(dst io.Writer) (int64, error) {
 	if err := x.checkBody(); err != nil {
 		return 0, err

@@ -1,6 +1,6 @@
 module github.com/vkviyu/lyune-gateway/validation/client-agent
 
-go 1.25.1
+go 1.27.4
 
 require (
 	github.com/quic-go/quic-go v0.59.0

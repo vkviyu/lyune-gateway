@@ -55,6 +55,41 @@ func TestBodyReadersAreExclusive(t *testing.T) {
 	}
 }
 
+func TestReadJSONBoundedUpload(t *testing.T) {
+	const doc = `{"id":42}`
+	type command struct {
+		ID int `json:"id"`
+	}
+	for _, limit := range []int{len(doc), len(doc) - 1} {
+		stream := new(testStream)
+		open, _ := protocol.NewOpen(protocol.DestService, 1, 2, protocol.ResponseRequired, 0, []byte(doc[:4]))
+		data, _ := protocol.NewData(protocol.FlagEOF, []byte(doc[4:]))
+		if err := protocol.WriteFrame(&stream.request, data); err != nil {
+			t.Fatal(err)
+		}
+		x := startExchange(nil, open, directStream{stream})
+		got, err := x.ReadJSON[command](limit)
+		if limit == len(doc) {
+			if err != nil || got.ID != 42 {
+				t.Fatalf("fragmented JSON: %+v, %v", got, err)
+			}
+		} else if !errors.Is(err, protocol.ErrMessageTooLarge) || got != (command{}) {
+			t.Fatalf("expected byte limit, got %+v, %v", got, err)
+		}
+		if _, err := x.ReadAll(256); err == nil {
+			t.Fatal("reread a consumed JSON document")
+		}
+	}
+
+	x, wire := newExchange(t, protocol.ResponseRequired, protocol.FlagEOF)
+	if _, err := x.ReadJSON[command](64); err == nil {
+		t.Fatal("accepted malformed JSON")
+	}
+	if err := x.RespondBytes([]byte(`{"ok":false}`)); err != nil || wire.fins != 1 {
+		t.Fatalf("could not reject invalid request: %v", err)
+	}
+}
+
 func TestResponseHelpersSplitAndFinish(t *testing.T) {
 	for _, size := range []int{0, protocol.MaxBodySize, protocol.MaxBodySize + 1, 160000} {
 		payload := bytes.Repeat([]byte("s"), size)

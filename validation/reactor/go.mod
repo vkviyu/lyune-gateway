@@ -1,6 +1,6 @@
 module github.com/vkviyu/lyune-gateway/validation/reactor
 
-go 1.25.1
+go 1.27.4
 
 require github.com/vkviyu/lyune-gateway/validation/sdk v0.0.0
 

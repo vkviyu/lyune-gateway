@@ -74,7 +74,7 @@ zig build client-sdk
 zig build -Doptimize=ReleaseSafe
 ```
 
-`zig build test` 默认跳过需要外部 Go Reactor 的一项测试。完整本地回归需要 Go、Node 和本机回环端口。脚本自动启动独立 Reactor，使用临时 SQLite 文件，构建网关与原生库，再运行 Zig、Go vet、竞态检测和半关闭联调。
+`zig build test` 默认跳过需要外部 Go Reactor 的一项测试。Go SDK、Reactor、IM 示例与 client-agent 统一使用 Go `1.27.4`。完整本地回归还需要 Node 和本机回环端口。脚本自动启动独立 Reactor，使用临时 SQLite 文件，构建网关与原生库，再运行 Zig、Go vet、竞态检测和半关闭联调。
 
 ```bash
 node validation/check-architecture.mjs
@@ -132,7 +132,7 @@ Mac 上可以从项目根目录一键启动。两条命令使用相同的端口�
 ./run-im-demo.sh --nats    # Gateway → Core NATS → Reactor
 ```
 
-`--nats` 会在 `127.0.0.1:4222` 启动独立的本地代理。脚本优先使用 `LYUNE_NATS_SERVER` 或 PATH 里的 `nats-server`，缺少时用 Go 1.27+ 构建固定正式版到运行目录。网关内置静态 [nats.c](https://github.com/nats-io/nats.c/releases/tag/v3.15.0) 并复用 OpenSSL。Direct 启动无需安装代理。配置示例、队列语义、权限和故障诊断见 [NATS 后端传输](docs/nats_transport.md)。
+`--nats` 会在 `127.0.0.1:4222` 启动独立的本地代理。脚本优先使用 `LYUNE_NATS_SERVER` 或 PATH 里的 `nats-server`，缺少时用工作区的 Go 工具链构建固定正式版到运行目录。网关内置静态 [nats.c](https://github.com/nats-io/nats.c/releases/tag/v3.15.0) 并复用 OpenSSL。Direct 启动无需安装代理。配置示例、队列语义、权限和故障诊断见 [NATS 后端传输](docs/nats_transport.md)。
 
 脚本自动构建、检查 UDP 8443/TCP 8444 等端口、按依赖顺序启动并打开浏览器；日志写入 `/private/tmp/lyune-im-demo/`，消息持久化到 `/private/tmp/lyune-im-demo.sqlite`，按 `Ctrl+C` 会有序停止全部子进程。需要全新数据时使用 `./run-im-demo.sh --reset`，不希望自动打开浏览器时增加 `--no-open`；Mac 多 Worker/reuseport 门禁使用 `./run-im-demo.sh --workers 2`。
 
@@ -151,9 +151,11 @@ Mac 上可以从项目根目录一键启动。两条命令使用相同的端口�
 
 | 场景 | 高级接口 | 底层入口 |
 | --- | --- | --- |
-| [Go 客户端](docs/go_sdk.md) | `Request`、`SendNoResponse`、`RequestTo`、`OpenStream`、频道数据报 | `Exchange`、`OpenBidiStream`、`AcceptStream`、`sdk/protocol` |
+| [Go 客户端](docs/go_sdk.md) | `Request`、`RequestJSON[T]`、`SendNoResponse`、`RequestTo`、`OpenStream`、频道数据报 | `Exchange`、`OpenBidiStream`、`AcceptStream`、`sdk/protocol` |
 | [Go 服务端与 Reactor](docs/go_sdk.md) | `HandleService`、`HandleBuffered`、`HandleStream`，`Peer` 定向推送、组播、投递报告与连接管理 | `backend.Exchange`、`Peer.SendFrames`、`backend.Stream` |
 | [Node / Electron](docs/client_sdk.md) | `Client.request`、`send`、`stream`、`openStream`、增量推送和频道事件 | `native.mjs`、Zig 客户端及 C ABI v1 |
+
+Go SDK 的 [JSON 泛型方法](docs/go_sdk.md#用泛型方法收发-json) 支持指定回复、推送和后端请求的类型。二进制消息可继续使用原有字节接口。
 
 Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.DialConfig` 中同时指定 `Address` 与 `WSS` 即可优先尝试 QUIC。证书错误、认证拒绝和已建立连接的断线都不会触发切换或请求重放。详见 [Go 客户端接入与 IM 重连](docs/go_sdk.md#go-客户端建连与回退)。
 

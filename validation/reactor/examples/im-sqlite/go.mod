@@ -1,6 +1,6 @@
 module github.com/vkviyu/lyune-gateway/validation/reactor/examples/im-sqlite
 
-go 1.25.1
+go 1.27.4
 
 require (
 	github.com/vkviyu/lyune-gateway/validation/reactor v0.0.0
