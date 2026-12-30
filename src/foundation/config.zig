@@ -350,7 +350,12 @@ pub const GatewayConfig = struct {
                 }
             }
             for (realm.routes, 0..) |route, j| {
-                if (!self.backends.map.contains(route.backend)) return error.InvalidBackendConfig;
+                const service = self.backends.map.get(route.backend) orelse return error.InvalidBackendConfig;
+                // Check every reachable backend, including existing routes when
+                // reload promotes a single named realm to a multi-realm gateway.
+                if (self.realms.len > 1 and (!service.tls.enabled or !service.tls.verify_certificate or
+                    service.tls.root_certificate_file == null or service.tls.client_certificate_file == null or
+                    service.tls.client_private_key_file == null)) return error.InvalidBackendConfig;
                 for (realm.routes[0..j]) |previous| {
                     if (route.group == previous.group and route.route_key == previous.route_key) return error.InvalidRealmConfig;
                 }
@@ -567,4 +572,34 @@ test "backend TLS requires a trust root and paired client credentials" {
 
 test "legacy root fields are rejected by the JSON parser" {
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(GatewayConfig, std.testing.allocator, "{\"server\":{}}", .{}));
+}
+
+test "a second realm requires mutual TLS on every referenced Direct or NATS backend" {
+    var cfg = testConfig();
+    const a: GatewayConfig.Realm = .{ .id = 1, .server_names = &.{"one"}, .auth = .disabled, .routes = &.{.{ .group = 0, .route_key = 0, .backend = "r" }} };
+    const b: GatewayConfig.Realm = .{ .id = 2, .server_names = &.{"two"}, .auth = .disabled, .routes = &.{} };
+    try cfg.backends.map.put(std.testing.allocator, "r", .{ .transport = .quic, .endpoints = &.{.{ .host = "localhost", .port = 1 }}, .tls = .{ .verify_certificate = false } });
+    defer cfg.backends.map.deinit(std.testing.allocator);
+    const r = cfg.backends.map.getPtr("r").?;
+    cfg.realms = &.{a};
+    try cfg.validate();
+    cfg.realms = &.{ a, b };
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+    r.tls = .{ .root_certificate_file = "ca" };
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+    r.tls.client_certificate_file = "c";
+    r.tls.client_private_key_file = "k";
+    try cfg.validate();
+    r.transport = .nats;
+    r.nats = .{ .subject_prefix = "example" };
+    try cfg.validate();
+    r.tls = .{ .enabled = false };
+    try std.testing.expectError(error.InvalidBackendConfig, cfg.validate());
+}
+
+test "deployment template satisfies the multi-realm routing and credential requirements" {
+    var parsed = try load(std.testing.io, std.testing.allocator, "config/production.example.json");
+    defer parsed.deinit();
+    try std.testing.expectEqual(2, parsed.value.realms.len);
+    for (parsed.value.realms) |realm| try std.testing.expect(realm.auth == .required);
 }

@@ -186,7 +186,7 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 客户端的服务帧携带 `RouteId = (group, route_key)`。网关用连接建立时确定的 realm 补齐 `ScopedRoute = (realm, group, route_key)`。认证和生命周期事件使用对应 realm 配置的控制路由。
 
-[appendRouting](../src/app/config.zig) 是启动和 SIGHUP 共用的写入入口。每批新增路由按 backend 名称复用已解析的 `BackendConfig`。Direct 连接按路由内的唯一副本累加，启动与热加载均校验每个 Worker 的 512 条上限。路由和 SNI 条目准备完毕后，先发布进程共享的 [RouteCatalog](../src/backend/catalog.zig)，再发布 [realm.Table](../src/foundation/realm.zig) 的新增名称。失败批次的条目对读者不可见。
+[appendRouting](../src/app/config.zig) 是启动和 SIGHUP 共用的写入入口。每批新增路由按 backend 名称复用已解析的 `BackendConfig`。Direct 连接按路由内的唯一副本累加，启动与热加载均校验每个 Worker 的 512 条上限。路由和 SNI 条目准备完毕后，由 [RoutingPublication](../src/foundation/realm.zig) 一次原子写入两个长度。[RouteCatalog](../src/backend/catalog.zig) 与 SNI 表都从这个值获取各自的可见范围。失败批次的条目对读者不可见。
 
 [Router](../src/backend/router.zig) 在安装路由时根据 `quic` 或 `nats` 选择工厂。两种工厂都负责创建和销毁自己的实例，若注册失败则立即回收尚未发布的实例。
 
@@ -194,7 +194,7 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 [TransportRegistry](../src/backend/registry.zig) 只保存 `ScopedRoute → BackendTransport` 的精确映射。每个 Worker 独立持有这张表。相同的 `group` 和 `route_key` 可以出现在不同 realm，各自指向不同的逻辑实例。
 
-- 启动时安装已有声明。热加载追加声明后，首次使用新路由的 Worker 在自己的线程上创建实例。`Router.getOrInstall` 区分目录中无声明和工厂安装失败。调用方分别回报路由不存在与后端不可用。
+- 启动时安装已有声明。热加载后各 Worker 每轮维护最多检查 8 条新增声明并预装。先到的请求可触发安装，失败项在后台重试。`Router.getOrInstall` 区分目录中无声明和工厂安装失败。调用方分别回报路由不存在与后端不可用。
 - 已注册的映射保持稳定。回程轮询按注册顺序遍历，只处理本轮开始时已存在的条目。轮询中新增的路由留给下一轮。
 - [BackendTransport](../src/backend/transport.zig) 是借用引用，提供连接就绪、双向发送、接收与归还、故障范围和流取消接口。`resolve`、`send` 和 `sendStream` 都已绑定路由。流的身份由 `(transport.id(), stream_id)` 共同确定。
 
@@ -278,11 +278,21 @@ Direct 交换开流后绑定到具体传输实例和副本代次。连接失败�
 
 NATS 的发布线程独立处理连接和写入。nats.c 订阅回调移交完整消息，通过 `xev.Async` 通知所属 Worker。连接失效时旧回程地址与未发队列一起失效。恢复后服务器重新订阅，旧请求不会自动重放。详情见[连接和故障边界](nats_transport.md#调度和故障)。
 
+### 6.3 跨连接流控与过载
+
+业务请求的每个方向独立控制。[flow.zig](../src/worker/flow.zig) 在转发后采样下游队列，通知上游是否继续发放接收额度，暂停期间保留一条可唤醒记录。两个方向共用同一个在途键。每次维护最多轮询 256 个暂停交换。恢复检查不延长空闲期限，移除路由时同时移除暂停记录。
+
+- Raw QUIC → Direct 和反向响应均按流控制。下游未发数据超过 256 KiB 或 256 个写入片段时暂停，降至 128 KiB 且不超过 128 个片段时恢复。[QUIC 适配器](../src/quic/flow.c) 只在所属线程检查固定版本的 picoquic 发送队列。已发放的初始额度无法收回，之后按 512 KiB 窗口分批补充。网关的 Raw QUIC、Direct 和 Peer 单流发送队列另限 2 MiB 与 2,048 个片段，超出时拒绝写入。
+- WSS 共享一条 TCP 连接，NATS 共享代理连接。WSS 输出队列以及 NATS 等待或发布队列在字节数或条数超过一半时反压可控的 QUIC 来源，回落到四分之一后恢复。WSS 与 NATS 作为来源时没有逐流 QUIC 接收额度，沿用各自的有界队列与超限处理。跨节点扇出也不承诺全链路暂停。
+- Direct 接收数据槽不足、连接或域配额用尽时，[接收池](../src/backend/receive.zig) 清除该流的待处理数据，排入 `unavailable` 并取消该流。每 Worker 预留 4,096 个无载荷控制槽，每副本最多占 256 个。只有预留与普通槽都无法记录终止事件时才关闭对应连接。计数器分别为 `rejected_streams` 和 `terminal_overflows`。
+
+容量和恢复验证见[资源验证](resource_validation.md)。
+
 ## 7. 扩展性设计
 
 ### 7.1 新增后端服务
 
-在对应配置的目标 realm 下新增一条路由（RouteId 和对应的 backend 名称），装配时会在每个 Worker 的注册表中为这个 `ScopedRoute` 建立独立 Transport 实例；热加载路由则由实际命中的 Worker 惰性创建。
+在对应配置的目标 realm 下新增一条路由（RouteId 和对应的 backend 名称），装配时会在每个 Worker 的注册表中为这个 `ScopedRoute` 建立独立 Transport 实例；热加载路由由各 Worker 主动预装，也允许先到的请求触发安装。
 
 **网关代码无需修改。**
 

@@ -13,6 +13,7 @@ const issues = []
 const components = {
   'main.zig': ['app', 'client'],
   'bench_inflight.zig': ['worker'],
+  'bench_membership.zig': ['control', 'foundation'],
   'client_sdk.zig': ['client'],
   app: ['backend', 'control', 'foundation', 'io', 'quic', 'worker', 'wss'],
   worker: ['backend', 'control', 'foundation', 'io', 'protocol', 'quic', 'reactor', 'session'],

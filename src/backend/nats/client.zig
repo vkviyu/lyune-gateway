@@ -78,6 +78,13 @@ pub const Client = struct {
         rejected: u64,
     };
 
+    pub fn congested(self: *Client, paused: bool) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const divisor: u32 = if (paused) 4 else 2;
+        return self.tx.messages > self.config.max_pending_messages / divisor or self.tx.bytes > self.config.max_pending_bytes / divisor;
+    }
+
     pub fn stats(self: *Client) Stats {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

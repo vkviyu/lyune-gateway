@@ -113,6 +113,8 @@ pub const BackendPool = struct {
     /// 失败不占接收槽位；若不把它并入 idle 判据，池恰好没有数据时 Worker 会走
     /// 快速路径跳过 transport 遍历，失败通知以及对应的在途请求就会悬挂到超时。
     pending_failures: usize,
+    recv_rejected_streams: u64 = 0,
+    recv_terminal_overflows: u64 = 0,
 
     /// Reuse the exact configuration passed to AsyncClient. A second list of
     /// identity fields can silently omit a new credential or transport option.
@@ -203,10 +205,9 @@ pub const BackendPool = struct {
         self.pending_failures -= 1;
     }
 
-    /// 所有副本共用接收池。每轮 I/O 后检查占用槽位和待处理故障数，
-    /// 两者同时为零时，Worker 可以跳过整个 Direct 路由表。
+    /// 过载时可能只剩无载荷的单流通知，也必须让 Worker 轮询到它。
     pub fn idle(self: *const BackendPool) bool {
-        return self.receive.used() == 0 and self.pending_failures == 0;
+        return self.receive.used() == 0 and self.receive.control_used == 0 and self.pending_failures == 0;
     }
 
     pub const Stats = struct {
@@ -214,6 +215,9 @@ pub const BackendPool = struct {
         recv_slots_used: usize,
         recv_slots_capacity: usize,
         pending_failures: usize,
+        recv_control_used: usize = 0,
+        recv_rejected_streams: u64 = 0,
+        recv_terminal_overflows: u64 = 0,
     };
 
     /// Worker 线程上的低频诊断快照；所有字段都是同线程维护的精确计数。
@@ -223,6 +227,9 @@ pub const BackendPool = struct {
             .recv_slots_used = self.receive.used(),
             .recv_slots_capacity = self.receive.capacity(),
             .pending_failures = self.pending_failures,
+            .recv_control_used = self.receive.control_used,
+            .recv_rejected_streams = self.recv_rejected_streams,
+            .recv_terminal_overflows = self.recv_terminal_overflows,
         };
     }
 

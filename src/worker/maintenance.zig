@@ -14,6 +14,9 @@ pub const Maintenance = struct {
     interval_ms: u64,
     scan_budget: usize,
     rehome_cursor: usize = 0,
+    drain_cursor: usize = 0,
+    drain_scanned: bool = false,
+    drain_hints: usize = 0,
     admission_cursor: usize = 0,
     lifecycle_cursor: usize = 0,
 
@@ -30,10 +33,35 @@ pub const Maintenance = struct {
     pub fn tick(self: *Maintenance, plane: *DataPlane, now: u64) void {
         const nodes = plane.coordinator.nodeSnapshot(plane.placement.scratch);
         plane.placement.update(nodes, now);
-        if (plane.conn_manager.count() == 0) return;
+        if (plane.conn_manager.clientCount() == 0) return;
         self.expireAdmissions(plane, now);
         self.refreshLifecycleLeases(plane, now);
-        self.rehomeDrifted(plane);
+        if (plane.coordinator.state() == .draining) {
+            self.hintDrainingClients(plane);
+        } else self.rehomeDrifted(plane);
+    }
+
+    // One bounded sweep. Do not let the previous placement snapshot or the
+    // departing member win HRW, even while SWIM is still propagating leave.
+    fn hintDrainingClients(self: *Maintenance, plane: *DataPlane) void {
+        if (self.drain_scanned) return;
+        const table = plane.coordinator.membershipView() orelse return;
+        const view = plane.placement.view;
+        const live = plane.placement.scratch;
+        var n: usize = 0;
+        for (view.nodes) |id| {
+            if (id == view.self.node_id) continue;
+            const member = table.lookup(id) orelse continue;
+            if (member.status != .alive) continue;
+            live[n] = id;
+            n += 1;
+        }
+        if (n == 0) return;
+        var clients = plane.conn_manager.clientBatch(&self.drain_cursor, self.scan_budget);
+        while (clients.next()) |ctx| {
+            if (auth.hintDrain(plane, ctx, live[0..n])) self.drain_hints += 1;
+        }
+        self.drain_scanned = self.drain_cursor == 0;
     }
 
     /// 把漂移到错位置的连接赶回它的 home（设计文档 §8.5 的第三道）。

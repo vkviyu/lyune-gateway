@@ -4,39 +4,11 @@
 
 ## 两个 realm 的例子
 
-下面的配置供两个本地 Reactor 使用，分别监听 UDP 9443、9444。监听证书应覆盖两个域名。路径按网关配置文件所在目录解析。
+[双域部署模板](../config/production.example.json) 展示两个要求认证的域，分别路由到 alpha 和 beta。模板没有附带私钥，也没有引用仓库中的开发证书。部署前替换示例域名、监听地址、Origin 白名单、端点、端口和证书路径。每个服务应实现配置中声明的认证与生命周期路由。监听证书需覆盖两个客户端域名。相对路径按配置文件所在目录解析。
 
-```json
-{
-  "runtime": { "workers": 2, "node_id": 1 },
-  "listeners": {
-    "tls": { "certificate_file": "../server.crt", "private_key_file": "../server.key" },
-    "quic": { "host": "127.0.0.1", "port": 8443 },
-    "wss": { "host": "127.0.0.1", "port": 8444, "allowed_origins": ["http://localhost:5173"] }
-  },
-  "backends": {
-    "alpha": { "transport": "quic", "endpoints": [{"host": "127.0.0.1", "port": 9443}], "tls": {"verify_certificate": false} },
-    "beta":  { "transport": "quic", "endpoints": [{"host": "127.0.0.1", "port": 9444}], "tls": {"verify_certificate": false} }
-  },
-  "realms": [
-    {
-      "id": 7, "server_names": ["a.example.test"], "auth": "required",
-      "routes": [
-        { "group": 1, "route_key": 1, "backend": "alpha", "handles": ["auth"] },
-        { "group": 1, "route_key": 2, "backend": "alpha" },
-        { "group": 1, "route_key": 3, "backend": "alpha", "handles": ["lifecycle"] }
-      ]
-    },
-    {
-      "id": 9, "server_names": ["b.example.test"], "auth": "optional",
-      "routes": [
-        { "group": 9, "route_key": 17, "backend": "beta", "handles": ["auth"] },
-        { "group": 1, "route_key": 2, "backend": "beta" }
-      ]
-    }
-  ]
-}
-```
+**多域升级**。从单命名域扩到两个或更多 realm 时，所有被路由引用的 Direct 和 NATS 后端都必须开启 TLS、校验证书，并提供 CA、客户端证书和配对私钥。启动和 SIGHUP 走同一校验。仍在使用开发参数的旧路由会导致整批追加失败。先替换原有后端的 TLS 配置并重启，再追加第二个域。使用 NATS 用户凭据仍需满足这些配置条件。网关只能检查本端配置，Reactor 或代理也要独立要求并核验客户端证书。
+
+**轮换**。先在信任端同时部署新旧 CA，分批重启使信任集合生效，再更换证书和私钥，逐节点检查新连接及所有路由就绪状态。确认旧连接已排空、旧凭据不再使用后，移除旧 CA 并再次验证。SIGHUP 不会重新载入已有连接的 TLS 上下文。Peer 的集群证书和信任根独立轮换。SWIM/转发密钥更换时，先让所有节点同时接受新旧密钥，切换全部发送方后再移除旧值。密钥与私钥由部署环境提供，限制文件读取权限。
 
 客户端始终发送同一种 `auth_request` 控制帧。上例中，网关把 A 的请求交给 `(7, 1, 1)`，把 B 的交给 `(9, 9, 17)`。两端业务帧都可以使用 `(1, 2)`。连接保存握手选中的策略，每次请求无需解析 JSON 或查找 backend 名称。
 
@@ -55,10 +27,10 @@
 ## 监听、后端与容量
 
 - `listeners.tls` 供 Raw QUIC 和 WSS 共用。省略 `listeners.wss` 即关闭 TCP 入口，启用时应配置浏览器 Origin 白名单。当前 QUIC 监听和出站 UDP 使用 IPv4。
-- `transport: "quic"` 的 `endpoints` 声明服务副本。`alpn` 默认 `lyune/2`，`congestion_control` 默认 `bbr`。默认校验证书，需要提供 `tls.root_certificate_file`。mTLS 需成对填写 `client_certificate_file` 和 `client_private_key_file`。上例关闭证书验证，仅供本地开发。
+- `transport: "quic"` 的 `endpoints` 声明服务副本。`alpn` 默认 `lyune/2`，`congestion_control` 默认 `bbr`。默认校验证书，需要提供 `tls.root_certificate_file`。mTLS 需成对填写 `client_certificate_file` 和 `client_private_key_file`。只有单域开发配置可以显式关闭证书验证。
 - 每个 Worker 的 Direct 连接池上限为 512。单条路由按 `host:port` 去重并保留首次出现的顺序。两条路由即使引用同一个具名后端，也分别占用连接。例如同一组 3 个副本供 4 条路由使用，共计 12 条连接。启动和 SIGHUP 都会在发布前检查总量，超限返回 `TooManyBackendConnections`。NATS 代理地址不占用 Direct 连接池。
-- `transport: "nats"` 的 `endpoints` 声明代理地址。该模式必须指定 `nats.subject_prefix`，默认验证 CA 和主机名，可使用 mTLS 或 `nats.credentials_file`。明文回环测试需要显式设置 `tls.enabled = false`。网关根据实际路由生成主题，客户端的 group 与 route_key 保持原样。[混合配置与全部默认值](nats_transport.md#路由和配置)
-- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的 Direct 连接共享。每个具名 NATS 后端另有独立的队列与在途限额。
+- `transport: "nats"` 的 `endpoints` 声明代理地址。该模式必须指定 `nats.subject_prefix`，默认验证 CA 和主机名，支持 mTLS 与 `nats.credentials_file` 组合。单域明文回环测试需要显式设置 `tls.enabled = false`。网关根据实际路由生成主题，客户端的 group 与 route_key 保持原样。[混合配置与全部默认值](nats_transport.md#路由和配置)
+- `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的 Direct 连接共享。数据超限优先取消对应流。每 Worker 另有 4,096 个无载荷控制槽，每个副本最多借用 256 个。只有终止事件也无处登记时才回退到连接故障。每个具名 NATS 后端另有独立的队列与在途限额。
 - `runtime.backend_poll_interval_ms` 沿用原配置名，默认 10 毫秒且必须大于 0。维护定时器实际间隔最多 5 秒，准入与租约扫描按槽位容量和实际间隔计算每轮预算。它控制停机检查、租约、超时回收、重连检查等维护工作的调度频率。后端应答、认证和推送在本轮 I/O 回调结束时立即处理。调低该值会增加维护唤醒次数，正常收发无需设为 1 毫秒。
 - `runtime.realm_capacity` 默认 256，限制 SNI 登记数，每个别名占一项，配置校验为默认域计一项，运行时默认域直接保存策略，无需分配域名表。`runtime.route_capacity` 默认 256，限制所有域的路由总数。realm ID 可以稀疏分配到 65535。
 - 单机可省略 `cluster`。`runtime.node_id` 默认 1。本机与 seed 都必须满足 `1 ≤ node_id < cluster.max_nodes`。默认 `max_nodes` 为 1,024。成员表、选址和投递按相同范围寻址，详见[集群设计](cluster_design.md)。
@@ -67,6 +39,6 @@
 
 ## SIGHUP
 
-网关重新解析整个文件，校验通过后先发布新路由，再发布新 SNI。可以追加 backend、命名 realm、域名别名和普通路由。已有 realm 的认证模式、控制路由、已有路由的 backend 引用和既有 backend 的 TLS、超时、副本列表等变更需要重启。监听、Worker 数、容量和集群参数的变更也需要重启。无效加载保留上一次成功配置。
+网关重新解析整个文件，校验通过后用一次原子写发布路由和 SNI 两个可见长度。可以追加 backend、命名 realm、域名别名和普通路由。已有 realm 的认证模式、控制路由、已有路由的 backend 引用和既有 backend 的 TLS、超时、副本列表等变更需要重启。监听、Worker 数、容量和集群参数的变更也需要重启。无效加载保留上一次成功配置。
 
-发布完成表示路由已经可以查到。每个 Worker 在第一次访问新增路由时才创建 transport。若引用已就绪的 NATS 后端，可以直接复用连接。需要新建 Direct 或 NATS 连接时，握手或订阅完成前的请求会收到后端暂不可用。启动时已声明的路由由各 Worker 提前建连。
+发布完成表示路由已经可以查到。每个 Worker 每轮维护最多检查 8 条新增声明并主动安装，失败项在后续扫描中重试。先到的请求也可触发安装。若引用已就绪的 NATS 后端，可以直接复用连接。需要新建 Direct 或 NATS 连接时，握手或订阅完成前的请求会收到后端暂不可用。启动时已声明的路由由各 Worker 提前建连。

@@ -5,6 +5,9 @@
 const std = @import("std");
 const quic_c = @import("c.zig");
 
+extern fn lyune_stream_has_room(cnx: quic_c.QuicCnx, id: u64, bytes: usize, records: usize) c_int;
+extern fn lyune_stream_credit(cnx: quic_c.QuicCnx, id: u64, paused: c_int) c_int;
+
 pub const Connection = struct {
     /// inner 存储 picoquic 的 C 连接指针（picoquic_cnx_t*）。这是对 C 结构体的包装
     inner: quic_c.QuicCnx,
@@ -22,6 +25,24 @@ pub const Connection = struct {
     /// 获取本地连接 ID
     pub fn getLocalConnectionId(self: *const Connection) quic_c.ConnectionId {
         return quic_c.c.picoquic_get_local_cnxid(self.inner);
+    }
+
+    pub fn congested(self: Connection, id: u64, paused: bool) bool {
+        const limit: usize = if (paused) 128 else 256;
+        return lyune_stream_has_room(self.inner, id, limit * 1024, limit) == 0;
+    }
+
+    pub fn updateCredit(self: Connection, id: u64, paused: bool) bool {
+        return lyune_stream_credit(self.inner, id, @intFromBool(paused)) != 0;
+    }
+
+    /// Bound data already in flight when credit stops, including tiny chunks.
+    /// Empty FIN must still be able to close the sending half.
+    pub fn writeBounded(self: *Connection, id: u64, data: []const u8, fin: bool) Error!void {
+        const max_bytes = 2 * 1024 * 1024;
+        if (data.len > max_bytes or (data.len != 0 and lyune_stream_has_room(self.inner, id, max_bytes - data.len, 2047) == 0))
+            return error.StreamBackpressure;
+        return self.streamWrite(id, data, fin);
     }
 
     /// 向 stream 写入数据
@@ -95,6 +116,7 @@ pub const Connection = struct {
 
     pub const Error = error{
         StreamWriteFailed,
+        StreamBackpressure,
         DatagramSendFailed,
     };
 };

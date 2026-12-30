@@ -30,6 +30,7 @@ pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     inline for (.{ sources.picoquic_sources, sources.picotls_sources, sources.picotls_cifra_sources, sources.cifra_sources, sources.micro_ecc_sources }) |files| {
         module.addCSourceFiles(.{ .files = &files, .flags = &sources.c_flags });
     }
+    module.addCSourceFile(.{ .file = b.path("src/quic/flow.c"), .flags = &sources.c_flags });
     includeQuic(b, module);
     tls.include(b, module);
     linkPlatform(module, target);

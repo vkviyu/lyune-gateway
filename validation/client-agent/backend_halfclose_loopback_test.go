@@ -21,6 +21,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/agent"
 	agentconfig "github.com/vkviyu/lyune-gateway/validation/client-agent/internal/config"
+	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/gatewaytest"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/backend"
 	sdkclient "github.com/vkviyu/lyune-gateway/validation/sdk/client"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
@@ -33,7 +34,7 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 	for _, transport := range []string{"RawQUIC", "WSS"} {
 		for _, scenario := range []string{"EarlyFIN", "STOP_SENDING"} {
 			t.Run(transport+"/"+scenario, func(t *testing.T) {
-				backend, rawAddr, wssAddr := startHalfCloseGateway(t)
+				backend, rawAddr, wssAddr, _ := startHalfCloseGateway(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 				defer cancel()
 				deadline, _ := ctx.Deadline()
@@ -101,7 +102,7 @@ func TestBackendHalfCloseSDK(t *testing.T) {
 	for _, transport := range []string{"RawQUIC", "WSS"} {
 		for _, stop := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stop=%t", transport, stop), func(t *testing.T) {
-				conn, raw, wss := startHalfCloseGateway(t)
+				conn, raw, wss, _ := startHalfCloseGateway(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 				finished := make(chan struct{})
 				defer func() { cancel(); <-finished }()
@@ -160,7 +161,7 @@ func TestBackendHalfCloseValidationAgent(t *testing.T) {
 			name = "STOP_SENDING"
 		}
 		t.Run(name, func(t *testing.T) {
-			backend, rawAddr, _ := startHalfCloseGateway(t)
+			backend, rawAddr, _, _ := startHalfCloseGateway(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
 			conn := connectHalfCloseAgent(t, ctx, rawAddr)
@@ -317,7 +318,7 @@ func halfCloseStream(t *testing.T, ctx context.Context, s sdkclient.RequestStrea
 	}
 }
 
-func startHalfCloseGateway(t *testing.T) (backend *quic.Conn, rawAddr, wssAddr string) {
+func startHalfCloseGateway(t *testing.T) (backend *quic.Conn, rawAddr, wssAddr string, probe gatewaytest.Probe) {
 	t.Helper()
 	dir := t.TempDir()
 	bin := os.Getenv("LYUNE_GATEWAY_BIN")
@@ -376,5 +377,5 @@ func startHalfCloseGateway(t *testing.T) (backend *quic.Conn, rawAddr, wssAddr s
 	backend, err = listener.Accept(ctx)
 	halfCloseCheck(t, err)
 	t.Cleanup(func() { _ = backend.CloseWithError(0, "test done") })
-	return backend, rawAddr, wssAddr
+	return backend, rawAddr, wssAddr, gatewaytest.Probe{Process: cmd.Process, Log: log.Name()}
 }

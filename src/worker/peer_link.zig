@@ -65,12 +65,14 @@ const AsyncClient = reactor.client.AsyncClient;
 /// 会让断开后 connecting 永远停在 true。
 const LinkState = enum { idle, connecting, ready, backoff };
 
+pub const default_max_links: u16 = 64;
+
 pub const Config = struct {
     /// 允许同时保持的对等链路数上限。
     ///
     /// 超限时对新节点的投递被判为不可达（回报给后端），而不是挤掉一条在用的链路
     /// ——后者会让两个节点互相踢，表现成周期性的投递失败。
-    max_links: usize = 64,
+    max_links: usize = default_max_links,
     /// 对等节点的集群监听端口。集群同构假设：全集群同一个端口。
     peer_port: u16,
 };
@@ -116,7 +118,7 @@ pub const PeerLinks = struct {
     coordinator: *control.Coordinator,
     config: Config,
 
-    /// 集群链路专用的 QUIC 客户端；懒建——没有任何跨节点投递时不占 socket。
+    /// 首次预热或按需拨号时创建。无其他可投递节点时无需打开 socket。
     client: ?AsyncClient,
     /// 建客户端用的配置（含我方证书与集群 CA）。
     client_config: quic.Config,
@@ -134,6 +136,8 @@ pub const PeerLinks = struct {
     /// 可观测量：成功递交给 QUIC 的帧数与因链路不可用而被拒的帧数。
     sent: u64 = 0,
     refused: u64 = 0,
+    prewarm_attempts: u64 = 0,
+    prewarm_cursor: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -262,7 +266,7 @@ pub const PeerLinks = struct {
         self.client.?.flush();
     }
 
-    /// 把一段字节写进这条链路的某条流；失败即让链路进退避。
+    /// 队列过载只重置当前推送流，底层链路故障才触发重连。
     fn write(self: *PeerLinks, link: *Link, stream_id: u64, bytes: []const u8, is_last: bool, now: u64) bool {
         if (self.client) |*client| client.flushIfDue(link.cnx);
         const cnx_handle = link.cnx orelse {
@@ -270,7 +274,13 @@ pub const PeerLinks = struct {
             return false;
         };
         var conn = QUICConnection.fromRaw(cnx_handle);
-        conn.streamWrite(stream_id, bytes, is_last) catch |write_err| {
+        conn.writeBounded(stream_id, bytes, is_last) catch |write_err| {
+            if (write_err == error.StreamBackpressure) {
+                conn.closeStream(stream_id);
+                self.client.?.flush();
+                self.refused += 1;
+                return false;
+            }
             err_handler.reportError(.transport, "Failed to write to peer link", write_err);
             // 写失败说明这条链路已经不可用，让它进退避而不是继续往里灌。
             self.fail(link, now);
@@ -287,25 +297,35 @@ pub const PeerLinks = struct {
 
     /// 取一条就绪的链路；没就绪时顺手发起建连并计一次拒绝。
     fn readyLink(self: *PeerLinks, node_id: u16, now: u64) ?*Link {
-        const link = self.linkFor(node_id) orelse {
+        const stopping = self.coordinator.shutdownRequested();
+        const link = (if (stopping) self.findLink(node_id) else self.linkFor(node_id)) orelse {
             self.refused += 1;
             return null;
         };
         if (link.state != .ready) {
-            self.ensureConnecting(link, now);
+            if (!stopping) self.ensureConnecting(link, now);
             self.refused += 1;
             return null;
         }
         return link;
     }
 
-    /// 周期性推进退避中的链路。
-    ///
-    /// 由 Worker 的维护定时器调用。没有它，一条进入退避的链路只能等下一次投递
-    /// 来唤醒——而那次投递必然失败一回，等于每个退避周期至少损失一帧。
+    pub fn readyCount(self: *const PeerLinks) usize {
+        var ready: usize = 0;
+        for (self.links) |link| {
+            if (link.state == .ready) ready += 1;
+        }
+        return ready;
+    }
+
+    /// 维护定时器推进原有退避，并且每次最多预热一个新节点。表中已有连接
+    /// （含退避中的槽）达到有效上限的一半后，只允许按需拨号。
     pub fn poll(self: *PeerLinks, now: u64, view: foundation.placement.View) void {
+        if (self.coordinator.shutdownRequested()) return;
+        var used: usize = 0;
         for (self.links) |*link| {
             if (link.node_id == 0) continue;
+            used += 1;
             if (link.state != .backoff) continue;
             if (now < link.retry_at) continue;
             // 尚有活连接时保留流。已断开的节点若也离开了双查窗口，释放历史槽位。
@@ -314,10 +334,24 @@ pub const PeerLinks = struct {
                 self.peerAddress(link.node_id) == null)
             {
                 link.* = .{};
+                used -= 1;
                 continue;
             }
             self.ensureConnecting(link, now);
         }
+
+        // nodeSnapshot 总把本节点放在首位。各节点和 Worker 错开起点，快照变化后
+        // 重新取模。每 tick 仅检查一个候选，不扫描整张成员表寻找尚未建连的节点。
+        if (view.nodes.len <= 1 or used >= @min(self.links.len, self.client_config.max_connections) / 2) return;
+        const candidates = view.nodes[1..];
+        const offset = @as(usize, view.self.node_id) + view.self.worker_id;
+        const node = candidates[(self.prewarm_cursor + offset) % candidates.len];
+        self.prewarm_cursor = (self.prewarm_cursor + 1) % candidates.len;
+        if (node == view.self.node_id or self.findLink(node) != null) return;
+        const address = self.peerAddress(node) orelse return;
+        const link = self.linkFor(node) orelse return;
+        self.prewarm_attempts +%= 1;
+        self.connect(link, address, now);
     }
 
     // ------------------------------------------------------------------------
@@ -377,7 +411,10 @@ pub const PeerLinks = struct {
             self.fail(link, now);
             return;
         };
+        self.connect(link, address, now);
+    }
 
+    fn connect(self: *PeerLinks, link: *Link, address: foundation.net.Address, now: u64) void {
         const client = self.acquireClient() catch {
             self.fail(link, now);
             return;
@@ -527,6 +564,18 @@ test "delivery to an unknown node is refused, not queued" {
 
     var links = try PeerLinks.init(allocator, &loop, &coordinator, .{}, .{ .peer_port = 7948 });
     defer links.deinit();
+
+    // No peer listener to reach. A stale snapshot must not spend sockets,
+    // link slots or refusal counts on a speculative dial.
+    links.poll(1, .{
+        .strategy = .affinity,
+        .self = .{ .node_id = 1, .worker_id = 0 },
+        .worker_count = 1,
+        .nodes = &.{ 1, 7 },
+    });
+    try std.testing.expect(links.client == null and links.findLink(7) == null);
+    try std.testing.expectEqual(0, links.prewarm_attempts);
+    try std.testing.expectEqual(0, links.refused);
 
     var frame_buf: [64]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&frame_buf);

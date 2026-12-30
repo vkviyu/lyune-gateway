@@ -45,7 +45,7 @@ function auth(client, action, password) {
   return client.authenticate(Buffer.from(JSON.stringify({ username, action, password })))
 }
 
-// An appended route is materialized on first use. Probe with side-effect-free echo
+// A request can race background installation. Probe with side-effect-free echo
 // while its backend handshake completes. Never retry an authentication or IM write.
 async function readyEcho(c, group, key, text) {
   for (let i = 0; ; i++) {
@@ -76,10 +76,10 @@ try {
     e instanceof GatewayError && e.event.body.toString() === 'authentication required')
   await auth(a, 'register', passwordA)
 
-  // B uses its own trust configuration, route key and database. Guest reuses B's backend.
+  // B has its own endpoint, route key and database. Guest reuses B's backend.
   config.backends.second = {
     transport: 'quic', endpoints: [{ host: 'localhost', port: Number(secondPort) }],
-    tls: { root_certificate_file: process.env.SDK_CA },
+    tls: { ...config.backends.reactor.tls },
   }
   const echo = { group: 1, route_key: 0, backend: 'second' }
   config.realms.push(
@@ -88,6 +88,12 @@ try {
     ] },
     { id: 8, server_names: ['guest.test'], auth: 'disabled', routes: [echo] },
   )
+  const incomplete = structuredClone(config)
+  delete incomplete.backends.second.tls.client_certificate_file
+  delete incomplete.backends.second.tls.client_private_key_file
+  await reload(incomplete, 'configuration reload failed: InvalidBackendConfig')
+  // The rejected batch must not affect the established session.
+  await readyEcho(a, 1, 0, 'unchanged')
   await reload(config, '[RELOAD] applied')
   const b = await raw('b.test')
   await readyEcho(b, 1, 0, 'hello')

@@ -15,6 +15,8 @@ pub fn init(cnx: quic_c.QuicCnx) TransportSession {
 const vtable: TransportSession.VTable = .{
     .claim_inbound_exchange = claimInboundExchange,
     .write = write,
+    .congested = congested,
+    .update_credit = updateCredit,
     .send_ephemeral = sendEphemeral,
     .reset_send = resetSend,
     .stop_receive = stopReceive,
@@ -26,6 +28,14 @@ fn raw(ptr: *anyopaque) quic_c.QuicCnx {
     return @ptrCast(@alignCast(ptr));
 }
 
+fn congested(ptr: *anyopaque, id: u64, paused: bool) bool {
+    return QUICConnection.fromRaw(raw(ptr)).congested(id, paused);
+}
+
+fn updateCredit(ptr: *anyopaque, id: u64, paused: bool) bool {
+    return QUICConnection.fromRaw(raw(ptr)).updateCredit(id, paused);
+}
+
 fn claimInboundExchange(_: *anyopaque, _: u64) bool {
     // QUIC 自己维护 stream 状态并禁止 stream id 复用。
     return true;
@@ -33,7 +43,7 @@ fn claimInboundExchange(_: *anyopaque, _: u64) bool {
 
 fn write(ptr: *anyopaque, stream_id: u64, data: []const u8, is_fin: bool) TransportSession.Error!void {
     var conn = QUICConnection.fromRaw(raw(ptr));
-    conn.streamWrite(stream_id, data, is_fin) catch return error.StreamWriteFailed;
+    conn.writeBounded(stream_id, data, is_fin) catch return error.StreamWriteFailed;
 }
 
 fn sendEphemeral(ptr: *anyopaque, data: []const u8) TransportSession.Error!void {

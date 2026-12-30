@@ -39,6 +39,7 @@ pub const Runner = struct {
     swim: swim_mod.Swim,
     transport: transport_mod.UdpTransport,
     thread: ?std.Thread = null,
+    sample_requested: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     leave_deadline_ms: std.atomic.Value(u64) = .init(0),
     leave_result: std.atomic.Value(Leave) = .init(.pending),
@@ -149,7 +150,7 @@ pub const Runner = struct {
             const now = self.nowMs();
             self.swim.tick(now) catch {};
             _ = self.flushOutgoing();
-            if (now >= next_metrics_ms) {
+            if (self.sample_requested.swap(false, .acquire) or now >= next_metrics_ms) {
                 self.logMetrics();
                 next_metrics_ms = now + metrics_interval_ms;
             }
@@ -166,8 +167,8 @@ pub const Runner = struct {
         const stats = self.swim.stats;
         std.log.info(
             "[SWIM_METRICS] node={} active_peers={} health_multiplier={} decode_failures={} auth_failures={}" ++
-                " address_mismatches={} refutations={} buddy_notifications={} sync_chunks_received={}",
-            .{ self.config.node_id, self.swim.table.active_count, self.swim.health_multiplier, stats.decode_failures, stats.auth_failures, stats.address_mismatches, stats.refutations, stats.buddy_notifications, stats.sync_chunks_received },
+                " address_mismatches={} refutations={} buddy_notifications={} sync_chunks_received={} timestamp={} pid={}",
+            .{ self.config.node_id, self.swim.table.active_count, self.swim.health_multiplier, stats.decode_failures, stats.auth_failures, stats.address_mismatches, stats.refutations, stats.buddy_notifications, stats.sync_chunks_received, foundation.time.timestampSeconds(), std.c.getpid() },
         );
     }
 

@@ -70,7 +70,7 @@ Worker/节点携带的业务身份。底层指针、fd 和两种身份都不能�
    绑定失败时直接回收已建套接字。若创建线程失败，闸门通知已启动的线程退出，主线程等待它们退出并关闭全部未交接的描述符。
    运行期间任一 Worker 异常退出会终止进程，以免内核重排套接字索引后破坏 CID 归属。
 
-启动与热加载都用 [appendRouting](../src/app/config.zig) 填充未发布的槽位。分配或容量检查失败时，路由和域名的可见长度都不变。成功后先发布路由，再发布域名。默认域在启动时直接保存准入策略，不分配命名域的 SNI 槽位。
+启动与热加载都用 [appendRouting](../src/app/config.zig) 填充未发布的槽位。分配或容量检查失败时，路由和域名的可见长度都不变。成功后以一次原子写发布两张表的可见长度。Worker 每轮维护最多检查 8 个新条目，按目录类型调用相应工厂并启动建连，失败后继续检查后续条目并在下一轮扫描重试。默认域在启动时直接保存准入策略，不分配命名域的 SNI 槽位。
 
 ### 3.2 单个 Worker 的构造顺序
 
@@ -185,7 +185,7 @@ Raw QUIC stream callback 与 WSS STREAM record 都进入
 
 ### 5.2 `.service`
 
-1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.getOrInstall`。新声明首次命中时按目录类型调用对应工厂，登记失败归还实例。
+1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.getOrInstall`。请求早于预装时也能触发安装，登记失败归还实例。
 2. `inflight.Tables.reserve(.route, realm)` 检查 Worker 和 realm 配额。回程表和客户端输入表先预留空间，失败时不发请求。Direct 选择就绪副本写入 OPEN，NATS 把 OPEN 和 Reply 地址放入有界发布队列。
 3. 发送成功后，`commitRoute` 用 `(transport id, 后端流句柄)` 登记回程并扣减配额。提交和输入登记都不再分配内存。`Route.owner` 只存一份客户端身份。`none` 或已收到 STOP 时通过 `response_suppressed` 停止回写，未完成的上传仍归原会话管理。认证和生命周期通知同样在发送前预留回程空间。
 4. 非终帧在 `InboundExchange.input.service` 保存原绑定。`service.append` 通过 `Router.boundTransport` 核对作用域和传输实例，DATA 不能另选副本。应用 EOF 随最后一个 DATA 传递。没有应用 EOF 时，同一入口只补后端空 FIN。若后端已停止接收，等待已排队的控制事件处理，不重复向已发送 FIN 的客户端发 STOP。
@@ -219,7 +219,7 @@ Raw QUIC stream callback 与 WSS STREAM record 都进入
 | 无映射且为后端主动流 | `egress.handlePush` 解析下行目的地 |
 | 其他数据 | 记录孤立响应，不转为推送 |
 
-同轮先消费响应，再处理到期交换。后台应答、跨 Worker 投递、peer 投递和归属调整都可能写入客户端 QUIC。Worker 在重新等待前检查 picoquic 的下次唤醒时间，已就绪时当场驱动发送。WSS 继续由自己的输出队列驱动。
+同轮先消费响应，再处理到期交换和[暂停流的唤醒](architecture.md#63-跨连接流控与过载)。后台应答、跨 Worker 投递、peer 投递和归属调整都可能写入客户端 QUIC。Worker 在重新等待前检查 picoquic 的下次唤醒时间，已就绪时当场驱动发送。WSS 继续由自己的输出队列驱动。
 
 每个借来的 `TransportRecv` 在离开分支时归还一次。副本故障先交付已入队的数据，再按 `failureSelector` 处理该副本、该连接代次的剩余交换。其他副本不受影响。
 
@@ -281,15 +281,17 @@ membership 快照刷新、rehome 和指标日志。它标记本轮需要检查 i
 
 ### 10.1 运行指标
 
-- [Worker](../src/worker/worker.zig) 在首次维护时采样，以后每分钟最多一次。`[METRICS]` 中 `push_sessions` 是当前会话数，`push_refused` 累计记录推送会话表已满的次数。
+- [Worker](../src/worker/worker.zig) 在首次维护时采样，以后每分钟采样，`SIGUSR1` 可请求一次即时快照。`[HEALTH]` 报告每个 Worker 的就绪状态、目录安装、暂停交换和过载回退。`[METRICS]` 中 `push_sessions` 是当前会话数，`push_refused` 累计记录推送会话表已满的次数。
 - `packets_enqueued`、`packets_dropped` 与 `messages_enqueued`、`messages_dropped` 分别统计原始包和应用消息交接，按目标 Worker 累计。拒绝计数包含队满、载荷过长和应用消息配额拒绝。重复尝试会分别计数。
 - `datagrams_in` 统计入口数据报，`datagrams_dropped` 还包括扇出时的发送失败。一次输入可能有多个接收者，这两个数不能直接计算网络丢包率。
 - 开启节点链路后，`[PEER_METRICS]` 记录对等链路的写入与拒绝次数。`[NATS_METRICS]` 的连接和队列指标见 [NATS 后端](nats_transport.md)。
 - [SWIM 线程](../src/control/membership/runner.zig) 每分钟独立输出 `[SWIM_METRICS]`，包括活跃对端、健康倍率、解码与认证失败、地址不符和同步分片等信息。
 
+即时采样和 Prometheus 导出命令见[本地健康检查与指标](operations.md)。
+
 ### 10.2 有序停机
 
-停机信号只设置原子标志。Worker 的维护回调调用 `Coordinator.pollDrain`，由首个调用向 SWIM 线程请求一次 `left` 广播，其余调用轮询同一个结果。等待期间继续处理 I/O。发送结束后拒绝新连接，发送失败或 2 秒超时会记录一次警告并进入本地排空。各 Worker 在节点切换到 `draining` 后才开始计算存量连接的排空期限，连接清空或达到期限后由所属线程停止事件循环。
+停机信号只设置原子标志。Worker 的维护回调调用 `Coordinator.pollDrain`，由首个调用向 SWIM 线程请求一次 `left` 广播，其余调用轮询同一个结果。等待期间继续处理 I/O。发送结束后拒绝新连接，发送失败或 2 秒超时会记录一次警告并进入本地排空。各 Worker 在节点切换到 `draining` 后才开始计算存量连接的排空期限，客户端清空或达到期限后由所属线程停止事件循环。排空期间按预算扫描一轮客户端，向有 `dest_id` 的连接发送其他存活节点的重连提示。现有交换可继续处理。
 
 ## 11. 沿代码做回归
 

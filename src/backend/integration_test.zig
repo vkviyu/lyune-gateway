@@ -73,6 +73,7 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     const sibling = try api.sendStream(null, "sibling", false);
     const finished = try api.sendStream(null, "done", true);
     // Put data ahead of STOP to prove classification does not drain/reorder it.
+    shared.receive.max_per_conn = 1;
     try std.testing.expect(conn.enqueueRecv(0, "prior response", false));
     attempts = 0;
     while (!shared.receive.hasQueuedStop(&conn.queue, stopped) and attempts < 5000) : (attempts += 1) {
@@ -81,6 +82,7 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     }
     try std.testing.expectEqual(@as(?c_int, 0), probe.stop_result);
     try std.testing.expect(shared.receive.hasQueuedStop(&conn.queue, stopped));
+    try std.testing.expectEqual(1, shared.stats().recv_control_used);
 
     // Exercise the actual linked C API as well as the transport vtable.
     try std.testing.expectEqual(@as(c_int, -1), quic.c.c.picoquic_add_to_stream(raw, 0, "late", 4, 0));
@@ -109,6 +111,8 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expectEqualStrings("prior response", data.data);
     try std.testing.expectEqual(stopped, data.stream_id);
     api.releaseRecv(data);
+    try std.testing.expectEqual(0, shared.receive.used());
+    try std.testing.expect(!shared.idle());
     const stop = (try api.receive()).?;
     try std.testing.expectEqual(backend_mod.RecvKind.stop_sending, stop.kind);
     try std.testing.expectEqual(stopped, stop.stream_id);
@@ -119,6 +123,8 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expectEqual(old, old_stop.stream_id);
     api.releaseRecv(old_stop);
     try std.testing.expect((try api.receive()) == null);
+    try std.testing.expect(shared.idle());
+    shared.receive.max_per_conn = shared.receive.capacity();
 
     // STOP only shuts the request direction; the real response still arrives.
     var server_conn = QUICConnection.fromRaw(probe.raw.?);
@@ -135,6 +141,112 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expectEqual(stopped, response.stream_id);
     try std.testing.expectEqualStrings("response after STOP", response.data);
     try std.testing.expect(response.is_fin);
+}
+
+test "real picoquic receive overload discards a single stream and keeps its sibling writable" {
+    const t = std.testing;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var router = try @import("../io/mod.zig").handoff.LocalPacketRouter.init(t.io, t.allocator, 1, 4);
+    defer router.deinit();
+    const Probe = struct {
+        raw: ?quic.c.QuicCnx = null,
+        stopped: bool = false,
+
+        fn onData(ctx: ?*anyopaque, conn: *QUICConnection, sid: u64, _: []const u8, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (sid == 4) self.raw = conn.inner;
+        }
+
+        fn onControl(ctx: ?*anyopaque, _: *QUICConnection, sid: u64, event: quic.c.CallbackEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (sid == 0 and event == .stop_sending) self.stopped = true;
+        }
+    };
+    var probe: Probe = .{};
+    var server = try reactor.server.ServerDriver.init(t.allocator, .{
+        .cert_file = "server.crt",
+        .key_file = "server.key",
+        .bind_address = .{ 127, 0, 0, 1 },
+    }, 1, 0, &loop, null, &router, .{ .client = null });
+    defer server.deinit();
+    server.start(.{ .context = &probe, .on_stream_data = Probe.onData, .on_stream_control = Probe.onControl });
+    var pool = try testPool(&loop);
+    defer pool.deinit();
+    const addr = server.io_loop.getLocalAddr();
+    var resolver = StaticResolver{ .address = addr };
+    const endpoints = [_]Endpoint{.{ .host = "127.0.0.1", .port = addr.getPort() }};
+    var transport = DirectTransport.init(t.allocator, .{
+        .endpoints = &endpoints,
+        .client = .{ .verify_cert = false },
+    }, resolver.asResolver(), foundation.realm.default_realm, &pool);
+    defer transport.deinit();
+    const api = transport.asTransport();
+    api.resolve(null);
+    const replica = transport.conns.items[0];
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (replica.isReady()) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    } else return error.ConnectionTimeout;
+
+    const raw = replica.cnx.?;
+    const oversized = try api.send("large");
+    const sibling = try api.sendStream(null, "small", false);
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (probe.raw != null) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    } else return error.RequestTimeout;
+
+    // Hold off Worker consumption so the receive callbacks exhaust the data pool.
+    var remote = QUICConnection.fromRaw(probe.raw.?);
+    const payload = [_]u8{'!'} ** (32 * 1024);
+    try remote.streamWrite(0, &payload, false);
+    server.flushApplicationWrites();
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (probe.stopped) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    } else return error.StopTimeout;
+    try t.expect(!pool.idle());
+    try t.expectEqual(0, pool.receive.used());
+    try t.expectEqual(1, pool.stats().recv_rejected_streams);
+    try t.expectEqual(0, pool.stats().recv_terminal_overflows);
+    const failed = (try api.receive()) orelse return error.MissingFailure;
+    try t.expectEqual(backend_mod.RecvKind.unavailable, failed.kind);
+    try t.expectEqual(oversized, failed.stream_id);
+    api.releaseRecv(failed);
+    try t.expect(pool.idle());
+    try t.expectEqual(raw, replica.cnx.?);
+    try t.expectEqual(sibling, try api.sendStream(sibling, "done", true));
+    try remote.streamWrite(4, "ok", true);
+    server.flushApplicationWrites();
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (try api.receive()) |reply| {
+            defer api.releaseRecv(reply);
+            try t.expectEqual(sibling, reply.stream_id);
+            try t.expectEqualStrings("ok", reply.data);
+            try t.expect(reply.is_fin);
+            break;
+        }
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    } else return error.ResponseTimeout;
+    try t.expect(pool.idle());
+
+    // Freeze packet pumping to exercise the actual picoquic queue thresholds.
+    // Even at the hard byte limit, FIN and a different stream remain writable.
+    for (0..8) |_| try remote.writeBounded(1, &payload, false);
+    try t.expect(!remote.congested(1, false));
+    try t.expect(remote.congested(1, true));
+    for (8..64) |_| try remote.writeBounded(1, &payload, false);
+    try t.expect(remote.congested(1, false));
+    try t.expectError(error.StreamBackpressure, remote.writeBounded(1, "x", false));
+    try remote.writeBounded(1, &.{}, true);
+    try remote.writeBounded(5, "sibling", true);
+    for (0..2048) |_| try remote.writeBounded(9, ".", false);
+    try t.expectError(error.StreamBackpressure, remote.writeBounded(9, ".", false));
 }
 
 test "DirectTransport sends a complete exchange to an external Reactor" {

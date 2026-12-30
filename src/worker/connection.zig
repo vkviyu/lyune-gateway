@@ -19,12 +19,9 @@ pub const max_groups_per_connection = @import("groups.zig").max_groups_per_conne
 
 /// 业务层连接管理器
 ///
-/// 会话状态用启动期一次分配的定容槽位池承载，运行期不再向 allocator 申请：
-/// 建立连接是从空闲链表摘一个槽，关闭是还回去。上限取 QUIC 层的
-/// max_connections——两边用同一个数字，避免出现"picoquic 接了但业务层放不下"。
-///
-/// 这样做的收益不只是省一次分配：进程 RSS 在启动后就不再随连接数变化，
-/// 也不会出现哈希表扩容的尖刺。
+/// 客户端和 Peer 在同一块定容数组中各有一条空闲链。前段供客户端使用，
+/// 上限等于 conn_quota.capacity。后段只用于集群监听器，共享回调索引，
+/// 不参与客户端身份签发、配额统计和维护扫描。
 pub const ConnectionManager = struct {
     allocator: std.mem.Allocator,
     /// 本节点编号；只用于签发/校验 ConnToken。
@@ -44,8 +41,9 @@ pub const ConnectionManager = struct {
     /// 水位线以下不管，以上只拒超额的那个 realm。少了它，一个吵闹的接入方能把
     /// `max_connections` 吃干，其他所有接入方一起连不上。
     conn_quota: foundation.quota.Quota,
-    /// 空闲链表头；null 表示池已耗尽。
+    /// 各段独立归还槽位。任一段满载都不挤占另一段。
     free_head: ?u32,
+    peer_free_head: ?u32,
     live: usize,
 
     const DestIndex = @import("index.zig").ChainIndex(Slot, .next_by_dest);
@@ -86,17 +84,18 @@ pub const ConnectionManager = struct {
 
     /// `node_id` / `worker_id` 只用于签发与校验 ConnToken：token 自带位置，
     /// 而位置只有本管理器知道，交给调用方拼就会拼错。
-    pub fn init(allocator: std.mem.Allocator, max_connections: usize, node_id: u16, worker_id: u8) !ConnectionManager {
+    pub fn init(allocator: std.mem.Allocator, max_connections: usize, peer_capacity: u16, node_id: u16, worker_id: u8) !ConnectionManager {
+        // 只有客户端槽号进入 u24 ConnToken。Peer 仅持有本地 u32 SessionHandle。
         if (max_connections > foundation.config.max_session_slots) return error.TooManyConnections;
         const effective = @max(max_connections, 1);
-        const slots = try allocator.alloc(Slot, effective);
+        const slots = try allocator.alloc(Slot, effective + peer_capacity);
         errdefer allocator.free(slots);
 
         // 逆序串联空闲链表，让最先分配的槽位下标最小，日志与调试更直观。
         for (slots, 0..) |*slot, i| {
             slot.* = .{
                 .ctx = undefined,
-                .next_free = if (i + 1 < effective) @intCast(i + 1) else null,
+                .next_free = if (i + 1 == effective or i + 1 == slots.len) null else @intCast(i + 1),
                 .next_by_dest = null,
                 .group_head = null,
                 .generation = 0,
@@ -104,7 +103,7 @@ pub const ConnectionManager = struct {
             };
         }
 
-        var callback_index = try CallbackIndex.init(allocator, effective);
+        var callback_index = try CallbackIndex.init(allocator, slots.len);
         errdefer callback_index.deinit(allocator);
 
         var dest_index = try DestIndex.init(allocator, effective);
@@ -134,6 +133,7 @@ pub const ConnectionManager = struct {
             .groups = groups,
             .conn_quota = conn_quota,
             .free_head = 0,
+            .peer_free_head = if (peer_capacity == 0) null else @intCast(effective),
             .live = 0,
         };
     }
@@ -156,17 +156,30 @@ pub const ConnectionManager = struct {
         transport: TransportSession,
         realm: RealmId,
     ) !*ConnectionContext {
-        const slot_index = self.free_head orelse return Error.TooManyConnections;
+        return self.register(transport, realm);
+    }
+
+    /// 只有通过集群监听器认证的对等节点能进入这里。其 realm 来自逐帧的 realmHint。
+    pub fn addPeerNode(self: *ConnectionManager, transport: TransportSession) !*ConnectionContext {
+        return self.register(transport, null);
+    }
+
+    fn register(self: *ConnectionManager, transport: TransportSession, client_realm: ?RealmId) Error!*ConnectionContext {
+        const head = if (client_realm != null) &self.free_head else &self.peer_free_head;
+        const slot_index = head.* orelse return Error.TooManyConnections;
         if (transport.callbackKey()) |key| {
             // Zero is reserved by FixedIndex. Never steal another live session's callbacks.
             if (key == 0 or self.callback_index.get(.{ .key = key }) != null) return Error.InvalidCallbackKey;
         }
         // 池还有位置，但这个 realm 可能已经超过它在争用时的公平份额。
         // 两个判据分开报错，运维才能区分"整机满了"和"你超额了"。
-        if (!self.conn_quota.allows(realm)) return Error.RealmQuotaExceeded;
+        if (client_realm) |realm| {
+            if (!self.conn_quota.allows(realm)) return Error.RealmQuotaExceeded;
+            self.conn_quota.acquire(realm);
+        }
         const slot = &self.slots[slot_index];
 
-        self.free_head = slot.next_free;
+        head.* = slot.next_free;
         slot.next_free = null;
         slot.next_by_dest = null;
         slot.group_head = null;
@@ -175,22 +188,15 @@ pub const ConnectionManager = struct {
         slot.generation += 1;
         slot.in_use = true;
         const handle = SessionHandle{ .slot = slot_index, .generation = slot.generation };
-        slot.ctx = ConnectionContext.init(self.allocator, handle, transport, realm);
+        slot.ctx = ConnectionContext.init(self.allocator, handle, transport, client_realm orelse foundation.realm.default_realm);
+        slot.ctx.peer_node = client_realm == null;
 
         // Raw QUIC 只有在接入槽位成功后才发布 callback 索引；失败路径不会留下一个
         // 指向空闲槽位的裸指针。WSS 没有这层索引，它的 listener 直接持 SessionHandle。
         if (slot.ctx.transport.callbackKey()) |key| self.callback_index.put(.{ .key = key, .slot = slot_index });
 
-        self.conn_quota.acquire(realm);
         self.live += 1;
         return &slot.ctx;
-    }
-
-    /// 只有通过集群监听器认证的对等节点能进入这里。其 realm 来自逐帧的 realmHint。
-    pub fn addPeerNode(self: *ConnectionManager, transport: TransportSession) !*ConnectionContext {
-        const ctx = try self.addSession(transport, foundation.realm.default_realm);
-        ctx.peer_node = true;
-        return ctx;
     }
 
     /// Raw QUIC 与 WSS 的关闭都按带代次的句柄回收。
@@ -208,14 +214,16 @@ pub const ConnectionManager = struct {
         self.groups.leaveAll(&slot.group_head);
         // 计数在归还槽位的同一个函数里递减，绝不放在调用点：漏掉一条归还路径的后果
         // 是这个 realm 的配额被永久蚕食，症状是"这家接入方过几天就连不上了"。
-        self.conn_quota.release(slot.ctx.realm);
+        const client = slot_index < self.conn_quota.capacity;
+        if (client) self.conn_quota.release(slot.ctx.realm);
         slot.ctx.deinit();
         slot.in_use = false;
         self.live -= 1;
         // Never reuse a full-width handle, even if the counter is exhausted.
         if (slot.generation == std.math.maxInt(u64)) return;
-        slot.next_free = self.free_head;
-        self.free_head = slot_index;
+        const head = if (client) &self.free_head else &self.peer_free_head;
+        slot.next_free = head.*;
+        head.* = slot_index;
     }
 
     // ========================================================================
@@ -223,6 +231,7 @@ pub const ConnectionManager = struct {
     // ========================================================================
 
     pub fn tokenFor(self: *ConnectionManager, handle: SessionHandle) ?ConnToken {
+        if (handle.slot >= self.conn_quota.capacity) return null;
         _ = self.getByHandle(handle) orelse return null;
         return self.encodeToken(handle);
     }
@@ -251,7 +260,7 @@ pub const ConnectionManager = struct {
     /// 单独比对（见 worker/egress.zig 的 kick 执行）。放在这里会让"定位"与"授权"
     /// 混成一个函数，而两者失败时的处置不同。
     pub fn byToken(self: *ConnectionManager, token: ConnToken) ?*ConnectionContext {
-        if (token.slot >= self.slots.len) return null;
+        if (token.slot >= self.conn_quota.capacity) return null;
         const slot = &self.slots[token.slot];
         if (!slot.in_use or self.encodeToken(slot.ctx.session_handle).encode() != token.encode()) return null;
         return &slot.ctx;
@@ -272,6 +281,7 @@ pub const ConnectionManager = struct {
     /// `dest_id = 0` 表示不可寻址：解绑原有标识后直接返回。重复认证时会先解绑
     /// 旧标识，因此重新认证换 id 是安全的。
     pub fn bindDest(self: *ConnectionManager, handle: SessionHandle, dest_id: u64) void {
+        if (handle.slot >= self.conn_quota.capacity) return;
         const slot_index = self.slotFor(handle) orelse return;
         const slot = &self.slots[slot_index];
         if (slot.ctx.dest_id == dest_id) return;
@@ -339,9 +349,9 @@ pub const ConnectionManager = struct {
     /// Charge every slot, including holes. Slicing up front bounds work even in
     /// a sparse pool and wraps immediately when the batch ends on the last slot.
     pub fn clientBatch(self: *ConnectionManager, cursor: *usize, budget: usize) ClientBatch {
-        const end = @min(cursor.* +| budget, self.slots.len);
+        const end = @min(cursor.* +| budget, self.conn_quota.capacity);
         const slots = self.slots[cursor.*..end];
-        cursor.* = if (end == self.slots.len) 0 else end;
+        cursor.* = if (end == self.conn_quota.capacity) 0 else end;
         return .{ .slots = slots };
     }
 
@@ -352,7 +362,7 @@ pub const ConnectionManager = struct {
             while (self.slots.len > 0) {
                 const slot = &self.slots[0];
                 self.slots = self.slots[1..];
-                if (slot.in_use and !slot.ctx.peer_node) return &slot.ctx;
+                if (slot.in_use) return &slot.ctx;
             }
             return null;
         }
@@ -373,6 +383,7 @@ pub const ConnectionManager = struct {
     ///
     /// 重复加入是幂等的（不会挂两条边），因此后端重发 join 是安全的。
     pub fn joinGroup(self: *ConnectionManager, handle: SessionHandle, group_id: u64) Error!void {
+        if (handle.slot >= self.conn_quota.capacity) return;
         const slot_index = self.slotFor(handle) orelse return;
         const slot = &self.slots[slot_index];
         try self.groups.join(&slot.group_head, slot_index, slot.ctx.realm, group_id);
@@ -403,8 +414,13 @@ pub const ConnectionManager = struct {
         return self.live;
     }
 
+    pub fn clientCount(self: *const ConnectionManager) usize {
+        return self.conn_quota.total;
+    }
+
     pub const Stats = struct {
         connections: usize,
+        peers: usize,
         exchanges: usize,
         frame_spills: usize,
     };
@@ -419,7 +435,7 @@ pub const ConnectionManager = struct {
             exchanges += slot.ctx.inbound_exchanges.count();
             frame_spills += slot.ctx.spills.count();
         }
-        return .{ .connections = self.live, .exchanges = exchanges, .frame_spills = frame_spills };
+        return .{ .connections = self.live, .peers = self.live - self.clientCount(), .exchanges = exchanges, .frame_spills = frame_spills };
     }
 
     /// A binding with an opaque callback key translates it to a generation-checked

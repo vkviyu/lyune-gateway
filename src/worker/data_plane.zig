@@ -15,7 +15,8 @@ const inflight = @import("inflight.zig");
 const Egress = @import("push_state.zig").Egress;
 const RedirectPorts = @import("placement.zig").RedirectPorts;
 const Snapshot = @import("placement.zig").Snapshot;
-const PeerLinks = @import("peer_link.zig").PeerLinks;
+const peer_link = @import("peer_link.zig");
+const PeerLinks = peer_link.PeerLinks;
 
 pub const DataPlane = struct {
     const Self = @This();
@@ -50,6 +51,7 @@ pub const DataPlane = struct {
         realms: *const foundation.realm.Table,
         redirect_ports: RedirectPorts,
         max_connections: u32,
+        peer_listener_enabled: bool = false,
         max_datagram_frame_size: u16,
     };
 
@@ -65,8 +67,12 @@ pub const DataPlane = struct {
         }, max_nodes);
         errdefer snapshot.deinit(allocator);
 
-        // 会话槽位池与 QUIC 层共用同一个上限，避免出现"picoquic 接了但业务层放不下"。
-        var conn_manager = try ConnectionManager.init(allocator, options.max_connections, coordinator.nodeId(), thread_id);
+        // 未启用集群监听的 Worker 不分配 Peer 槽。入站保留量不超过监听上限及默认链路数。
+        const peer_capacity: u16 = if (options.peer_listener_enabled)
+            @intCast(@min(options.max_connections, peer_link.default_max_links))
+        else
+            0;
+        var conn_manager = try ConnectionManager.init(allocator, options.max_connections, peer_capacity, coordinator.nodeId(), thread_id);
         errdefer conn_manager.deinit();
 
         // 投递回报的编码缓冲与流式会话表在这里一次分配好，之后运行期不再申请。

@@ -287,7 +287,7 @@ pub const Replica = struct {
         if (decoded.connection != self.id or decoded.generation != self.generation or
             decoded.stream > std.math.maxInt(u62)) return TransportError.Closed;
 
-        conn.streamWrite(decoded.stream, data, is_fin) catch {
+        conn.writeBounded(decoded.stream, data, is_fin) catch {
             // picoquic rejects even an empty FIN after STOP. Until Worker polls
             // the event, classify this exact handle without consuming its STOP.
             if (handle) |value| {
@@ -371,7 +371,6 @@ pub const Replica = struct {
     }
 
     fn hookStreamData(ctx: *anyopaque, conn: *QUICConnection, stream_id: u64, data: []const u8, is_fin: bool) void {
-        _ = conn;
         const self: *Replica = @ptrCast(@alignCast(ctx));
 
         // 同一个 UDP 包可能连续派发多个流回调。第一段把连接废弃后，其余回调必须
@@ -379,16 +378,14 @@ pub const Replica = struct {
         if (self.state != .ready) return;
         if (data.len == 0 and !is_fin) return;
 
-        // 丢弃可靠流上的字节会让后续帧的长度与内容错位，属于静默数据损坏，
-        // 而不只是"丢一个包"。接收池放不下时主动废弃这条连接，
-        // 让上层看到明确失败，而不是继续投递残缺字节流。
-        if (!self.enqueueRecv(stream_id, data, is_fin)) {
-            std.log.err(
-                "[DirectTransport] recv pool full for {s}:{}, dropping connection",
-                .{ self.host, self.port },
-            );
-            self.failConnection(TransportError.ReceiveFailed);
-        }
+        if (self.enqueueRecv(stream_id, data, is_fin)) return;
+
+        // 先登记失败，随后立即禁止 picoquic 继续递交该流，避免后续分片被当作新推送。
+        // 此处仍在接收回调内，不递归驱动共享客户端。
+        const handle = Handle.encode(self.id, self.generation, stream_id);
+        if (!self.route.pool.receive.rejectStream(&self.queue, handle)) return self.controlOverflow();
+        self.route.pool.recv_rejected_streams +|= 1;
+        conn.discardStream(stream_id);
     }
 
     fn hookStreamControl(ctx: *anyopaque, conn: *QUICConnection, stream_id: u64, event: quic.c.CallbackEvent) void {
@@ -404,18 +401,18 @@ pub const Replica = struct {
             &self.queue,
             Handle.encode(self.id, self.generation, stream_id),
             kind,
-        )) {
-            std.log.err(
-                "[DirectTransport] recv pool full for {s}:{}, dropping connection",
-                .{ self.host, self.port },
-            );
-            self.failConnection(TransportError.ReceiveFailed);
-            return;
-        }
+        )) return self.controlOverflow();
 
         // 后端用 STOP_SENDING 终止网关→后端这一方向；按 QUIC 约定立即 RESET_STREAM，
         // 同时仍把事件排给 Worker，让对应客户端交换得到明确失败而非等待超时。
         if (event == .stop_sending) conn.closeStream(stream_id);
+    }
+
+    /// 仅当普通槽位和应急通知都不能入队时，才用不依赖队列的连接故障通知兜底。
+    fn controlOverflow(self: *Replica) void {
+        self.route.pool.recv_terminal_overflows +|= 1;
+        std.log.warn("[DirectTransport] terminal event queue full for {s}:{}, dropping connection", .{ self.host, self.port });
+        self.failConnection(TransportError.ReceiveFailed);
     }
 
     fn hookClose(ctx: *anyopaque, conn: *QUICConnection, event: quic.c.CallbackEvent) void {

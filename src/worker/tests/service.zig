@@ -688,3 +688,49 @@ test "rejecting an OPEN without transport FIN stops further input after the repl
     try f.server.sent.quiet();
     try f.expectRoutes(0);
 }
+
+test "credit follows each downstream independently and maintenance can restart idle senders" {
+    const flow = @import("../flow.zig");
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    f.server.sent.blocked = true;
+    const key = try f.open(f.session, 0);
+    try std.testing.expect(f.client.paused);
+    f.client.blocked = true;
+    try f.response(key, &f.client, 0, "one", false);
+    try std.testing.expect(f.server.sent.paused);
+    try std.testing.expectEqual(1, f.worker.inflight.paused.count());
+    try std.testing.expectEqual(2, f.worker.inflight.pauses);
+    const last = f.worker.inflight.lookupRoute(key).?.last_active_at;
+    f.server.sent.blocked = false;
+    flow.resumePaused(&f.worker);
+    try std.testing.expect(!f.client.paused and f.server.sent.paused);
+    f.client.blocked = false;
+    flow.resumePaused(&f.worker);
+    try std.testing.expect(!f.server.sent.paused);
+    try std.testing.expectEqual(0, f.worker.inflight.paused.count());
+    try std.testing.expectEqual(last, f.worker.inflight.lookupRoute(key).?.last_active_at);
+    f.client.blocked = true;
+    try f.response(key, &f.client, 0, "two", false);
+    try std.testing.expectEqual(1, f.worker.inflight.paused.count());
+    responses.failRoute(&f.worker, key, null);
+    try std.testing.expectEqual(0, f.worker.inflight.paused.count());
+    flow.resumePaused(&f.worker);
+}
+
+test "streaming gateway control explicitly fails without applying the first frame or touching siblings" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const route = protocol.frame.RouteId.init(0, @intFromEnum(protocol.frame.ControlType.heartbeat));
+    const open = try encoder.encodeOpen(.gateway, route, .required, .{}, "");
+    f.handler.streamData(f.session, 0, open, true);
+    try f.client.expect(.write, 0, try encoder.encodeControlReply(.gateway_error, "streaming control exchange not supported"), true);
+    try f.server.sent.quiet();
+    try f.expectRoutes(0);
+    _ = try f.open(f.session, 4);
+    try f.expectRoutes(1);
+}

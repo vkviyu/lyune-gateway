@@ -10,6 +10,7 @@ if (( $# > 1 )) || [[ "$mode" != Debug && "$mode" != ReleaseSafe ]]; then
 fi
 
 node validation/check-architecture.mjs
+node --test tools/gateway-health.test.mjs
 # A workspace can hide missing per-module go.sum entries from downstream builds.
 for module in sdk reactor reactor/examples/im-sqlite client-agent; do
     GOWORK=off go -C "validation/$module" list -mod=readonly -deps -test ./... >/dev/null
@@ -78,6 +79,6 @@ zig cc -std=c11 -Wall -Wextra -Werror -Izig-out/include validation/client-sdk-ab
 
 # Each Go test starts its own gateway and loopback peers on ephemeral ports.
 packages=(./sdk/... ./reactor/... ./reactor/examples/im-sqlite/... ./client-agent/...)
-go -C validation vet -tags=integration,game,sdkinterop,natsintegration "${packages[@]}"
+go -C validation vet -tags=integration,game,sdkinterop,natsintegration,resources "${packages[@]}"
 LYUNE_GATEWAY_BIN="$PWD/zig-out/bin/lyune_gateway" go -C validation test \
     -tags=integration -race -count=1 "${packages[@]}"

@@ -125,7 +125,16 @@ pub const Filter = union(enum) {
 /// 两张在途表及其回收逻辑。
 ///
 /// 线程私有：每个 Worker 一份，只由本 Worker 的事件循环线程访问，因此不加锁。
+pub const Paused = struct {
+    request: bool = false,
+    response: bool = false,
+};
+
 pub const Tables = struct {
+    // A subset of live routes. No allocation or scanning for healthy streams.
+    paused: std.array_hash_map.Auto(StreamKey, Paused) = .empty,
+    resume_cursor: usize = 0,
+    pauses: u64 = 0,
     allocator: std.mem.Allocator,
     routes: std.array_hash_map.Auto(StreamKey, Route),
     auths: std.array_hash_map.Auto(StreamKey, PendingAuth),
@@ -175,6 +184,7 @@ pub const Tables = struct {
     pub fn deinit(self: *Tables) void {
         for (self.auths.values()) |*pending| pending.buffer.deinit(self.allocator);
         self.auths.deinit(self.allocator);
+        self.paused.deinit(self.allocator);
         self.routes.deinit(self.allocator);
         self.route_quota.deinit(self.allocator);
         self.auth_quota.deinit(self.allocator);
@@ -205,7 +215,10 @@ pub const Tables = struct {
         // 键复用不是纯理论：句柄只在单个 transport 实例内唯一，而实例在后端重连后
         // 会从头发号。直接覆盖旧条目就等于悄悄丢掉一次归还——那正是"配额被永久蚕食"
         // 的成因，而且症状要几天后才显现。
-        if (entry.found_existing) self.route_quota.release(entry.value_ptr.realm);
+        if (entry.found_existing) {
+            self.route_quota.release(entry.value_ptr.realm);
+            _ = self.paused.swapRemove(key);
+        }
         entry.value_ptr.* = route;
         self.route_quota.acquire(route.realm);
         self.noteExpiry(route.last_active_at);
@@ -359,6 +372,7 @@ pub const Tables = struct {
 
     fn takeRouteAt(self: *Tables, index: usize) Route {
         const route = self.routes.values()[index];
+        if (self.paused.count() > 0) _ = self.paused.swapRemove(self.routes.keys()[index]);
         self.routes.swapRemoveAt(index);
         self.route_quota.release(route.realm);
         return route;

@@ -27,7 +27,9 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
 - SIGHUP 增量热加载（允许新增后端、realm、SNI 别名及路由）和 drain 生命周期。
 
-热加载先发布路由，再发布 SNI。各 Worker 在首次使用新增路由时安装后端，发布成功后仍可能需要等待建连。待处理问题包括端到端主动背压、生产安全配置、指标导出和 Linux 多进程验证。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
+SIGHUP 一次发布路由和 SNI，Worker 分批预装新增路由。可用 [`SIGUSR1` 与本地诊断脚本](docs/operations.md)查看各 Worker 的路由就绪、流控和队列状态。多域部署需要为所有引用的后端提供 CA、客户端证书和私钥，迁移步骤见[双域部署模板](docs/configuration.md#两个-realm-的例子)。
+
+[资源验证](docs/resource_validation.md)覆盖最大帧内存、Raw QUIC 与 Direct 双向慢读、成员表争用和五节点回环收敛。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
 
 ## 架构边界
 

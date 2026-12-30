@@ -16,6 +16,7 @@ const close_internal_error: u16 = 1011;
 pub const vtable: TransportSession.VTable = .{
     .claim_inbound_exchange = transportClaimInboundExchange,
     .write = transportWrite,
+    .congested = congested,
     .send_ephemeral = transportEphemeral,
     .reset_send = transportReset,
     .stop_receive = transportStop,
@@ -25,6 +26,14 @@ pub const vtable: TransportSession.VTable = .{
 
 fn cast(ptr: *anyopaque) *Connection {
     return @ptrCast(@alignCast(ptr));
+}
+
+// A WSS connection shares one output queue. Do not suspend TCP reads:
+// acknowledgements and independent logical streams use the same socket.
+fn congested(ptr: *anyopaque, _: u64, paused: bool) bool {
+    const out = &cast(ptr).output;
+    const divisor: usize = if (paused) 4 else 2;
+    return out.queuedBytes() > out.bytes.len / divisor or out.entry_count > out.entries.len / divisor;
 }
 
 fn transportClaimInboundExchange(ptr: *anyopaque, stream_id: u64) bool {

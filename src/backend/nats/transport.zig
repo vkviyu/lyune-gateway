@@ -30,7 +30,7 @@ pub fn asTransport(self: *Transport) api.BackendTransport {
 
 /// The new broker session and the old route's terminal events advance
 /// independently. Announce readiness only when this route can accept a send.
-fn isReady(self: *const Transport) bool {
+pub fn isReady(self: *const Transport) bool {
     return self.channel.session != null and !self.draining;
 }
 
@@ -64,6 +64,13 @@ pub fn lost(self: *Transport) void {
 
 pub fn maintain(self: *Transport, now_ms: i64) void {
     if (self.pushes.scheduleSweep(now_ms)) self.mark(true);
+}
+
+pub fn congested(self: *Transport, _: api.StreamHandle, paused: bool) bool {
+    const ch = self.channel;
+    const divisor: u32 = if (paused) 4 else 2;
+    return ch.waiting.messages > ch.client.config.max_pending_messages / divisor or
+        ch.waiting.bytes > ch.client.config.max_pending_bytes / divisor or ch.client.congested(paused);
 }
 
 pub fn sendStreamImpl(self: *Transport, stream: ?api.StreamHandle, bytes: []const u8, fin: bool) Error!api.StreamHandle {

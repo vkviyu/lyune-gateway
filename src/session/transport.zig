@@ -36,6 +36,8 @@ pub const TransportSession = struct {
     pub const VTable = struct {
         /// 声明一条新的 client-initiated exchange。原生多流传输可以直接返回 true；
         /// 复用在单连接上的 binding 必须显式拒绝 logical stream id 复用。
+        congested: ?*const fn (*anyopaque, u64, bool) bool = null,
+        update_credit: ?*const fn (*anyopaque, u64, bool) bool = null,
         claim_inbound_exchange: *const fn (*anyopaque, u64) bool,
         write: *const fn (*anyopaque, u64, []const u8, bool) Error!void,
         send_ephemeral: *const fn (*anyopaque, []const u8) Error!void,
@@ -58,6 +60,17 @@ pub const TransportSession = struct {
             .vtable = vtable,
             .callback_key = callback_key,
         };
+    }
+
+    pub fn congested(self: *const TransportSession, id: u64, paused: bool) bool {
+        const check = self.vtable.congested orelse return false;
+        return check(self.ptr, id, paused);
+    }
+
+    /// True only when this binding has withheld further receive credit.
+    pub fn updateCredit(self: *const TransportSession, id: u64, paused: bool) bool {
+        const update = self.vtable.update_credit orelse return false;
+        return update(self.ptr, id, paused);
     }
 
     pub fn kind(self: *const TransportSession) Kind {

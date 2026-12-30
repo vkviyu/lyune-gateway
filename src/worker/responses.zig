@@ -42,7 +42,7 @@ pub fn drain(plane: *DataPlane, transport: backend.BackendTransport, realm: foun
         } else if (plane.inflight.authPtr(key)) |pending| {
             auth.collectAuthResponse(plane, key, pending, event.data, event.is_fin);
         } else if (plane.inflight.lookupRoute(key)) |route| {
-            forwardResponse(plane, key, route, event);
+            forwardResponse(plane, transport, key, route, event);
         } else if (event.peer_initiated) {
             egress.handlePush(plane, transport, realm, event);
         } else {
@@ -51,7 +51,7 @@ pub fn drain(plane: *DataPlane, transport: backend.BackendTransport, realm: foun
     }
 }
 
-fn forwardResponse(plane: *DataPlane, key: inflight.StreamKey, route: inflight.Route, event: Recv) void {
+fn forwardResponse(plane: *DataPlane, transport: backend.BackendTransport, key: inflight.StreamKey, route: inflight.Route, event: Recv) void {
     if (route.response_done) return;
     if (route.responseTarget()) |target| {
         const ctx = plane.conn_manager.getByHandle(target.session) orelse {
@@ -62,7 +62,12 @@ fn forwardResponse(plane: *DataPlane, key: inflight.StreamKey, route: inflight.R
             foundation.err.reportError(.session, "Failed to write backend response to client", err);
             return failRoute(plane, key, null);
         };
-        if (event.is_fin) ctx.noteResponseClosed(target.stream_id);
+        if (event.is_fin) {
+            ctx.noteResponseClosed(target.stream_id);
+        } else @import("flow.zig").forwarded(&plane.inflight, key, &ctx.transport, target.stream_id, transport, .response);
+    } else if (!event.is_fin) {
+        // STOP on the client half still requires draining the backend response.
+        _ = transport.updateCredit(key.stream, false);
     }
 
     // The request may still be uploading after a complete business response.

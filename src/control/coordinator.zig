@@ -126,6 +126,8 @@ pub const Coordinator = struct {
     node_state: std.atomic.Value(NodeState) = .init(.configured),
     /// 下标即 worker_id 的状态数组。
     worker_states: []std.atomic.Value(WorkerState),
+    /// Each Worker compares the generation with its own last completed sample.
+    metric_requests: std.atomic.Value(u64) = .init(0),
     /// 是否已请求停机。由信号处理器置位，Worker 在自己线程内观察后进入 drain。
     ///
     /// 信号处理器不能做加锁、分配或阻塞操作，因此这里只翻转一个原子标志，
@@ -300,6 +302,18 @@ pub const Coordinator = struct {
     }
 
     /// 是否已请求停机。Worker 在周期回调中观察它并推进 drain 流程。
+    pub fn requestMetrics(self: *Coordinator) void {
+        _ = self.metric_requests.fetchAdd(1, .monotonic);
+    }
+
+    pub fn metricRequest(self: *const Coordinator) u64 {
+        return self.metric_requests.load(.monotonic);
+    }
+
+    pub fn sampleMembership(self: *Coordinator) void {
+        if (self.membership_runner) |*runner| runner.sample_requested.store(true, .release);
+    }
+
     pub fn shutdownRequested(self: *const Coordinator) bool {
         return self.shutdown_requested.load(.acquire);
     }

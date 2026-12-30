@@ -111,10 +111,16 @@ pub const DirectTransport = struct {
 
         const callback = on_ready orelse return;
         if (self.conns.items.len == 0) return callback.complete(last_error);
-        for (self.conns.items) |conn| {
-            if (conn.isReady()) return callback.complete(null);
-        }
+        if (self.isReady()) return callback.complete(null);
         self.context.readiness.wait(callback);
+    }
+
+    pub fn isReady(self: *const Self) bool {
+        if (self.context.closed) return false;
+        for (self.conns.items) |conn| {
+            if (conn.isReady()) return true;
+        }
+        return false;
     }
 
     /// 在后端流上发送数据，返回跨连接唯一的 stream 句柄。
@@ -210,6 +216,24 @@ pub const DirectTransport = struct {
     /// 最近一次 receive 错误的精确故障域。句柄高 32 位是连接 id + generation。
     pub fn failureSelectorImpl(self: *const Self) backend_mod.StreamSelector {
         return Handle.selector(self.last_failure_conn);
+    }
+
+    fn flowConnection(self: *Self, id: Handle) ?quic.connection.Connection {
+        const target = self.connById(id.connection) orelse return null;
+        if (target.generation != id.generation) return null;
+        return .fromRaw(target.cnx orelse return null);
+    }
+
+    pub fn congested(self: *Self, handle: StreamHandle, paused: bool) bool {
+        const id = Handle.decode(handle);
+        const conn = self.flowConnection(id) orelse return false;
+        return conn.congested(id.stream, paused);
+    }
+
+    pub fn updateCredit(self: *Self, handle: StreamHandle, paused: bool) bool {
+        const id = Handle.decode(handle);
+        const conn = self.flowConnection(id) orelse return false;
+        return conn.updateCredit(id.stream, paused);
     }
 
     /// 一个应用请求达到 Gateway deadline 后，只取消它自己的 QUIC 流。

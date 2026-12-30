@@ -64,7 +64,7 @@
 
 `endpoints` 是同一 NATS 系统的代理地址。网关依次尝试地址，遍历一轮失败后等待再试。服务副本由队列组选择。地址填写主机名、裸 IPv4 或裸 IPv6，端口单列。禁止嵌入协议、用户名或密码。`alpn` 和 `congestion_control` 专用于 Direct。网关的证书与凭据文件路径相对网关配置文件解析。
 
-默认启用 TLS，校验 CA 和主机名，必须指定 `tls.root_certificate_file`。双向 TLS 要求成对配置证书和私钥。使用 NATS 用户 JWT 和 seed 时可同时指定 `credentials_file`，无需此认证方式就省略它。明文开发环境显式使用 `"tls": {"enabled": false}`。NATS 拒绝 `verify_certificate: false`。开发机上的明文代理只绑定回环地址，其他进程仍可访问它。
+默认启用 TLS，校验 CA 和主机名，必须指定 `tls.root_certificate_file`。双向 TLS 要求成对配置证书和私钥。使用 NATS 用户 JWT 和 seed 时可同时指定 `credentials_file`，无需此认证方式就省略它。多个 realm 使用同一网关时，所有被引用的后端必须开启 TLS、验证证书并配置 CA 与配对的客户端证书和私钥。用户凭据可同时使用。单域明文开发环境显式使用 `"tls": {"enabled": false}`。NATS 拒绝 `verify_certificate: false`。开发机上的明文代理只绑定回环地址，其他进程仍可访问它。
 
 | 字段 | 默认值 | 作用范围 |
 |---|---:|---|

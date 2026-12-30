@@ -1,0 +1,110 @@
+{
+  "runtime": {
+    "workers": 2,
+    "node_id": 1
+  },
+  "listeners": {
+    "tls": {
+      "certificate_file": "/etc/lyune/tls/gateway-chain.pem",
+      "private_key_file": "/etc/lyune/tls/gateway.key"
+    },
+    "quic": {
+      "host": "0.0.0.0",
+      "port": 8443
+    },
+    "wss": {
+      "host": "0.0.0.0",
+      "port": 8444,
+      "allowed_origins": [
+        "https://a.example.com",
+        "https://b.example.com"
+      ]
+    }
+  },
+  "backends": {
+    "alpha": {
+      "transport": "quic",
+      "endpoints": [
+        {
+          "host": "alpha.internal.example.com",
+          "port": 9443
+        }
+      ],
+      "tls": {
+        "verify_certificate": true,
+        "root_certificate_file": "/etc/lyune/alpha/ca.pem",
+        "client_certificate_file": "/etc/lyune/alpha/client.pem",
+        "client_private_key_file": "/etc/lyune/alpha/client.key"
+      }
+    },
+    "beta": {
+      "transport": "quic",
+      "endpoints": [
+        {
+          "host": "beta.internal.example.com",
+          "port": 9444
+        }
+      ],
+      "tls": {
+        "verify_certificate": true,
+        "root_certificate_file": "/etc/lyune/beta/ca.pem",
+        "client_certificate_file": "/etc/lyune/beta/client.pem",
+        "client_private_key_file": "/etc/lyune/beta/client.key"
+      }
+    }
+  },
+  "realms": [
+    {
+      "id": 7,
+      "server_names": [
+        "a.example.com"
+      ],
+      "auth": "required",
+      "routes": [
+        {
+          "group": 1,
+          "route_key": 1,
+          "backend": "alpha",
+          "handles": [
+            "auth"
+          ]
+        },
+        {
+          "group": 1,
+          "route_key": 2,
+          "backend": "alpha"
+        },
+        {
+          "group": 1,
+          "route_key": 3,
+          "backend": "alpha",
+          "handles": [
+            "lifecycle"
+          ]
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "server_names": [
+        "b.example.com"
+      ],
+      "auth": "required",
+      "routes": [
+        {
+          "group": 9,
+          "route_key": 17,
+          "backend": "beta",
+          "handles": [
+            "auth"
+          ]
+        },
+        {
+          "group": 1,
+          "route_key": 2,
+          "backend": "beta"
+        }
+      ]
+    }
+  ]
+}

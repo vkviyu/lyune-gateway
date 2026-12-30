@@ -54,27 +54,28 @@ const WorkerStartContext = struct {
 /// 供信号处理器访问的活跃 Coordinator。
 ///
 /// 信号处理器只能触碰进程级状态、不能加锁或分配，因此这里用一个原子指针
-/// 把 Coordinator 暴露给它，处理器本身只调用 requestShutdown（仅翻转一个
-/// 原子标志）。真正的停机序列由各 Worker 在自己线程内推进。
+/// 把 Coordinator 暴露给它，处理器本身只修改原子标志。真正的停机序列由各 Worker 在自己线程内推进。
 var active_coordinator: std.atomic.Value(?*control.Coordinator) = .init(null);
 
-fn handleShutdownSignal(_: std.c.SIG) callconv(.c) void {
-    if (active_coordinator.load(.acquire)) |coordinator| coordinator.requestShutdown();
+fn handleProcessSignal(sig: std.c.SIG) callconv(.c) void {
+    const coordinator = active_coordinator.load(.acquire) orelse return;
+    if (sig == .USR1) coordinator.requestMetrics() else coordinator.requestShutdown();
 }
 
-/// 安装 SIGTERM/SIGINT 处理器，使进程可以被优雅停机。
+/// SIGTERM/SIGINT 请求停机，SIGUSR1 只请求线程本地快照。
 ///
 /// 没有它，Worker 的事件循环只能靠异常退出，drain 与 left 广播在生产路径上
 /// 永远不会被触发。
-fn installShutdownHandlers() void {
+fn installSignalHandlers() void {
     if (builtin.os.tag == .windows) return;
     const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = handleShutdownSignal },
+        .handler = .{ .handler = handleProcessSignal },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
     std.posix.sigaction(std.posix.SIG.TERM, &action, null);
     std.posix.sigaction(std.posix.SIG.INT, &action, null);
+    std.posix.sigaction(std.posix.SIG.USR1, &action, null);
 }
 
 /// 装配并运行网关：创建控制面，按线程数选择单/多 Worker 模式。
@@ -95,7 +96,7 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
     // coordinator 的生命周期覆盖整个进程运行期，因此可以安全地暴露给信号处理器。
     active_coordinator.store(&coordinator, .release);
     defer active_coordinator.store(null, .release);
-    installShutdownHandlers();
+    installSignalHandlers();
 
     // 配置热加载：只接受新增，形态与理由见 app/reload.zig。
     // 两个 defer 的 LIFO 顺序是有约束的——必须先停掉信号线程（它是两张表唯一的写者），

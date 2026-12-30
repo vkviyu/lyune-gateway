@@ -219,3 +219,18 @@
 | AUDIT-031 | 稀疏连接池占用扫描时间，或慢维护周期导致续租不及时 | [维护调度](../src/worker/maintenance.zig) 对空槽也计费，按容量和定时器间隔计算准入与续租的扫描预算。迁移每轮仍限制 16 个槽位。 |
 | AUDIT-032 | 多 Worker 停机重复请求离开，发送失败时本地仍接纳新连接 | [SWIM Runner](../src/control/membership/runner.zig) 共享一次命令和截止时间。[Coordinator](../src/control/coordinator.zig) 在完成、失败或超时后切换到排空状态。 |
 | AUDIT-033 | 原生客户端流数已满时新推送影响其他请求，或 WSS 取消时只写出了半组控制消息 | [客户端测试](../src/client/tests.zig) 覆盖流容量、迟到 DATA、队列余量 0 到 2 和第二次分配失败。[C 宿主](../validation/client-sdk-abi.c) 复验队列腾出空间后可重试取消。 |
+
+### 2026-12-30 资源边界与运行维护
+
+以下项目接续 `c58165d`。量化数据见[压力验证](resource_validation.md)，功能回归见[本轮验证](validation.md#资源与运维回归)。
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-034 | 交换一端持续写入，另一端停止读取 | [逐流额度](../src/worker/flow.zig)区分上行和下行。暂停记录随交换删除。[慢读测试](../validation/client-agent/service_backpressure_test.go)检验兄弟流和恢复后的内容。 |
+| AUDIT-035 | Direct 接收队列超限，整条连接的请求被连带终止 | [接收池](../src/backend/receive.zig)按句柄丢弃残片并保留故障通知。[真实 QUIC 用例](../src/backend/integration_test.zig)验证同副本兄弟流继续工作，以及未发队列的字节与条数边界。 |
+| AUDIT-036 | Peer 与客户端争用会话配额，首次投递遇到冷链路 | [独立槽位](../src/worker/connection.zig)与[预热测试](../src/worker/tests/peer.zig)覆盖容量隔离、冷拨号、预热、控制权限和流额度。 |
+| AUDIT-037 | 多个 realm 引用未配置客户端身份的后端 | [配置校验](../src/foundation/config.zig)和[实际 SIGHUP](../validation/multi-realm-auth.mjs)验证拒绝错误增量、保留旧连接，再追加合法域。[混合后端](../validation/sdk/backend/nats/loopback_test.go)要求服务端校验客户端证书。 |
+| AUDIT-038 | 旧版本分别发布两张目录，第一次请求才开始创建传输 | [一次发布](../src/foundation/realm.zig)与[路由预装](../src/backend/router.zig)覆盖容量、安装失败重试及现有流绑定。 |
+| AUDIT-039 | 多个 SWIM 邻居共享一个有限去重窗口 | [成员回归](../src/control/membership/swim_test.zig)覆盖邻居隔离、同序异包、重启重入和分配失败。去重历史只在本进程内有效。 |
+| AUDIT-040 | 排空时成员视图仍含自己，客户端缺少备用地址 | [排空测试](../src/worker/tests/peer.zig)验证单机跳过、排除自己、只提示一次、保留原会话。 |
+| AUDIT-041 | 周期日志难以判定全部 Worker 和新增路由是否已经就绪 | `SIGUSR1` 触发各所有者线程独立采样。[诊断测试](../tools/gateway-health.test.mjs)覆盖过期、缺失和进程切换等情况。 |

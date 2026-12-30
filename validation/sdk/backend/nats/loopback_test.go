@@ -179,10 +179,11 @@ func serve(t *testing.T, cfg natsbackend.Config, handler backend.Handler) <-chan
 func direct(t *testing.T, p int) {
 	pair, err := tls.LoadX509KeyPair(cert("leaf.pem"), cert("leaf.key"))
 	check(t, err)
+	cfg := &tls.Config{Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: testRoots(t)}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- backend.Serve(ctx, backend.Config{Addr: address(p), TLS: &tls.Config{Certificates: []tls.Certificate{pair}}},
+		done <- backend.Serve(ctx, backend.Config{Addr: address(p), TLS: cfg},
 			func(_ context.Context, x *backend.Exchange) error {
 				return x.Respond(append([]byte("direct:"), x.Open.Body...), true)
 			})
@@ -273,7 +274,7 @@ func (f *relayFixture) writeConfig(t *testing.T, hot bool) {
 			"tls":  object{"certificate_file": cert("leaf.pem"), "private_key_file": cert("leaf.key")},
 			"quic": object{"host": "127.0.0.1", "port": f.gateway, "idle_timeout_ms": 60000, "max_datagram_frame_size": 1200}},
 		"backends": object{
-			"direct": object{"transport": "quic", "endpoints": []object{{"host": "127.0.0.1", "port": f.direct}}, "tls": object{"verify_certificate": false}},
+			"direct": object{"transport": "quic", "endpoints": []object{{"host": "localhost", "port": f.direct}}, "tls": object{"root_certificate_file": cert("ca.pem"), "client_certificate_file": cert("leaf.pem"), "client_private_key_file": cert("leaf.key")}},
 			"broker": object{"transport": "nats", "endpoints": []object{{"host": "127.0.0.1", "port": f.wrongHost}, {"host": "127.0.0.1", "port": f.relay}},
 				"tls":  object{"root_certificate_file": cert("ca.pem"), "client_certificate_file": cert("leaf.pem"), "client_private_key_file": cert("leaf.key")},
 				"nats": natsConfig}},
@@ -284,7 +285,7 @@ func (f *relayFixture) writeConfig(t *testing.T, hot bool) {
 	check(t, os.WriteFile(f.path, data, 0600))
 }
 
-func dial(t *testing.T, p int, sni string) *client.Client {
+func testRoots(t *testing.T) *x509.CertPool {
 	t.Helper()
 	ca, err := os.ReadFile(cert("ca.pem"))
 	check(t, err)
@@ -292,7 +293,12 @@ func dial(t *testing.T, p int, sni string) *client.Client {
 	if !pool.AppendCertsFromPEM(ca) {
 		t.Fatal("invalid CA")
 	}
-	c, err := client.Dial(t.Context(), client.DialConfig{Address: address(p), ServerName: sni, RootCAs: pool, Timeout: 3 * time.Second}, client.Options{})
+	return pool
+}
+
+func dial(t *testing.T, p int, sni string) *client.Client {
+	t.Helper()
+	c, err := client.Dial(t.Context(), client.DialConfig{Address: address(p), ServerName: sni, RootCAs: testRoots(t), Timeout: 3 * time.Second}, client.Options{})
 	check(t, err)
 	t.Cleanup(func() { c.Close("done") })
 	return c

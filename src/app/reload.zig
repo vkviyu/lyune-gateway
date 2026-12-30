@@ -126,7 +126,7 @@ fn waitLoop(reloader: *Reloader) void {
 
 const test_prefix =
     \\{"listeners":{"quic":{},"tls":{"certificate_file":"c","private_key_file":"k"}},
-    \\"backends":{"r":{"transport":"quic","endpoints":[{"host":"localhost","port":9}],"tls":{"verify_certificate":false}}},
+    \\"backends":{"r":{"transport":"quic","endpoints":[{"host":"localhost","port":9}],"tls":{"verify_certificate":true,"root_certificate_file":"ca","client_certificate_file":"c","client_private_key_file":"k"}}},
     \\"realms":[
 ;
 const first_realm =
@@ -255,7 +255,7 @@ test "reload rejects changes to routing, backend TLS, or static listener paramet
     defer base.deinit();
     inline for (.{
         .{ "\"backend\":\"r\"", "\"backend\":\"changed\"", error.RouteChanged },
-        .{ "\"verify_certificate\":false", "\"verify_certificate\":true", error.BackendChanged },
+        .{ "\"verify_certificate\":true", "\"verify_certificate\":false", error.BackendChanged },
         .{ "\"quic\":{}", "\"quic\":{\"port\":8445}", error.RestartRequired },
         .{ "\"required\"", "\"optional\"", error.RealmChanged },
     }) |example| {

@@ -63,6 +63,7 @@ pub const GatewayWorker = struct {
     drain_timeout_us: u64,
     /// 上次输出线程本地资源快照的单调时钟；0 表示启动后尚未输出。
     last_metrics_at_us: u64 = 0,
+    last_metric_request: u64 = 0,
 
     pub const Options = struct {
         config: quic.Config,
@@ -162,6 +163,7 @@ pub const GatewayWorker = struct {
                 .coordinator = coordinator,
                 .worker_id = thread_id,
                 .realms = options.realms,
+                .peer_listener_enabled = peer_listener != null,
                 .redirect_ports = .{ .raw_quic = config.bind_port, .wss = options.wss_port },
                 .max_connections = config.max_connections,
                 .max_datagram_frame_size = config.max_datagram_frame_size,
@@ -238,6 +240,7 @@ pub const GatewayWorker = struct {
             if (self.maintenance_due) {
                 self.maintenance_due = false;
                 _ = responses.expire(&self.plane, self.plane.nowUs());
+                @import("flow.zig").resumePaused(&self.plane);
             }
             // Also covers peer deliveries, cross-worker handoffs and rehome.
             self.server_driver.flushApplicationWrites();
@@ -280,7 +283,7 @@ pub const GatewayWorker = struct {
             return;
         }
 
-        const remaining = self.plane.conn_manager.count();
+        const remaining = self.plane.conn_manager.clientCount();
         if (remaining > 0 and quic.c.currentTime() < self.drain_deadline_us) return;
 
         std.log.info("[SHUTDOWN] worker {} stopping with {} connection(s) left", .{ self.plane.worker_id, remaining });
@@ -332,7 +335,11 @@ pub const GatewayWorker = struct {
     /// 每分钟一条稳定、低基数的资源快照，供 soak 与现场诊断判断状态是否在请求结束后
     /// 回到基线。交接队列按接收 Worker 计数，只有采样时才读取快照。
     fn logMetrics(self: *Self, now: u64) void {
-        if (self.last_metrics_at_us != 0 and now -| self.last_metrics_at_us < metrics_interval_us) return;
+        const coordinator = self.plane.coordinator;
+        const request = coordinator.metricRequest();
+        if (request == self.last_metric_request and self.last_metrics_at_us != 0 and now -| self.last_metrics_at_us < metrics_interval_us) return;
+        if (request != self.last_metric_request and self.plane.worker_id == 0) coordinator.sampleMembership();
+        self.last_metric_request = request;
         self.last_metrics_at_us = now;
 
         const clients = self.plane.conn_manager.stats();
@@ -349,7 +356,7 @@ pub const GatewayWorker = struct {
                 " packets_enqueued={} packets_dropped={} messages_enqueued={} messages_dropped={}",
             .{
                 self.plane.worker_id,
-                clients.connections,
+                self.plane.conn_manager.clientCount(),
                 clients.exchanges,
                 clients.frame_spills,
                 self.plane.inflight.routeCount(),
@@ -372,9 +379,16 @@ pub const GatewayWorker = struct {
             },
         );
         if (self.peer_links) |*links| std.log.info(
-            "[PEER_METRICS] worker={} sent={} refused={}",
-            .{ self.plane.worker_id, links.sent, links.refused },
+            "[PEER_METRICS] worker={} sent={} refused={} inbound={} ready={} prewarm_attempts={}",
+            .{ self.plane.worker_id, links.sent, links.refused, clients.peers, links.readyCount(), links.prewarm_attempts },
         );
+        const routes = self.plane.backends.routeStats();
+        const ready = coordinator.acceptsNewConnections() and !coordinator.shutdownRequested() and routes.ready == routes.published;
+        std.log.info("[HEALTH] node={} worker={} workers={} request={} state={s} ready={} routes={} installed={} ready_routes={} install_failures={} paused_routes={} flow_pauses={} recv_control={} rejected_streams={} terminal_overflows={} timestamp={} sample={} pid={}", .{
+            coordinator.nodeId(),         self.plane.worker_id,             coordinator.workerCount(),          request,                            @tagName(coordinator.state()),      ready,
+            routes.published,             routes.installed,                 routes.ready,                       routes.install_failures,            self.plane.inflight.paused.count(), self.plane.inflight.pauses,
+            pool_stats.recv_control_used, pool_stats.recv_rejected_streams, pool_stats.recv_terminal_overflows, foundation.time.timestampSeconds(), now,                                std.c.getpid(),
+        });
         const relay = self.plane.backends.relayStats();
         if (relay.links > 0) std.log.info(
             "[NATS_METRICS] worker={} ready={}/{} streams={} waiting={} incoming={} outgoing={} rejected={} no_responders={} reconnects={}",

@@ -4,6 +4,8 @@
 >
 > 当前状态：Raw QUIC 与 WSS 的 Mac 自动化 M0–M18 均已通过。用户已在真实浏览器确认共享历史，以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；多传输双向实时互通的人工证据已经关闭，完整 UI 操作/负例清单仍单独跟踪。继续在 Mac 上进行源码审计和回归。尚未进入远程 Linux 阶段，也未创建 release。
 
+2026-12-30 的[资源与运维回归](#资源与运维回归)覆盖双向背压、接收过载、多域配置、排空与诊断。详细负载和测量数据见[资源验证记录](resource_validation.md)。
+
 2026-12-30 的[交换与推送回归](#交换与推送回归)记录了在途表、连接代次、节点控制和原生客户端的验证范围。
 
 2026-12-21 增补 [Core NATS 后端回归](#core-nats-后端回归)，覆盖混合路由、双向 TLS、两副本流亲和、断线恢复与真实 IM。
@@ -925,3 +927,37 @@ go -C validation/sdk test -race -count=10 -run '^Test(Retry.*|CancelConcurrentHa
 | NATS | 2 | 2.195 / 4.662 | 1.351 / 2.933 |
 
 NATS 单 Worker 首轮的 WSS → Raw 中位数接近门槛，Raw → WSS 的 p99 也偏高。其他回归结束后，单独使用临时数据库运行 `./run-im-demo.sh --workers 1 --no-open --nats`，在该实例上连续执行三次 `node validation/wss-mixed-im.mjs --latency`。三轮全部通过。Raw → WSS 中位数为 1.377–1.635 ms，p99 为 3.544–4.601 ms。WSS → Raw 中位数为 0.897–1.069 ms，p99 为 2.139–8.110 ms。首次波动未在复测中重现，现有数据不能确定原因，也不能用来推断跨主机表现。
+
+## 资源与运维回归
+
+2026-12-30，Apple Silicon Mac，基线 `c58165d`。本轮保持 `lyune/2`、`lyune.v2` 和 C ABI v1。以下测试使用本机临时服务和数据库。改动及用例索引见[审计记录](code_audit.md#2026-12-30-资源边界与运行维护)。
+
+- `./validation/run-core-tests.sh Debug` 和 `./validation/run-core-tests.sh ReleaseSafe` 均通过 442/442 项。覆盖临时 Go Reactor、Peer 双向 TLS、同连接过载隔离与发送队列硬上限、流式控制拒绝、排空提示、C ABI、Go vet 和竞态检测。架构检查覆盖 152 个 Zig 文件与 8 个 Go 包边界。仅执行 `zig build test` 时仍会跳过两项需要外部夹具的测试。
+- 一次开发中的并行构建出现 NATS 测试进程异常退出（非法指令），原因未定位。完成合并后除两种核心回归外，另连续执行 5 轮 `zig build test --summary all`，每轮 440 项通过、2 项依赖外部环境而跳过，未再出现该异常。
+- `./validation/run-game-regression.sh` 单独运行通过。20 人房间同帧与错开发送各投递 228,000 份，无丢失、重复或乱序。同帧无超期，错开有 1,631 份超期（0.715%），低于 1% 的验收线。
+- [资源验证](resource_validation.md)列出最大帧、慢读背压、成员表读写竞争、真实 UDP 加入和故障收敛的负载参数与结果。所有慢读测试都检查同一连接上的其他流能否继续服务。
+- `./validation/run-nats-regression.sh` 通过普通与凭据回归。混合拓扑中的 Direct 服务明确要求并验证网关客户端证书。NATS 使用本机双向 TLS 代理。
+- `./validation/run-client-sdk-im.sh` 与 `./validation/run-client-sdk-im.sh --nats` 均通过。Direct 额外在真实 SIGHUP 测试中先追加缺少客户端证书的后端，验证整批失败且原会话可用，再提交完整配置并验证新域的认证和数据隔离。
+- `node --test tools/gateway-health.test.mjs` 通过 6 组检查。另启动一个双 Worker、无后端路由的网关，验证即时快照、JSON、Prometheus 输出和停机后的非就绪状态。脚本要求的时间范围和采样边界见[运维说明](operations.md)。
+- `./validation/run-im-regression.sh --full` 与 `./validation/run-im-regression.sh --nats --full` 分别通过。两次均设置 `ELECTRON_BIN`。单 Worker 覆盖容量、14 类网络负例、重连补偿、1,200 条慢消费者消息和 120 秒长流，双 Worker 覆盖两窗口、在线状态、混合负载和进程故障恢复。每个方向各发送 100 条消息，以下耗时单位为毫秒。
+
+| 后端 | Worker 数 | Raw → WSS 中位数 / p99 | WSS → Raw 中位数 / p99 |
+| --- | ---: | ---: | ---: |
+| Direct | 1 | 1.706 / 7.157 | 1.289 / 3.571 |
+| Direct | 2 | 1.616 / 5.292 | 1.110 / 3.697 |
+| NATS | 1 | 3.034 / 15.419 | 0.974 / 1.706 |
+| NATS | 2 | 1.189 / 4.449 | 0.968 / 1.384 |
+
+### 双窗口验收清单
+
+[Electron 验收脚本](../validation/web-client-im.cjs)在两个真实 Chromium 渲染进程中操作 React 页面。下表记录本轮自动化结果。上轮人工确认的范围仍为共享历史和双向实时消息。
+
+| 操作 | 判定 | Direct | NATS |
+| --- | --- | --- | --- |
+| 用不同账号分别在 WSS 和 Raw QUIC 窗口注册 | 两端进入已登录状态 | 通过 | 通过 |
+| WSS 建群，Raw 以邀请码入群 | 两端显示相同邀请码 | 通过 | 通过 |
+| 两个窗口各发送一条消息 | 对侧在线收到对应消息 | 通过 | 通过 |
+| 刷新 Raw 窗口并重新进入群聊 | 恢复身份和对侧历史消息 | 通过 | 通过 |
+| WSS 登出并使用错误密码登录 | 明确提示认证失败 | 通过 | 通过 |
+| 使用正确密码登录，重新进入群聊 | 能读到离线前的历史 | 通过 | 通过 |
+| Raw 再次发送消息，随后两端退出 | WSS 恢复实时推送，两个窗口回到登录页 | 通过 | 通过 |

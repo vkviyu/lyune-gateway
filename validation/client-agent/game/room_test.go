@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/vkviyu/lyune-gateway/validation/client-agent/internal/gatewaytest"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/backend"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/client"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
@@ -38,10 +39,12 @@ type member struct {
 
 type roomConfig struct {
 	players, workers, maintenanceMS int
-	wssPort                         int // optional SDK interop listener
+	wssPort                         int                               // optional SDK interop listener
+	serveConn                       func(context.Context, *quic.Conn) // optional backend with explicit FIN control
 }
 
 type lobby struct {
+	gateway gatewaytest.Probe
 	dial    client.DialConfig
 	members chan member
 	offline chan protocol.SessionLifecycle
@@ -147,13 +150,17 @@ func startLobby(t *testing.T, cfg roomConfig) *lobby {
 	if cfg.wssPort != 0 {
 		l.echoes = make(chan string, 2)
 	}
+	serve := cfg.serveConn
+	if serve == nil {
+		serve = l.serve
+	}
 	servers.Go(func() {
 		for {
 			conn, err := listener.Accept(ctx)
 			if err != nil {
 				return
 			}
-			servers.Go(func() { l.serve(ctx, conn) })
+			servers.Go(func() { serve(ctx, conn) })
 		}
 	})
 	config := fmt.Sprintf(`{
@@ -176,6 +183,7 @@ func startLobby(t *testing.T, cfg roomConfig) *lobby {
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, log, log
 	check(t, udp.Close())
 	check(t, cmd.Start())
+	l.gateway = gatewaytest.Probe{Process: cmd.Process, Log: log.Name()}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait(); close(done) }()
 	t.Cleanup(func() {

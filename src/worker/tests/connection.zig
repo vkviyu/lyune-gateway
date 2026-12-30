@@ -16,7 +16,7 @@ const test_node: u16 = 1;
 const test_worker: u8 = 0;
 
 fn testManager(capacity: usize) !ConnectionManager {
-    return ConnectionManager.init(std.testing.allocator, capacity, test_node, test_worker);
+    return ConnectionManager.init(std.testing.allocator, capacity, 0, test_node, test_worker);
 }
 
 fn testTransport(key: usize) TransportSession {
@@ -58,8 +58,64 @@ test "connection pool reuses slots and refuses overflow" {
     try std.testing.expect(handleOf(&manager, &third).eql(findSession(&manager, &third).?.session_handle));
 }
 
-test "maintenance batches charge holes and peers and keep independent cursors" {
-    var manager = try testManager(5);
+test "peer admission and slot reuse are independent of client and realm capacity" {
+    const t = std.testing;
+    var manager = try ConnectionManager.init(t.allocator, 1, 1, test_node, test_worker);
+    defer manager.deinit();
+
+    const first = try manager.addSession(testTransport(0x1000), test_realm);
+    const client = first.session_handle;
+    try t.expectError(error.TooManyConnections, manager.addSession(testTransport(0x2000), 7));
+    try t.expectError(error.InvalidCallbackKey, manager.addPeerNode(testTransport(0x1000)));
+    const peer = (try manager.addPeerNode(testTransport(0x2000))).session_handle;
+    try t.expect(manager.getByHandle(peer).?.peer_node);
+    try t.expectEqual(2, manager.count());
+    try t.expectEqual(1, manager.clientCount());
+    try t.expectEqual(1, manager.stats().peers);
+    try t.expectEqual(1, manager.conn_quota.count(test_realm));
+    try t.expect(manager.tokenFor(peer) == null);
+    var token = manager.tokenFor(client).?;
+    token.slot = @intCast(peer.slot);
+    try t.expect(manager.byToken(token) == null);
+    manager.bindDest(peer, 11);
+    try manager.joinGroup(peer, 12);
+    try t.expectEqual(0, manager.destConnections(test_realm, 11).count());
+    try t.expectEqual(0, manager.groupConnections(test_realm, 12).count());
+
+    manager.removeSession(client);
+    try t.expectEqual(0, manager.conn_quota.active_realms);
+    try t.expectEqual(0, manager.clientCount());
+    try t.expectError(error.TooManyConnections, manager.addPeerNode(testTransport(0x3000)));
+    try t.expectError(error.InvalidCallbackKey, manager.addSession(testTransport(0x2000), 7));
+    const next = (try manager.addSession(testTransport(0x3000), 7)).session_handle;
+    try t.expectEqual(client.slot, next.slot);
+    manager.removeSession(peer);
+    try t.expectEqual(1, manager.conn_quota.count(7));
+    const replacement = (try manager.addPeerNode(testTransport(0x4000))).session_handle;
+    try t.expectEqual(peer.slot, replacement.slot);
+    manager.removeSession(peer);
+    try t.expect(manager.getByHandle(replacement) != null);
+    try t.expect(manager.handleForCallback(0x2000) == null);
+    manager.removeSession(replacement);
+    manager.removeSession(next);
+    try t.expectEqual(0, manager.count());
+    try t.expectEqual(0, manager.conn_quota.total);
+}
+
+test "peer slots are optional and do not reduce the u24 client token range" {
+    const t = std.testing;
+    var manager = try testManager(1);
+    defer manager.deinit();
+    try t.expectError(error.TooManyConnections, manager.addPeerNode(testTransport(0x1000)));
+    try t.expectEqual(1, manager.slots.len);
+    const limit = foundation.config.max_session_slots;
+    // The legal maximum reaches allocation. No giant array is needed to verify the boundary.
+    try t.expectError(error.OutOfMemory, ConnectionManager.init(t.failing_allocator, limit, 64, test_node, test_worker));
+    try t.expectError(error.TooManyConnections, ConnectionManager.init(t.failing_allocator, limit + 1, 64, test_node, test_worker));
+}
+
+test "maintenance batches charge client holes, skip the peer pool and keep independent cursors" {
+    var manager = try ConnectionManager.init(std.testing.allocator, 5, 1, test_node, test_worker);
     defer manager.deinit();
     const first = try manager.addSession(testTransport(0x1000), test_realm);
     const hole = try manager.addSession(testTransport(0x2000), test_realm);

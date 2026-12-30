@@ -62,7 +62,8 @@ pub const RecvKind = enum {
     data,
     stream_reset,
     stop_sending,
-    /// Request failed before any response bytes were delivered (e.g. no responder).
+    /// No responder or local receive overload. If the response already started,
+    /// Worker resets it instead of appending another OPEN.
     unavailable,
 };
 
@@ -104,6 +105,9 @@ pub const BackendTransport = struct {
 
     const VTable = struct {
         resolve: *const fn (*anyopaque, ?ResolveCallback) void,
+        isReady: *const fn (*anyopaque) bool,
+        congested: *const fn (*anyopaque, StreamHandle, bool) bool,
+        updateCredit: *const fn (*anyopaque, StreamHandle, bool) bool,
         sendStream: *const fn (*anyopaque, ?StreamHandle, []const u8, bool) TransportError!StreamHandle,
         receive: *const fn (*anyopaque) TransportError!?TransportRecv,
         releaseRecv: *const fn (*anyopaque, TransportRecv) void,
@@ -117,8 +121,21 @@ pub const BackendTransport = struct {
         self.vtable.resolve(self.ptr, callback);
     }
 
+    /// 只读取所属 Worker 上的当前连接状态。不会拨号或消费一次性 resolve 回调。
+    pub fn isReady(self: BackendTransport) bool {
+        return self.vtable.isReady(self.ptr);
+    }
+
     pub fn send(self: BackendTransport, data: []const u8) TransportError!StreamHandle {
         return self.sendStream(null, data, true);
+    }
+
+    pub fn congested(self: BackendTransport, handle: StreamHandle, paused: bool) bool {
+        return self.vtable.congested(self.ptr, handle, paused);
+    }
+
+    pub fn updateCredit(self: BackendTransport, handle: StreamHandle, paused: bool) bool {
+        return self.vtable.updateCredit(self.ptr, handle, paused);
     }
 
     /// null 新建流，续写必须携带原实例返回的句柄。fin 仅关闭写方向。
@@ -160,8 +177,23 @@ pub const BackendTransport = struct {
                 cast(ptr).resolveImpl(callback);
             }
 
+            fn isReady(ptr: *anyopaque) bool {
+                if (@hasDecl(T, "isReady")) return cast(ptr).isReady();
+                return false;
+            }
+
             fn sendStreamImpl(ptr: *anyopaque, handle: ?StreamHandle, data: []const u8, fin: bool) TransportError!StreamHandle {
                 return cast(ptr).sendStreamImpl(handle, data, fin);
+            }
+
+            fn congested(ptr: *anyopaque, handle: StreamHandle, paused: bool) bool {
+                if (@hasDecl(T, "congested")) return cast(ptr).congested(handle, paused);
+                return false;
+            }
+
+            fn updateCredit(ptr: *anyopaque, handle: StreamHandle, paused: bool) bool {
+                if (@hasDecl(T, "updateCredit")) return cast(ptr).updateCredit(handle, paused);
+                return false;
             }
 
             fn receiveImpl(ptr: *anyopaque) TransportError!?TransportRecv {
@@ -183,7 +215,10 @@ pub const BackendTransport = struct {
         };
         return .{ .ptr = impl, .vtable = &.{
             .resolve = Adapter.resolveImpl,
+            .isReady = Adapter.isReady,
             .sendStream = Adapter.sendStreamImpl,
+            .congested = Adapter.congested,
+            .updateCredit = Adapter.updateCredit,
             .receive = Adapter.receiveImpl,
             .releaseRecv = Adapter.releaseRecvImpl,
             .failureSelector = Adapter.failureSelectorImpl,

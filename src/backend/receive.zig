@@ -14,6 +14,11 @@ const RealmId = foundation.realm.RealmId;
 /// 顺序不变、语义不变（后端响应对网关就是一条字节流）。
 pub const slot_bytes: usize = 2048;
 
+// 数据池耗尽后仍要能交付终止事件。只预留元数据，与普通槽位共用 FIFO；
+// 同一副本不能占满整个 Worker 的通知空间。
+const control_reserve = 4096;
+const control_reserve_per_conn = 256;
+
 /// 一个接收槽位：数据本体在 arena 的字节缓冲里，槽位只记长度与流语义。
 const Slot = struct {
     stream_id: StreamHandle = 0,
@@ -38,8 +43,9 @@ const Slot = struct {
 pub const SlotList = struct {
     head: ?u32 = null,
     tail: ?u32 = null,
-    /// 本连接当前占用的槽位数，用来兑现 `max_slots_per_conn`。
+    /// 队列总长度及其中仅占用预留元数据的事件数。
     count: usize = 0,
+    reserved: usize = 0,
     /// 这条队列属于哪个 realm；建队列时定死，之后不变。
     ///
     /// 一条后端连接归一个 `DirectTransport`，而 transport 的注册键是
@@ -56,6 +62,9 @@ pub const SlotArena = struct {
     free_head: ?u32,
     free_count: usize,
     max_per_conn: usize,
+    /// slots[capacity()..] 没有字节缓冲，独立于数据配额和空闲链表。
+    control_head: ?u32,
+    control_used: usize = 0,
     /// 槽位池的按 realm 公平上限（见 foundation/quota.zig）。
     ///
     /// `max_per_conn` 只按连接算，挡不住"一个 realm 开一百条后端连接"：
@@ -64,7 +73,8 @@ pub const SlotArena = struct {
 
     pub fn init(allocator: std.mem.Allocator, count: usize, max_per_conn: usize) !SlotArena {
         const effective = @max(count, 1);
-        const slots = try allocator.alloc(Slot, effective);
+        if (effective > std.math.maxInt(u32) - control_reserve) return error.OutOfMemory;
+        const slots = try allocator.alloc(Slot, effective + control_reserve);
         errdefer allocator.free(slots);
         const buffers = try allocator.alloc(u8, effective * slot_bytes);
         errdefer allocator.free(buffers);
@@ -76,13 +86,14 @@ pub const SlotArena = struct {
         errdefer quota.deinit(allocator);
 
         for (slots, 0..) |*slot, i| {
-            slot.* = .{ .next = if (i + 1 < effective) @intCast(i + 1) else null };
+            slot.* = .{ .next = if (i + 1 == effective or i + 1 == slots.len) null else @intCast(i + 1) };
         }
         return .{
             .slots = slots,
             .buffers = buffers,
             .free_head = 0,
             .free_count = effective,
+            .control_head = @intCast(effective),
             .max_per_conn = @max(@min(max_per_conn, effective), 1),
             .quota = quota,
         };
@@ -122,10 +133,43 @@ pub const SlotArena = struct {
         return self.enqueueEvent(list, stream_id, data, is_fin, .data);
     }
 
-    /// 控制事件也占一个有界槽位，保证它与此前已入队的数据保持同一条连接上的顺序。
+    /// STOP 与 RESET 优先使用普通槽位。池满时借用预留元数据，仍按原顺序交付。
     pub fn enqueueControl(self: *SlotArena, list: *SlotList, stream_id: StreamHandle, kind: RecvKind) bool {
         std.debug.assert(kind != .data);
-        return self.enqueueEvent(list, stream_id, &.{}, true, kind);
+        return self.enqueueEvent(list, stream_id, &.{}, true, kind) or self.enqueueReserved(list, stream_id, kind);
+    }
+
+    /// 同流的未消费分片已无法拼出完整字节流，先归还，再发一条明确的失败通知。
+    /// 优先把空出的数据槽留给其他流。即使预留用尽，也尝试使用刚归还的容量。
+    pub fn rejectStream(self: *SlotArena, list: *SlotList, handle: StreamHandle) bool {
+        self.dropStream(list, handle);
+        return self.enqueueReserved(list, handle, .unavailable) or self.enqueueEvent(list, handle, &.{}, true, .unavailable);
+    }
+
+    fn enqueueReserved(self: *SlotArena, list: *SlotList, handle: StreamHandle, kind: RecvKind) bool {
+        const index = self.control_head orelse return false;
+        if (list.reserved >= control_reserve_per_conn) return false;
+        self.control_head = self.slots[index].next;
+        self.control_used += 1;
+        self.slots[index] = .{ .stream_id = handle, .kind = kind, .is_fin = true };
+        list.reserved += 1;
+        self.append(list, index);
+        return true;
+    }
+
+    fn append(self: *SlotArena, list: *SlotList, index: u32) void {
+        if (list.tail) |tail| {
+            self.slots[tail].next = index;
+        } else {
+            list.head = index;
+        }
+        list.tail = index;
+        list.count += 1;
+    }
+
+    fn uncount(self: *const SlotArena, list: *SlotList, index: u32) void {
+        if (index >= self.capacity()) list.reserved -= 1;
+        list.count -= 1;
     }
 
     fn enqueueEvent(
@@ -138,7 +182,7 @@ pub const SlotArena = struct {
     ) bool {
         const chunks = @max((data.len + slot_bytes - 1) / slot_bytes, 1);
         if (chunks > self.free_count) return false;
-        if (list.count + chunks > self.max_per_conn) return false;
+        if (list.count - list.reserved + chunks > self.max_per_conn) return false;
         if (!self.quota.allows(list.realm)) return false;
 
         var offset: usize = 0;
@@ -154,13 +198,7 @@ pub const SlotArena = struct {
             self.slots[index].is_fin = is_fin and remaining == 1;
             self.slots[index].kind = kind;
 
-            if (list.tail) |tail| {
-                self.slots[tail].next = index;
-            } else {
-                list.head = index;
-            }
-            list.tail = index;
-            list.count += 1;
+            self.append(list, index);
             offset = end;
         }
         return true;
@@ -172,7 +210,7 @@ pub const SlotArena = struct {
         list.head = self.slots[index].next;
         if (list.head == null) list.tail = null;
         self.slots[index].next = null;
-        list.count -= 1;
+        self.uncount(list, index);
         return index;
     }
 
@@ -181,6 +219,12 @@ pub const SlotArena = struct {
     /// realm 从槽位上读，而不是从调用方拿：归还发生在数据被消费之后，那时调用栈上
     /// 已经没有队列了（见 `Slot.realm`）。
     pub fn release(self: *SlotArena, index: u32) void {
+        if (index >= self.capacity()) {
+            self.slots[index] = .{ .next = self.control_head };
+            self.control_head = index;
+            self.control_used -= 1;
+            return;
+        }
         const realm = self.slots[index].realm;
         self.slots[index] = .{ .next = self.free_head };
         self.free_head = index;
@@ -201,7 +245,7 @@ pub const SlotArena = struct {
             const slot = &self.slots[index];
             if (slot.stream_id == handle) {
                 link.* = slot.next;
-                list.count -= 1;
+                self.uncount(list, index);
                 self.release(index);
             } else {
                 tail = index;
@@ -212,10 +256,10 @@ pub const SlotArena = struct {
     }
 
     pub fn capacity(self: *const SlotArena) usize {
-        return self.slots.len;
+        return self.slots.len - control_reserve;
     }
     pub fn used(self: *const SlotArena) usize {
-        return self.slots.len - self.free_count;
+        return self.capacity() - self.free_count;
     }
 
     /// 从共享池取出的一个待处理分片。
@@ -248,7 +292,7 @@ pub const SlotArena = struct {
             .stream_id = slot.stream_id,
             .is_fin = slot.is_fin,
             .kind = slot.kind,
-            .data = self.slotBytes(index)[0..slot.len],
+            .data = if (slot.len == 0) &.{} else self.slotBytes(index)[0..slot.len],
         };
     }
 };
@@ -402,6 +446,72 @@ test "a partially fitting fragment is rejected whole, never truncated" {
     // 一个槽位都不该被占用。
     try std.testing.expectEqual(@as(usize, 0), list.count);
     try std.testing.expectEqual(@as(usize, 2), arena.free_count);
+}
+
+test "rejecting one stream drops only its unconsumed data and leaves room for siblings" {
+    const t = std.testing;
+    var arena = try testArena(3, 3);
+    defer arena.deinit(t.allocator);
+    var list: SlotList = .{ .realm = 27 };
+    const stream = (@as(StreamHandle, 1) << 80) | 5;
+    try t.expect(arena.enqueue(&list, stream, "borrowed", false));
+    const borrowed = arena.pop(&list).?;
+    try t.expect(arena.enqueue(&list, stream, "partial", false));
+    try t.expect(arena.enqueue(&list, 5, "other", false));
+    try t.expect(!arena.enqueue(&list, stream, "tail", true));
+    try t.expect(arena.rejectStream(&list, stream));
+    try t.expectEqual(2, arena.quota.count(list.realm));
+    try t.expectEqual(1, arena.control_used);
+    try t.expect(arena.enqueue(&list, 5, "complete", true));
+
+    const first = arena.pop(&list).?;
+    try t.expectEqualStrings("other", first.data);
+    arena.release(first.index);
+    const rejected = arena.pop(&list).?;
+    try t.expectEqual(RecvKind.unavailable, rejected.kind);
+    try t.expectEqual(stream, rejected.stream_id);
+    try t.expect(rejected.is_fin and rejected.data.len == 0);
+    try t.expectEqual(1, arena.control_used);
+    arena.release(rejected.index);
+    const last = arena.pop(&list).?;
+    try t.expectEqualStrings("complete", last.data);
+    try t.expect(last.is_fin);
+    arena.release(last.index);
+    try t.expectEqualStrings("borrowed", borrowed.data);
+    arena.release(borrowed.index);
+    try t.expect(arena.pop(&list) == null);
+    try t.expectEqual(0, arena.control_used);
+    try t.expectEqual(0, arena.quota.total);
+}
+
+test "terminal reserve is bounded per replica and per Worker and survives queue teardown" {
+    const t = std.testing;
+    var arena = try testArena(1, 1);
+    defer arena.deinit(t.allocator);
+    var owner: SlotList = .{};
+    try t.expect(arena.enqueue(&owner, 0, "held", true));
+    var lists: [control_reserve / control_reserve_per_conn]SlotList = @splat(.{});
+    for (&lists) |*list| {
+        for (0..control_reserve_per_conn) |i| {
+            try t.expect(arena.enqueueControl(list, i * 4, .stop_sending));
+        }
+        try t.expect(!arena.enqueueControl(list, 5, .stream_reset));
+    }
+    try t.expect(!arena.rejectStream(&owner, 4));
+    try t.expectEqual(control_reserve, arena.control_used);
+    arena.dropStream(&lists[0], 0);
+    try t.expect(arena.rejectStream(&owner, 4));
+    try t.expect(!arena.hasQueuedStop(&lists[0], 0));
+    // All metadata is busy, but replacing a queued prefix can reuse its data slot.
+    try t.expect(arena.rejectStream(&owner, 0));
+    try t.expectEqual(1, arena.used());
+    arena.drop(&owner);
+    for (&lists) |*list| arena.drop(list);
+    try t.expectEqual(0, arena.control_used);
+    try t.expectEqual(0, arena.quota.total);
+    try t.expect(arena.rejectStream(&owner, 4));
+    arena.drop(&owner);
+    try t.expectEqual(0, owner.reserved);
 }
 
 test "released slots come back to the shared pool" {

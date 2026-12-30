@@ -105,6 +105,11 @@ for (const [name, port] of [['im', backendPort], ['second', secondPort]]) {
 }
 fs.writeFileSync(path.join(work, 'gateway.json'), JSON.stringify(g))
 if (Number(brokerPort)) process.exit(0)
+g.backends.reactor.endpoints[0].host = 'localhost'
+g.backends.reactor.tls = {
+  root_certificate_file: path.join(work, 'ca.pem'),
+  client_certificate_file: tls.certificate_file, client_private_key_file: tls.private_key_file,
+}
 g.realms[0].id = 7
 delete g.realms[0].default
 g.realms[0].server_names = ['localhost']

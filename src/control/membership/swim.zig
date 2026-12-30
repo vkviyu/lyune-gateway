@@ -80,10 +80,29 @@ const Suspicion = changes.Suspicion;
 
 const anti_entropy = @import("anti_entropy.zig");
 
-const replay_cache_capacity = 128;
-const ReplayEntry = struct {
-    sender: NodeId,
-    tag: [codec.auth_tag_size]u8,
+/// 每个逻辑发送者独立保留最近 128 个已接纳报文的完整标签。ACK 可以经由
+/// 其他节点转发，且顺序、探测序号都可能重复，不能按源地址或最大 seq 去重。
+const ReplayWindow = struct {
+    const capacity = 128;
+    const Tag = [codec.auth_tag_size]u8;
+    const History = [capacity]Tag;
+
+    // node_id 可很稀疏。只有收到首个有效报文时才为该发送者申请 4 KiB。
+    tags: ?*History = null,
+    len: u16 = 0,
+    next: u16 = 0,
+
+    fn accept(self: *ReplayWindow, allocator: std.mem.Allocator, tag: *const Tag) !bool {
+        if (self.tags == null) self.tags = try allocator.create(History);
+        const tags = self.tags.?;
+        for (tags[0..self.len]) |*cached| {
+            if (std.mem.eql(u8, cached, tag)) return false;
+        }
+        tags[self.next] = tag.*;
+        self.next = (self.next + 1) % capacity;
+        self.len = @min(self.len + 1, capacity);
+        return true;
+    }
 };
 
 /// 单写者 SWIM 状态机。
@@ -116,9 +135,8 @@ pub const Swim = struct {
     /// anti-entropy 的下一次调度时刻。
     next_sync_at: u64 = 0,
     sync: ?anti_entropy.Session = null,
-    /// 已认证报文的有限重放缓存；只由协议线程访问。
-    replay_cache: [replay_cache_capacity]?ReplayEntry = @splat(null),
-    replay_next: usize = 0,
+    /// 仅由协议线程访问。未启用认证时为空，不跨进程保留。
+    replay_windows: []ReplayWindow,
     /// 下一个协议周期的开始时刻。
     next_period_at: u64 = 0,
     stats: Stats = .{},
@@ -134,6 +152,9 @@ pub const Swim = struct {
         const suspicions = try allocator.alloc(?Suspicion, config.max_nodes);
         errdefer allocator.free(suspicions);
         @memset(suspicions, null);
+        const windows = try allocator.alloc(ReplayWindow, if (config.secret.len == 0) 0 else config.max_nodes);
+        errdefer allocator.free(windows);
+        @memset(windows, .{});
 
         var self: Swim = .{
             .allocator = allocator,
@@ -141,8 +162,12 @@ pub const Swim = struct {
             .table = table,
             .rng = std.Random.DefaultPrng.init(config.seed),
             .suspicions = suspicions,
+            .replay_windows = windows,
             .next_sync_at = config.params.sync_interval_ms,
         };
+        // 生产端每次启动注入新种子。重启后的首次 join 和探测不再总从 1 开始，
+        // 模拟器仍可用固定种子重现完全相同的发送序列。
+        if (config.secret.len != 0) self.seq_counter = self.rng.random().int(u32);
         // 把自己的 alive 事件放进传播队列：新节点向种子发起首次探测时，
         // 对方就能从搭载事件里学到我们的 node_id 与地址（最小化的接入通告）。
         try self.queueGossip(self.selfEvent(.alive));
@@ -154,6 +179,10 @@ pub const Swim = struct {
         self.outbox.deinit(self.allocator);
         self.gossip_queue.deinit(self.allocator);
         self.targets.deinit(self.allocator);
+        for (self.replay_windows) |window| {
+            if (window.tags) |tags| self.allocator.destroy(tags);
+        }
+        self.allocator.free(self.replay_windows);
         self.allocator.free(self.suspicions);
         self.table.deinit();
         self.* = undefined;
@@ -275,17 +304,24 @@ pub const Swim = struct {
         }
     }
 
+    /// 0 留给无在途请求的 buddy 通知和 left 广播。
+    fn nextSequence(self: *Swim) u32 {
+        self.seq_counter +%= 1;
+        if (self.seq_counter == 0) self.seq_counter = 1;
+        return self.seq_counter;
+    }
+
     /// 开启新一轮探测：按随机化轮转顺序选取下一个 alive/suspect 成员。
     fn startProbe(self: *Swim, now_ms: u64) !void {
         const member = try self.targets.next(self.allocator, &self.table, self.rng.random()) orelse return;
-        self.seq_counter +%= 1;
+        const seq = self.nextSequence();
         self.probe = .{
             .target = member.node_id,
-            .seq = self.seq_counter,
+            .seq = seq,
             .direct_deadline = now_ms + self.scaledProbeTimeout(),
             .period_deadline = now_ms + self.scaledProtocolPeriod(),
         };
-        try self.send(.ping, self.config.node_id, self.seq_counter, 0, member.address);
+        try self.send(.ping, self.config.node_id, seq, 0, member.address);
     }
 
     fn sendIndirectProbes(self: *Swim, target: NodeId, seq: u32) !void {
@@ -304,23 +340,18 @@ pub const Swim = struct {
                 self.stats.decode_failures += 1;
                 return;
             }
-        else blk: {
-            const authenticated = codec.decodeAuthenticatedWithFallback(bytes, self.config.secret, self.config.previous_secret) catch |err| {
+        else
+            codec.decodeAuthenticatedWithFallback(bytes, self.config.secret, self.config.previous_secret) catch |err| {
                 switch (err) {
                     error.InvalidAuthTag, error.MissingAuthTag, error.SecretTooShort => self.stats.auth_failures += 1,
                     else => self.stats.decode_failures += 1,
                 }
                 return;
             };
-            const tag_start = bytes.len - codec.auth_tag_size;
-            var tag: [codec.auth_tag_size]u8 = undefined;
-            @memcpy(&tag, bytes[tag_start..]);
-            if (!self.acceptReplay(authenticated.sender, tag)) {
-                self.stats.auth_failures += 1;
-                return;
-            }
-            break :blk authenticated;
-        };
+        if (message.sender == membership.invalid_node_id or message.sender >= self.config.max_nodes) {
+            self.stats.decode_failures += 1;
+            return;
+        }
         // 物理源地址不在 HMAC 覆盖范围内：攻击者可以从任意地址重放捕获到的
         // 合法报文，让接收方误判身份冲突。因此这里只丢弃报文并计数，
         // 绝不据此触发 fail-fast。真正的 node_id 克隆由 applyEventFrom
@@ -340,6 +371,14 @@ pub const Swim = struct {
             }
         }
 
+        if (self.config.secret.len != 0) {
+            const tag = bytes[bytes.len - codec.auth_tag_size ..][0..codec.auth_tag_size];
+            if (!try self.replay_windows[message.sender].accept(self.allocator, tag)) {
+                self.stats.auth_failures += 1;
+                return;
+            }
+        }
+
         // 先合并搭载的成员事件——任何消息都是 gossip 的载体。
         for (message.events()) |event| try self.applyEventFrom(now_ms, event, message.sender);
 
@@ -351,29 +390,18 @@ pub const Swim = struct {
         }
     }
 
-    fn acceptReplay(self: *Swim, sender: NodeId, tag: [codec.auth_tag_size]u8) bool {
-        for (self.replay_cache) |entry| {
-            if (entry) |cached| {
-                if (cached.sender == sender and std.mem.eql(u8, &cached.tag, &tag)) return false;
-            }
-        }
-        self.replay_cache[self.replay_next] = .{ .sender = sender, .tag = tag };
-        self.replay_next = (self.replay_next + 1) % replay_cache_capacity;
-        return true;
-    }
-
     /// 代发探测：登记中转项，用自己的序号 ping target。
     fn handlePingReq(self: *Swim, now_ms: u64, from: net.Address, message: codec.Message) !void {
         const target = self.table.get(message.target) orelse return;
-        self.seq_counter +%= 1;
+        const relay_seq = self.nextSequence();
         self.relays.register(now_ms, .{
             .requester_address = from,
             .target = message.target,
             .original_seq = message.seq,
-            .relay_seq = self.seq_counter,
+            .relay_seq = relay_seq,
             .deadline = now_ms + self.config.params.probe_timeout_ms,
         });
-        try self.send(.ping, self.config.node_id, self.seq_counter, 0, target.address);
+        try self.send(.ping, self.config.node_id, relay_seq, 0, target.address);
     }
 
     fn handleAck(self: *Swim, now_ms: u64, message: codec.Message) !void {
@@ -562,11 +590,10 @@ pub const Swim = struct {
 
     fn sendSyncRequest(self: *Swim, to: net.Address, cursor: NodeId) !void {
         var events = [_]codec.Event{self.currentSelfEvent()};
-        self.seq_counter +%= 1;
         try self.emit(to, .{
             .kind = .sync,
             .sender = self.config.node_id,
-            .seq = self.seq_counter,
+            .seq = self.nextSequence(),
             .target = cursor,
             .events = &events,
             .flags = codec.sync_request_flag,

@@ -144,6 +144,12 @@ pub const Table = struct {
     /// Any thread may read one coherent member. Sequence zero denotes an unused
     /// slot. Sequential consistency orders the payload between both version reads.
     pub fn lookup(self: *const Table, node_id: NodeId) ?Member {
+        return self.lookupWithRetries(node_id, null);
+    }
+
+    /// A benchmark can accumulate spins in a reader-local counter. Normal
+    /// lookups compile out the counter entirely and never write to the slot.
+    pub inline fn lookupWithRetries(self: *const Table, node_id: NodeId, retries: ?*u64) ?Member {
         if (node_id == invalid_node_id or node_id >= self.slots.len) return null;
         const slot = &self.slots[node_id];
         while (true) {
@@ -153,6 +159,7 @@ pub const Table = struct {
                 const words = slot.load(.seq_cst);
                 if (slot.sequence.load(.seq_cst) == first) return Slot.decode(node_id, words);
             }
+            if (retries) |count| count.* += 1;
             std.atomic.spinLoopHint();
         }
     }

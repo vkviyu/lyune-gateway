@@ -7,6 +7,7 @@ const foundation = @import("../../foundation/mod.zig");
 const err_handler = foundation.err;
 const protocol = @import("../../protocol/mod.zig");
 const codec = protocol.codec;
+const flow = @import("../flow.zig");
 const responses = @import("../responses.zig");
 const inflight = @import("../inflight.zig");
 const backend_mod = @import("../../backend/mod.zig");
@@ -93,6 +94,7 @@ pub fn open(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: c
         .realm = ctx.realm,
         .last_active_at = now,
     });
+    if (!is_last) flow.forwarded(&self.inflight, backend.key, &ctx.transport, stream_id, transport, .request);
     // 一次性交换不留句柄：后端流已经随首帧 fin，条目只用来拒绝这条流上的后续帧。
     ctx.registerInboundExchangeAssumeCapacity(stream_id, if (is_last) .complete else .{ .service = backend });
 
@@ -139,6 +141,7 @@ pub fn append(
         return error.InputStopped;
     };
 
+    if (!is_last) flow.forwarded(&self.inflight, backend.key, &ctx.transport, stream_id, transport, .request);
     if (is_last) {
         // 应用 EOF 后保留占位，传输 FIN 时由入口移除。回程独立结束。
         active.input = .complete;

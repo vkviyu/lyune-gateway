@@ -61,6 +61,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 | [ingress.zig](../src/worker/ingress.zig) 与 `ingress/` | 管理输入流、FIN、RESET 和 STOP。`dispatch` 管 OPEN 与权限，`service` 绑定及续写后端流，`channels` 管临时数据 |
 | [frame_buffers.zig](../src/worker/frame_buffers.zig) | `ClientBuffers` 按客户端流号保存残帧。`PushBuffers` 按后端传输实例和流号保存残帧 |
 | `auth.zig`、`lifecycle.zig` | 委托认证、解析 grant、发布在线和离线、撤销准入及关联的成员关系 |
+| [flow.zig](../src/worker/flow.zig) 与 [QUIC 队列适配器](../src/quic/flow.c) | 按请求和响应方向分开控制接收额度，只轮询需要恢复的流 |
 | [inflight.zig](../src/worker/inflight.zig) 与 [responses.zig](../src/worker/responses.zig) | 前者负责发送前预留、提交、逆序回收和配额，[独立基准](../src/bench_inflight.zig) 测量满表操作。`responses.zig` 按归属处理后端事件，统一负责取消、超时和副本故障后的收尾 |
 | [egress.zig](../src/worker/egress.zig) 与 `delivery/` | 接收后端推送和交接。`routes` 选址，`fanout` 本地投递，`report` 汇总结果，`control` 处理踢线及绑定，`streaming` 管流式投递 |
 | `push_state.zig`、`push_session.zig`、`peer_link.zig` | 分别管理推送重组、跨帧投递关系、跨节点 QUIC/mTLS 链路。转交后的消息只做本地处理 |
@@ -98,7 +99,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 
 ### backend/ — 后端出口
 
-- `RouteCatalog` 保存进程共享的路由声明。`Router` 在启动或热加载后的首次使用时选择工厂并安装实例。每个 Worker 的 `TransportRegistry` 只按 `ScopedRoute` 查找已绑定的 `BackendTransport`。
+- `RouteCatalog` 保存进程共享的路由声明。`Router` 在启动、热加载后的维护周期或抢先到达的请求上选择工厂并安装实例。每个 Worker 的 `TransportRegistry` 只按 `ScopedRoute` 查找已绑定的 `BackendTransport`。
 - `DirectFactory` 创建 `DirectTransport`。一个实例服务一个作用域路由，`replica.zig` 管每个副本的解析、建连、发送和故障。`readiness.zig` 聚合路由就绪通知。
 - `pool.zig` 维护 Worker 共享的 QUIC 资源。`receive.zig` 管接收槽、每连接队列及借用归还。后端流句柄由 `replica.Handle` 编解码，后续帧沿原绑定发送。
 - [nats/](../src/backend/nats) 包含每 Worker 的共享连接、每路由的请求和推送。`broker.zig` 封装 nats.c，`client.zig` 管发布线程与跨线程队列，`factory.zig` 把批次分发给所属路由。`channel.zig` 管共享额度，`request.zig` 和 `push.zig` 分别管理请求与推送。`wire.zig` 编解码 NATS 主题，`credentials.c` 把 NATS 用户凭据签名交给 OpenSSL。限额和失效边界见 [NATS 设计](nats_transport.md)。

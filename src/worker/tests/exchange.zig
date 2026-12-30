@@ -26,6 +26,8 @@ pub const Trace = struct {
     pub const Op = enum { open, write, stop, reset, discard, close, invalidate };
     calls: usize = 0,
     fail_next_write: bool = false,
+    blocked: bool = false,
+    paused: bool = false,
     op: Op = undefined,
     stream: StreamHandle = undefined,
     fin: bool = false,
@@ -58,6 +60,8 @@ pub const Trace = struct {
         return TransportSession.init(.raw_quic, self, &.{
             .claim_inbound_exchange = claim,
             .write = write,
+            .congested = congested,
+            .update_credit = updateCredit,
             .send_ephemeral = ephemeral,
             .reset_send = reset,
             .stop_receive = stop,
@@ -68,6 +72,13 @@ pub const Trace = struct {
 
     fn cast(ptr: *anyopaque) *Trace {
         return @ptrCast(@alignCast(ptr));
+    }
+    fn congested(ptr: *anyopaque, _: u64, _: bool) bool {
+        return cast(ptr).blocked;
+    }
+    fn updateCredit(ptr: *anyopaque, _: u64, paused: bool) bool {
+        cast(ptr).paused = paused;
+        return paused;
     }
     fn claim(_: *anyopaque, _: u64) bool {
         return true;
@@ -116,6 +127,13 @@ const Backend = struct {
     failure: ?backend.transport.StreamSelector = null,
     stopped_write: ?StreamHandle = null,
 
+    pub fn congested(self: *@This(), _: StreamHandle, _: bool) bool {
+        return self.sent.blocked;
+    }
+    pub fn updateCredit(self: *@This(), _: StreamHandle, paused: bool) bool {
+        self.sent.paused = paused;
+        return paused;
+    }
     pub fn transport(self: *@This()) BackendTransport {
         return BackendTransport.init(@This(), self);
     }

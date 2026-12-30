@@ -10,8 +10,7 @@ case "$2" in
     ;;
   sdk|nats)
     name=localhost
-    usage=serverAuth
-    if [[ "$2" == nats ]]; then usage=serverAuth,clientAuth; fi
+    usage=serverAuth,clientAuth
     names=DNS:localhost,DNS:b.test,DNS:alias.test,DNS:guest.test,DNS:unknown.test,IP:127.0.0.1
     ;;
   *) echo "expected peer, sdk or nats" >&2; exit 2 ;;

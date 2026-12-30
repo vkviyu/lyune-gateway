@@ -307,9 +307,91 @@ test "authenticated replay is rejected after the first delivery" {
     try testing.expectEqual(@as(usize, 0), node.pendingOutgoing().len);
 }
 
+test "authenticated neighbors keep independent bounded histories and allow reordered probes" {
+    var config = testConfig(1);
+    config.secret = "0123456789abcdef";
+    var node = try Swim.init(testing.allocator, config);
+    defer node.deinit();
+    try testing.expectEqual(config.max_nodes, node.replay_windows.len);
+    for (node.replay_windows) |window| try testing.expect(window.tags == null);
+
+    var packet: [codec.max_message_size]u8 = undefined;
+    const first = try codec.encodeAuthenticated(.ping, 2, 9, 0, &.{}, &packet, config.secret);
+    try node.handleMessage(0, peerAddress(2), first);
+    node.clearOutgoing();
+
+    var other: [codec.max_message_size]u8 = undefined;
+    for (1..150) |seq| {
+        const ping = try codec.encodeAuthenticated(.ping, 3, @intCast(seq), 0, &.{}, &other, config.secret);
+        try node.handleMessage(seq, peerAddress(3), ping);
+        try testing.expectEqual(1, node.pendingOutgoing().len);
+        node.clearOutgoing();
+    }
+    try testing.expectEqual(128, node.replay_windows[3].len);
+    try testing.expectEqual(1, node.replay_windows[2].len);
+    try testing.expect(node.replay_windows[4].tags == null);
+    try node.handleMessage(150, peerAddress(2), first);
+    try testing.expectEqual(0, node.pendingOutgoing().len);
+
+    // A different packet may use the same sequence (ACKs echo the probe ID).
+    const ack = try codec.encodeAuthenticated(.ack, 2, 9, 0, &.{}, &other, config.secret);
+    try node.handleMessage(151, peerAddress(3), ack);
+    const late = try codec.encodeAuthenticated(.ping, 2, 8, 0, &.{}, &other, config.secret);
+    try node.handleMessage(152, peerAddress(2), late);
+    try testing.expectEqual(1, node.pendingOutgoing().len);
+    try testing.expectEqual(3, node.replay_windows[2].len);
+    try testing.expectEqual(1, node.stats.auth_failures);
+}
+
+test "a restarted peer can join the same seed and request a fresh sync" {
+    var seed_config = testConfig(1);
+    seed_config.secret = "0123456789abcdef";
+    var seed = try Swim.init(testing.allocator, seed_config);
+    defer seed.deinit();
+    var config = testConfig(2);
+    config.secret = seed_config.secret;
+    for ([_]u64{ 42, 71 }, 0..) |startup_seed, now| {
+        config.seed = startup_seed;
+        var joining = try Swim.init(testing.allocator, config);
+        defer joining.deinit();
+        try joining.joinSeed(seed_config.address);
+        const request = joining.pendingOutgoing()[0].bytes();
+        try seed.handleMessage(now, config.address, request);
+        try testing.expectEqual(1, seed.pendingOutgoing().len);
+        try joining.handleMessage(now, seed_config.address, seed.pendingOutgoing()[0].bytes());
+        try testing.expectEqual(1, joining.stats.sync_chunks_received);
+        seed.clearOutgoing();
+    }
+    try testing.expectEqual(0, seed.stats.auth_failures);
+    seed.seq_counter = std.math.maxInt(u32);
+    try seed.joinSeed(config.address);
+    try testing.expectEqual(1, (try codec.decodeAuthenticated(seed.pendingOutgoing()[0].bytes(), config.secret)).seq);
+}
+
+test "sender windows validate the configured range and retry a failed first allocation" {
+    var config = testConfig(1);
+    config.secret = "0123456789abcdef";
+    var node = try Swim.init(testing.allocator, config);
+    defer node.deinit();
+    var buf: [codec.max_message_size]u8 = undefined;
+    const outside = try codec.encodeAuthenticated(.ping, config.max_nodes, 1, 0, &.{}, &buf, config.secret);
+    try node.handleMessage(0, peerAddress(config.max_nodes), outside);
+    try testing.expectEqual(1, node.stats.decode_failures);
+    const ping = try codec.encodeAuthenticated(.ping, 2, 1, 0, &.{}, &buf, config.secret);
+    {
+        node.allocator = testing.failing_allocator;
+        defer node.allocator = testing.allocator;
+        try testing.expectError(error.OutOfMemory, node.handleMessage(1, peerAddress(2), ping));
+    }
+    try testing.expect(node.replay_windows[2].tags == null);
+    try node.handleMessage(2, peerAddress(2), ping);
+    try testing.expectEqual(1, node.pendingOutgoing().len);
+}
+
 test "malformed inbound bytes are counted and dropped" {
     var node = try Swim.init(testing.allocator, testConfig(1));
     defer node.deinit();
+    try testing.expectEqual(0, node.replay_windows.len);
 
     try node.handleMessage(0, peerAddress(2), "not a swim message");
     try testing.expectEqual(@as(u64, 1), node.stats.decode_failures);

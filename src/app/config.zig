@@ -118,13 +118,13 @@ fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const 
 
 pub const Additions = struct { names_added: usize, routes_added: usize };
 
-/// 单写者。先填未发布的槽位。最后一次可能失败的分配完成后，再依次发布路由与 SNI。
+/// 单写者。先填未发布的槽位。最后一次可能失败的分配完成后，一次发布路由与 SNI。
 /// 已发布的槽位永远不会被覆盖，失败时调用方可以立即释放 arena。
 pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []const u8, realms: *foundation.realm.Table, routes: *backend.RouteCatalog) !Additions {
-    const old_names = realms.entries().len;
-    const old_routes = routes.entries().len;
-    var names = old_names;
-    var count = old_routes;
+    std.debug.assert(realms.publication == routes.publication);
+    const previous = routes.published();
+    var names: usize = previous.names;
+    var count: usize = previous.routes;
     var profiles: std.StringHashMapUnmanaged(backend.BackendConfig) = .empty;
     defer profiles.deinit(arena);
     for (config.realms) |realm| {
@@ -157,12 +157,22 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
         if (needed > remaining) return error.TooManyBackendConnections;
         remaining -= needed;
     }
-    routes.len.store(count, .release);
-    realms.len.store(names, .release);
-    return .{ .names_added = names - old_names, .routes_added = count - old_routes };
+    // 首次装配时 RuntimeConfig 尚未交给 Worker。原子字由启动 arena 持有，
+    // 配置按值返回时地址不变，后续热加载只写原子字，不替换两张表中的指针。
+    const publication = routes.publication orelse blk: {
+        const initial = try arena.create(foundation.realm.RoutingPublication);
+        initial.* = .{};
+        realms.publication = initial;
+        routes.publication = initial;
+        break :blk initial;
+    };
+    publication.publish(.{ .names = @intCast(names), .routes = @intCast(count) });
+    return .{ .names_added = names - previous.names, .routes_added = count - previous.routes };
 }
 
 pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u8) !RuntimeConfig {
+    if (config.runtime.realm_capacity > std.math.maxInt(u32) or config.runtime.route_capacity > std.math.maxInt(u32))
+        return error.InvalidRealmConfig;
     var arena = std.heap.ArenaAllocator.init(parent);
     errdefer arena.deinit();
     const allocator = arena.allocator();
@@ -305,17 +315,17 @@ test "startup and reload count distinct Direct endpoints per route before public
     try config.backends.map.put(t.allocator, "svc", .{
         .transport = .quic,
         .endpoints = &endpoints,
-        .tls = .{ .verify_certificate = false },
+        .tls = .{ .root_certificate_file = "ca", .client_certificate_file = "cert", .client_private_key_file = "key" },
     });
     try config.backends.map.put(t.allocator, "extra", .{
         .transport = .quic,
         .endpoints = endpoints[0..1],
-        .tls = .{ .verify_certificate = false },
+        .tls = .{ .root_certificate_file = "ca", .client_certificate_file = "cert", .client_private_key_file = "key" },
     });
     try config.backends.map.put(t.allocator, "relay", .{
         .transport = .nats,
         .endpoints = &.{.{ .host = "localhost", .port = 4222 }},
-        .tls = .{ .enabled = false },
+        .tls = .{ .root_certificate_file = "ca", .client_certificate_file = "cert", .client_private_key_file = "key" },
         .nats = .{ .subject_prefix = "chat" },
     });
     try config.validate();

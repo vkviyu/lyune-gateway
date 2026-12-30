@@ -179,8 +179,8 @@ test "a completed peer delivery ignores another OPEN but returns stream credit o
     var f = exchange.Fixture{};
     try f.init();
     defer f.deinit();
-    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
-    ctx.peer_node = true;
+    f.worker.conn_manager.removeSession(f.session);
+    f.session = (try f.worker.conn_manager.addPeerNode(f.client.session())).session_handle;
     var sink = exchange.Trace{};
     const receiver = try f.handler.accept(sink.session(), null);
     f.worker.conn_manager.bindDest(receiver, 42);
@@ -252,9 +252,14 @@ test "a peer node streaming session carries its id in the envelope, not the fram
     try std.testing.expect(ctx.inboundExchange(4).?.input == .complete);
 }
 
-test "large node IDs route after the peer handshake and recycle bidirectional stream credit" {
+test "on-demand and prewarmed peer links route high node IDs and recycle stream credit" {
+    const ca = std.testing.environ.getPosix("LYUNE_PEER_TEST_CA") orelse return error.SkipZigTest;
+    try exercisePeerDelivery(ca, false);
+    try exercisePeerDelivery(ca, true);
+}
+
+fn exercisePeerDelivery(ca: [:0]const u8, prewarm: bool) !void {
     const t = std.testing;
-    const ca = t.environ.getPosix("LYUNE_PEER_TEST_CA") orelse return error.SkipZigTest;
     const xev = @import("xev");
     const foundation = @import("../../foundation/mod.zig");
     const Coordinator = @import("../../control/mod.zig").Coordinator;
@@ -305,7 +310,7 @@ test "large node IDs route after the peer handshake and recycle bidirectional st
     });
     const addr = server.io_loop.getLocalAddr();
     try coordinator.membership_runner.?.swim.addPeer(remote.node_id, addr);
-    var links = try PeerLinks.init(t.allocator, &loop, &coordinator, config, .{ .peer_port = addr.getPort() });
+    var links = try PeerLinks.init(t.allocator, &loop, &coordinator, config, .{ .peer_port = addr.getPort(), .max_links = 2 });
     defer links.deinit();
     var worker = try testWorker(t.allocator, &coordinator, null);
     defer worker.deinit();
@@ -318,22 +323,41 @@ test "large node IDs route after the peer handshake and recycle bidirectional st
     var frame: [128]u8 = undefined;
     var body: [64]u8 = undefined;
     const open = try testPeerLinkFrame(&frame, &body, 0, &.{42}, "push", .last());
-    const cold = routes.send(&worker, 0x1234, open, null);
-    try t.expectEqual(0, cold.count());
-
-    // A cold send starts the connection, without queueing that message for replay.
+    if (prewarm) {
+        links.poll(quic.c.currentTime(), view);
+        try t.expectEqual(1, links.prewarm_attempts);
+        // With two slots one must remain available for demand, even while the
+        // prewarmed connection is still handshaking.
+        try coordinator.membership_runner.?.swim.addPeer(3, addr);
+        var expanded = view;
+        expanded.nodes = &.{ 1, 3, remote.node_id };
+        for (0..4) |_| links.poll(quic.c.currentTime(), expanded);
+        try t.expectEqual(1, links.prewarm_attempts);
+        try t.expectEqual(0, links.sent);
+        try t.expectEqual(0, links.refused);
+    } else {
+        // A cold send starts the connection without queueing a message for replay.
+        const cold = routes.send(&worker, 0x1234, open, null);
+        try t.expectEqual(0, cold.count());
+        try t.expectEqual(1, links.refused);
+        try t.expectEqual(0, links.prewarm_attempts);
+    }
     var accepted = false;
     for (0..2000) |_| {
         try loop.run(.no_wait);
-        if (!accepted) {
+        if (!accepted and links.readyCount() != 0) {
             const sent = routes.send(&worker, 0x1234, open, null);
             accepted = sent.contains(view, remote);
+            try t.expect(accepted);
         }
         if (sink.calls != 0) break;
         try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
     }
     try t.expect(accepted and sink.fin);
     try t.expectEqual(1, links.sent);
+    try t.expectEqual(@as(u64, @intFromBool(!prewarm)), links.refused);
+    try t.expectEqual(1, receiver.conn_manager.stats().peers);
+    try t.expectEqual(1, receiver.conn_manager.clientCount());
     const incoming = try codec.parseExactFrame(sink.bytes[0..sink.len]);
     try t.expectEqual(0x1234, incoming.header.realmHint().?);
     try t.expectEqualSlices(u8, (try codec.parseExactFrame(open)).body, incoming.body);
@@ -383,4 +407,46 @@ test "large node IDs route after the peer handshake and recycle bidirectional st
     try t.expectEqual(1 + rounds * 3, sink.calls);
     try t.expectEqual(0, receiver.egress.sessions.liveCount());
     try t.expectEqual(cnx, links.links[0].cnx.?);
+    coordinator.requestShutdown();
+    try t.expect(!links.send(3, 0x1234, open));
+    try t.expectEqual(0, links.links[1].node_id);
+}
+
+test "drain hints an alternate live node once without closing the client's current connection" {
+    const t = std.testing;
+    const net = @import("../../foundation/mod.zig").net;
+    const local = net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    var coordinator = try @import("../../control/mod.zig").Coordinator.init(t.io, t.allocator, .{
+        .cluster_enabled = true,
+        .node_id = 1,
+        .max_nodes = 8,
+        .worker_count = 1,
+        .handoff_queue_capacity = 4,
+        .secret = "0123456789abcdef",
+        .advertise_address = local,
+        .forward_address = local,
+    });
+    defer coordinator.deinit();
+    coordinator.node_state.store(.draining, .release);
+    var plane = try testWorker(t.allocator, &coordinator, null);
+    defer plane.deinit();
+    plane.redirect_ports.raw_quic = 8443;
+    var sink = @import("exchange.zig").Trace{};
+    const client = try plane.conn_manager.addSession(sink.session(), test_realm);
+    plane.conn_manager.bindDest(client.session_handle, 17);
+    var maintenance = @import("../maintenance.zig").Maintenance.init(256, 10);
+    maintenance.tick(&plane, 1);
+    try sink.quiet();
+    try coordinator.membership_runner.?.swim.addPeer(2, net.initIp4(.{ 127, 0, 0, 2 }, 7946));
+    maintenance.tick(&plane, 2);
+    try t.expectEqual(1, sink.calls);
+    try t.expectEqual(.write, sink.op);
+    try t.expect(sink.fin);
+    const parsed = try codec.parseExactFrame(sink.bytes[0..sink.len]);
+    try t.expect(parsed.header.controlType().? == .redirect);
+    const hint = try protocol.body.RedirectHint.decode(parsed.body);
+    try t.expectEqualStrings("127.0.0.2:8443", hint.address);
+    for (3..300) |now| maintenance.tick(&plane, now);
+    try t.expectEqual(1, sink.calls);
+    try t.expectEqual(1, plane.conn_manager.clientCount());
 }

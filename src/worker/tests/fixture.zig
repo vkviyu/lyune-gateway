@@ -77,6 +77,7 @@ pub fn testWorker(allocator: std.mem.Allocator, coordinator: *control.Coordinato
         .realms = &test_realms,
         .redirect_ports = .{ .raw_quic = 0 },
         .max_connections = 256,
+        .peer_listener_enabled = true,
         .max_datagram_frame_size = 1200,
     }, registry);
 }

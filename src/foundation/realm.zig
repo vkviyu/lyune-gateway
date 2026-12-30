@@ -38,6 +38,23 @@ pub const Policy = struct {
     lifecycle_route: ?@import("../protocol/mod.zig").frame.RouteId = null,
 };
 
+/// SNI 和路由目录共用一个发布点。只有写者能追加条目，两个长度都只增不减。
+/// 读者看见新域名时，该域名引用的路由已经可见。这里不表示网络连接已就绪。
+pub const RoutingPublication = struct {
+    pub const Counts = packed struct(u64) { names: u32 = 0, routes: u32 = 0 };
+
+    counts: std.atomic.Value(u64) = .init(0),
+
+    pub fn read(self: ?*const RoutingPublication) Counts {
+        const state = self orelse return .{};
+        return @bitCast(state.counts.load(.acquire));
+    }
+
+    pub fn publish(self: *RoutingPublication, next: Counts) void {
+        self.counts.store(@bitCast(next), .release);
+    }
+};
+
 /// SNI -> realm 与准入策略的只读视图。启动和热加载均由 app/config.zig 批量发布。
 ///
 /// 每条连接只解析一次（握手完成时），不在收包热路径上，因此线性扫描足够——realm 的
@@ -49,7 +66,7 @@ pub const Policy = struct {
 /// Worker 线程。做法是启动期按容量一次分配好槽位，运行期只填后面的空位：
 ///
 /// - **已登记的部分只读、永不移动、永不释放**，所以正在扫表的读者不可能踩到搬迁或悬垂；
-/// - `len` 用原子发布：写者先填好槽位内容，再用 release 序发布新长度；读者用 acquire
+/// - 写者先填好两张表，再用 release 序一起发布长度；读者用 acquire
 ///   序读长度，因此**读到的长度所覆盖的槽位内容必定已经写完**。
 ///
 /// 这样就不需要锁、不需要 RCU、也不需要回收宽限期——代价是不支持删除。删除也不该支持：
@@ -58,10 +75,9 @@ pub const Policy = struct {
 /// 只有一个写者（处理 SIGHUP 的那条线程，见 app/reload.zig），所以追加不需要 CAS。
 /// `sni` 借用登记簿的字节，那块内存进程生命周期内不释放。
 pub const Table = struct {
-    /// 定容槽位；下标小于 `len` 的部分只读。
+    /// 定容槽位。已发布的前缀只读。
     slots: []Entry = &.{},
-    /// 已登记条目数，原子发布（见上文）。
-    len: std.atomic.Value(usize) = .init(0),
+    publication: ?*const RoutingPublication = null,
     /// 仅默认域部署持有策略，固定使用 default_realm，无需分配 SNI 表。
     /// 命名域缺少或未匹配 SNI 时拒绝连接。部署模式在启动后不可更改。
     default_policy: ?Policy = null,
@@ -74,7 +90,7 @@ pub const Table = struct {
 
     /// 已登记的条目（只读视图）。
     pub fn entries(self: *const Table) []const Entry {
-        return self.slots[0..self.len.load(.acquire)];
+        return self.slots[0..RoutingPublication.read(self.publication).names];
     }
 
     /// 客户端只在连接准入时查表，域名按 ASCII 大小写无关精确匹配。
@@ -107,7 +123,9 @@ test "registered SNI maps to its own realm" {
         .{ .sni = "a.gw.example.com", .realm = 7 },
         .{ .sni = "b.gw.example.com", .realm = 9 },
     };
-    const table = Table{ .slots = &slots, .len = .init(slots.len) };
+    var publication: RoutingPublication = .{};
+    publication.publish(.{ .names = slots.len });
+    const table = Table{ .slots = &slots, .publication = &publication };
 
     try std.testing.expectEqual(@as(RealmId, 7), table.match("a.gw.example.com").?.realm);
     try std.testing.expectEqual(@as(RealmId, 9), table.match("b.gw.example.com").?.realm);
@@ -118,7 +136,9 @@ test "registered SNI maps to its own realm" {
 test "an unregistered SNI is rejected when there is no fallback" {
     // 失败关闭：多 realm 部署下，来源不明的 SNI 不能静默落进任何人的命名空间。
     var slots = [_]Table.Entry{.{ .sni = "a.gw.example.com", .realm = 7 }};
-    const table = Table{ .slots = &slots, .len = .init(slots.len) };
+    var publication: RoutingPublication = .{};
+    publication.publish(.{ .names = slots.len });
+    const table = Table{ .slots = &slots, .publication = &publication };
 
     try std.testing.expect(table.match("typo.gw.example.com") == null);
     try std.testing.expect(table.match(null) == null);
