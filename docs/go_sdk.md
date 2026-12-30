@@ -60,9 +60,24 @@ func login(ctx context.Context, roots *x509.CertPool, credentials []byte,
 ### 拨号边界
 
 - 显式设置 `ServerName` 可让两个入口使用同一证书身份和 realm。URL 指向 IP 时必须用 `ServerName` 指定域名，供 WSS 设置 TLS SNI 和 HTTP Host。`WSS.URL` 只接受 `wss://`，省略路径时自动补 `/lyune/v2`，升级须协商 `lyune.v2`。`Origin` 需匹配网关白名单，只有监听器允许缺省时可以省略。
-- `Timeout` 默认 8 秒，包含解析、QUIC 和 WSS 两次尝试。调用方更早的截止时间优先。双入口下 `QUICAttemptTimeout` 默认取 1.5 秒和剩余总时间一半中的较小值。显式设定时需给 WSS 留出时间。已取消或总时间耗尽时不会继续拨号。
+- `Timeout` 默认 8 秒，覆盖解析和所有传输握手。调用方更早的截止时间优先。双入口下 `QUICAttemptTimeout` 默认取 1.5 秒和剩余总时间一半中的较小值。显式设定时需给 WSS 留出时间。已取消或总时间耗尽时不会继续拨号。
 - 可回退的失败包括 DNS 解析失败、UDP 不可用、网络不可达和 QUIC 尝试超时。地址格式错误、证书或主机名校验失败、ALPN 不匹配、对端明确拒绝均直接返回。两个入口都失败时用 `errors.As` 取得 `*client.DialError` 的 `QUIC` 与 `WSS` 字段。认证发生在建连后，错误密码不会触发回退。
 - `KeepAlivePeriod` 默认 10 秒。WSS 客户端用 WebSocket Ping/Pong 保活，三个周期没有 Pong 会终止连接。应用层 `Ping` 与 `Heartbeat` 仍可用于网关检查。
+
+### 可选的并行重拨
+
+移动网络上，一次 QUIC 超时只能说明本次握手没在预算内完成。调用 `client.DialWithQUICRetry(ctx, cfg, opts)` 时，首次 QUIC 握手仍使用 `QUICAttemptTimeout`。如果遇到允许回退的网络错误，SDK 同时启动 WSS 和一次全新的 QUIC 握手。配置单个入口时与 `client.Dial` 相同。
+
+| 返回值 | 调用方的责任 |
+| --- | --- |
+| `err != nil` | 处理建连失败，没有需要接管的连接 |
+| `c != nil, retry == nil` | 只对 `c` 认证。结束时关闭它 |
+| `c != nil, retry != nil` | WSS 先就绪。先用 `c` 恢复服务，再选择接管或放弃并行的 QUIC 握手 |
+
+- 只给获选连接安装 `opts`。SDK 不会提交凭据。首次 QUIC 的证书、协议和明确拒绝错误会阻止启动并行尝试。`client.IsReachabilityError` 可用于判断单次拨号错误是否属于可回退的网络错误。
+- `retry.Wait(ctx, separateOpts)` 只能接管一次，成功后返回一条独立且未认证的 QUIC 连接。使用独立的推送处理器，以免把候选连接的事件混入主连接。放弃接管、认证失败或退出时调用 `retry.Close()`。它不会关闭已接管的连接或影响 WSS。
+- 发起拨号的上下文在返回后可以取消。尚未接管的握手最迟在原总截止时间与重拨开始后 1.5 秒两者中较早的时间释放。取消等待也会放弃候选。
+- 应用可在 WSS 正常收发的同时异步验证候选，通过心跳、原会话恢复和同步检查后再交接。登录拒绝、账号变化、业务请求和文件信令的处理都由应用决定。SDK 不会擅自替换已有客户端。
 
 ### IM 断线处理
 
@@ -171,7 +186,7 @@ WSS 每个方向最多 64 条活跃逻辑流，本地开流满额后等待空位
 
 ### 房间数据报
 
-1. 后端从认证上下文取得 `ConnToken`，通过 `Peer.JoinGroup(ctx, groupID, tokens)` 发送加组控制帧。成功返回表示该控制帧已被提交，网关异步应用成员关系。
+1. 后端从认证上下文取得 `ConnToken`，按连接所属网关分组，分别通过该节点的 `Peer.JoinGroup(ctx, groupID, tokens)` 发送加组控制帧。成功返回表示该控制帧已被提交，网关异步应用成员关系。
 2. 客户端调用 `c.BindChannel(ctx, channel, groupID)` 并等待回执。先于成员变更到达的绑定会被拒绝。每条连接独立选择 0 到 7 号频道，同一组的两台设备可分别使用 2 和 6。
 3. 使用 `c.SendDatagram(channel, payload)` 和 `c.ReceiveDatagram(ctx)`。后端可调用 `peer.MulticastDatagram(ctx, groupIDs, payload)`。应用需要遵守协商大小并容忍丢失、乱序和过期。
 4. `c.UnbindChannel(ctx, channel)` 解除本机映射。后端调用 `peer.LeaveGroup(ctx, groupID, tokens)` 撤销成员资格。低级接口保留 `protocol.BuildChannelBinding`、`AppendDatagram` 和 `ParseDatagram`，同一连接只启用一个数据报读取循环。
@@ -231,11 +246,13 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 | `backend.Peer` 方法 | 目标与返回语义 |
 | --- | --- |
 | `Push`、`Multicast` | 发送完整消息，目标分别为 dest ID 列表和网关组 ID 列表。编码前缀与应用数据合计最多 65,535 字节 |
-| `PushWithReport`、`MulticastWithReport` | 返回未投递的目标 ID。组播报告反映本地投递结果，其他节点可能还有成员。业务已读需要独立确认 |
+| `PushWithReport`、`MulticastWithReport` | 返回未受理的目标 ID。组播只统计发起 Worker 的本地投递，无法据此判断组是否为空。业务已读需要独立确认 |
 | `PushFrom`、`MulticastFrom` | 从 `io.Reader` 增量发送，首帧冻结目标，每次最多 `backend.MaxStreamTargets`（8）个 ID，超限可用 `errors.Is(err, backend.ErrTooManyStreamTargets)` 识别 |
 | `JoinGroup`、`LeaveGroup` | 传入组 ID 和连接 token 列表，异步更新网关成员关系 |
 | `KickOff`、`KickOffWithReport` | 传入认证上下文中的 128 位连接 token。后者返回未命中的 token。离线事件代表准入已撤销，QUIC 关闭期间原 token 仍可能被定位，直到连接槽位释放 |
 | `SendFrames` | 调用者提供完整 OPEN/DATA 序列。报告位设在 OPEN 上，回报为终结 DATA。流式推送在 OPEN 阶段结算目标 |
+
+**控制消息的节点范围**。后端应随连接令牌保存所属网关的 `Peer` 回程。向多个节点的连接发送 `JoinGroup`、`LeaveGroup` 或 `KickOff` 时，按所属节点分批调用对应的 `Peer`。网关只在本节点的 Worker 间转交这三种控制消息。无回报调用成功仅表示控制帧已提交。`KickOffWithReport` 可查询网关未受理的令牌，跨 Worker 入队后仍需等待目标 Worker 执行。详见[下行控制契约](protocol_design.md#72-下行)。
 
 `client.Options.OnPush` 聚合后回调，与 `Request` 共用 `MaxMessageBytes` 上限。`OnPushStream` 优先，回调中可用 `p.Recv()`、`p.ReadAll(limit)` 或 `p.WriteTo(dst)`。检查 `p.Dest` 即可区分 `p.Targets` 中的用户和组。第一块已去掉目标前缀，可能为空。每条推送可并发回调，退出回调会停止未消费的内容。网关主动发出的控制通知单独交给 `OnControl`，避免把二进制通知交给业务解码器。三种回调都未设置时，可自己用 `c.AcceptStream(ctx)` 和 `client.OpenPush`，此时自行管理 FIN 和取消。
 
@@ -258,7 +275,7 @@ cfg := natsbackend.Config{
 return natsbackend.Serve(ctx, cfg, app.Handler())
 ```
 
-同一服务的副本使用同一个队列组。`natsbackend.RouteFromContext(ctx)` 返回精确的订阅路由。普通请求走同一个 `backend.Exchange`，可以使用 `Respond`、`ReadData` 和 `StopReading`。需要独立推送时调用 `Peer.Push` 或 `Peer.JoinGroup`。`Peer.SendFrames(ctx, open, data...)` 负责完整下行流，OPEN 设置 `protocol.FlagReport` 时返回一帧 DATA 诊断结果。建议为等待报告的调用设置截止时间。
+同一服务的副本使用同一个队列组。`natsbackend.RouteFromContext(ctx)` 返回精确的订阅路由。普通请求走同一个 `backend.Exchange`，可以使用 `Respond`、`ReadData` 和 `StopReading`。需要独立推送时调用 `Peer.Push`。加组时用目标连接所属网关的 `Peer.JoinGroup`。`Peer.SendFrames(ctx, open, data...)` 负责完整下行流，OPEN 设置 `protocol.FlagReport` 时返回一帧 DATA 诊断结果。建议为等待报告的调用设置截止时间。
 
 `Peer` 可在请求结束后继续用于独立推送。它绑定到接收请求的网关连接和路由。网关更换连接或服务副本重连后，从新请求取得新的 `Peer`。旧地址上的单向发送即使被本地库接纳，也不能证明存在活跃订阅者。
 

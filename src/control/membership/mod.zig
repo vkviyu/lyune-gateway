@@ -6,7 +6,6 @@ pub const NodeId = table.NodeId;
 pub const invalid_node_id = table.invalid_node_id;
 pub const NodeStatus = table.NodeStatus;
 pub const Member = table.Member;
-pub const EventListener = table.EventListener;
 pub const Table = table.Table;
 pub const Params = @import("params.zig").Params;
 

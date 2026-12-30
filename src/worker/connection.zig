@@ -7,7 +7,6 @@ const client_session = @import("../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
 const TransportSession = client_session.TransportSession;
 const CallbackIndex = @import("index.zig").CallbackIndex;
-const HeadTable = @import("index.zig").HeadTable;
 const GroupIndex = @import("groups.zig").GroupIndex;
 
 const context = @import("context.zig");
@@ -32,12 +31,12 @@ pub const ConnectionManager = struct {
     node_id: u16,
     /// 本 Worker 编号；只用于签发/校验 ConnToken。
     worker_id: u8,
-    /// 本进程实例的随机身份，签入每个 ConnToken，重启即改变。
+    /// 本 Worker 的随机基值。进程重启后相同槽位和代次也会生成不同 token。
     incarnation: u64,
     slots: []Slot,
     callback_index: CallbackIndex,
     /// (realm, dest_id) -> 槽位链表头。空表示当前没有任何连接被绑定过标识。
-    dest_index: HeadTable,
+    dest_index: DestIndex,
     /// 组播组成员索引（多对多，见 GroupIndex）。
     groups: GroupIndex,
     /// 会话槽位池的按 realm 公平上限（见 foundation/quota.zig）。
@@ -49,6 +48,7 @@ pub const ConnectionManager = struct {
     free_head: ?u32,
     live: usize,
 
+    const DestIndex = @import("index.zig").ChainIndex(Slot, .next_by_dest);
     const Slot = struct {
         ctx: ConnectionContext,
         /// 空闲链表的下一个槽位；仅在 in_use 为 false 时有意义。
@@ -64,7 +64,7 @@ pub const ConnectionManager = struct {
         ///
         /// 没有它，一个过期 token 会在槽位被复用后精确命中无关的新连接——表现是
         /// "踢错了人"，而且只在高连接更替率下偶发。
-        generation: u16,
+        generation: u64,
         in_use: bool,
     };
 
@@ -87,6 +87,7 @@ pub const ConnectionManager = struct {
     /// `node_id` / `worker_id` 只用于签发与校验 ConnToken：token 自带位置，
     /// 而位置只有本管理器知道，交给调用方拼就会拼错。
     pub fn init(allocator: std.mem.Allocator, max_connections: usize, node_id: u16, worker_id: u8) !ConnectionManager {
+        if (max_connections > foundation.config.max_session_slots) return error.TooManyConnections;
         const effective = @max(max_connections, 1);
         const slots = try allocator.alloc(Slot, effective);
         errdefer allocator.free(slots);
@@ -106,7 +107,7 @@ pub const ConnectionManager = struct {
         var callback_index = try CallbackIndex.init(allocator, effective);
         errdefer callback_index.deinit(allocator);
 
-        var dest_index = try HeadTable.init(allocator, effective);
+        var dest_index = try DestIndex.init(allocator, effective);
         errdefer dest_index.deinit(allocator);
 
         var groups = try GroupIndex.init(allocator, effective);
@@ -158,7 +159,7 @@ pub const ConnectionManager = struct {
         const slot_index = self.free_head orelse return Error.TooManyConnections;
         if (transport.callbackKey()) |key| {
             // Zero is reserved by FixedIndex. Never steal another live session's callbacks.
-            if (key == 0 or self.callback_index.get(key) != null) return Error.InvalidCallbackKey;
+            if (key == 0 or self.callback_index.get(.{ .key = key }) != null) return Error.InvalidCallbackKey;
         }
         // 池还有位置，但这个 realm 可能已经超过它在争用时的公平份额。
         // 两个判据分开报错，运维才能区分"整机满了"和"你超额了"。
@@ -171,14 +172,14 @@ pub const ConnectionManager = struct {
         slot.group_head = null;
         // 在占用时自增而不是在归还时：这样"当前占用者"的代次一定与上一任不同，
         // 上一任的 token 立刻失配，不依赖归还路径是否被走到。
-        slot.generation +%= 1;
+        slot.generation += 1;
         slot.in_use = true;
         const handle = SessionHandle{ .slot = slot_index, .generation = slot.generation };
         slot.ctx = ConnectionContext.init(self.allocator, handle, transport, realm);
 
         // Raw QUIC 只有在接入槽位成功后才发布 callback 索引；失败路径不会留下一个
         // 指向空闲槽位的裸指针。WSS 没有这层索引，它的 listener 直接持 SessionHandle。
-        if (slot.ctx.transport.callbackKey()) |key| self.callback_index.put(key, slot_index);
+        if (slot.ctx.transport.callbackKey()) |key| self.callback_index.put(.{ .key = key, .slot = slot_index });
 
         self.conn_quota.acquire(realm);
         self.live += 1;
@@ -195,7 +196,7 @@ pub const ConnectionManager = struct {
     /// Raw QUIC 与 WSS 的关闭都按带代次的句柄回收。
     pub fn removeSession(self: *ConnectionManager, handle: SessionHandle) void {
         const ctx = self.getByHandle(handle) orelse return;
-        if (ctx.transport.callbackKey()) |key| _ = self.callback_index.remove(key);
+        if (ctx.transport.callbackKey()) |key| _ = self.callback_index.remove(.{ .key = key });
         self.releaseSlot(handle.slot);
     }
 
@@ -210,26 +211,31 @@ pub const ConnectionManager = struct {
         self.conn_quota.release(slot.ctx.realm);
         slot.ctx.deinit();
         slot.in_use = false;
+        self.live -= 1;
+        // Never reuse a full-width handle, even if the counter is exhausted.
+        if (slot.generation == std.math.maxInt(u64)) return;
         slot.next_free = self.free_head;
         self.free_head = slot_index;
-        self.live -= 1;
     }
 
     // ========================================================================
     // ConnToken
     // ========================================================================
 
-    /// 为这条连接签发 ConnToken；连接不在本管理器里时返回 null。
-    ///
-    /// 只在认证成功时签发一次并告知后端（见 worker/auth.zig）。
     pub fn tokenFor(self: *ConnectionManager, handle: SessionHandle) ?ConnToken {
-        const ctx = self.getByHandle(handle) orelse return null;
+        _ = self.getByHandle(handle) orelse return null;
+        return self.encodeToken(handle);
+    }
+
+    /// The low 16 bits stay in the existing wire field. Mix the remaining
+    /// bits into this slot's incarnation, without invalidating its siblings.
+    fn encodeToken(self: *const ConnectionManager, handle: SessionHandle) ConnToken {
         return .{
             .node_id = self.node_id,
             .worker_id = self.worker_id,
             .slot = @intCast(handle.slot),
-            .generation = ctx.session_handle.generation,
-            .incarnation = self.incarnation,
+            .generation = @truncate(handle.generation),
+            .incarnation = self.incarnation ^ (handle.generation >> 16),
         };
     }
 
@@ -245,11 +251,9 @@ pub const ConnectionManager = struct {
     /// 单独比对（见 worker/egress.zig 的 kick 执行）。放在这里会让"定位"与"授权"
     /// 混成一个函数，而两者失败时的处置不同。
     pub fn byToken(self: *ConnectionManager, token: ConnToken) ?*ConnectionContext {
-        if (token.node_id != self.node_id or token.worker_id != self.worker_id or token.incarnation != self.incarnation) return null;
         if (token.slot >= self.slots.len) return null;
         const slot = &self.slots[token.slot];
-        if (!slot.in_use) return null;
-        if (slot.generation != token.generation) return null;
+        if (!slot.in_use or self.encodeToken(slot.ctx.session_handle).encode() != token.encode()) return null;
         return &slot.ctx;
     }
 
@@ -277,14 +281,7 @@ pub const ConnectionManager = struct {
         slot.ctx.dest_id = dest_id;
         if (dest_id == 0) return;
 
-        if (self.dest_index.find(realm, dest_id)) |entry| {
-            // 已有同 id 的连接（同一账号的另一台设备）：挂到链头，O(1)。
-            slot.next_by_dest = entry.head;
-            entry.head = slot_index;
-        } else {
-            slot.next_by_dest = null;
-            self.dest_index.insert(realm, dest_id, slot_index);
-        }
+        self.dest_index.prepend(realm, dest_id, self.slots, slot_index);
     }
 
     /// 把槽位从它所在的 dest 链上摘掉，并清空 ctx.dest_id。
@@ -298,26 +295,7 @@ pub const ConnectionManager = struct {
         const realm = slot.ctx.realm;
 
         slot.ctx.dest_id = 0;
-        const entry = self.dest_index.find(realm, dest_id) orelse return;
-
-        if (entry.head == slot_index) {
-            if (slot.next_by_dest) |next| {
-                entry.head = next;
-            } else {
-                // 链空了，条目也要删掉，否则 find 会返回一个指向已归还槽位的头。
-                self.dest_index.remove(realm, dest_id);
-            }
-        } else {
-            var cursor = entry.head;
-            while (self.slots[cursor].next_by_dest) |next| {
-                if (next == slot_index) {
-                    self.slots[cursor].next_by_dest = slot.next_by_dest;
-                    break;
-                }
-                cursor = next;
-            }
-        }
-        slot.next_by_dest = null;
+        self.dest_index.unlink(realm, dest_id, self.slots, slot_index);
     }
 
     /// 遍历某个 realm 里绑定在某个 `dest_id` 上的所有活连接。
@@ -325,50 +303,58 @@ pub const ConnectionManager = struct {
     /// **迭代期间不得增删连接**：链表节点就是槽位本身，摘链或归还槽位会让游标
     /// 指向已失效的位置。扇出路径只做 `streamWrite`（picoquic 的关闭是异步的，
     /// 槽位要等关闭回调才归还），因此满足这个约定。
-    pub fn destConnections(self: *ConnectionManager, realm: RealmId, dest_id: u64) DestIterator {
-        if (dest_id == 0) return .{ .manager = self, .cursor = null };
-        const entry = self.dest_index.find(realm, dest_id) orelse return .{ .manager = self, .cursor = null };
-        return .{ .manager = self, .cursor = entry.head };
+    pub fn destConnections(self: *ConnectionManager, realm: RealmId, dest_id: u64) Connections {
+        return .{ .manager = self, .index = .dest, .cursor = self.dest_index.first(realm, dest_id) };
     }
 
-    /// dest 链上的活连接数量。0 即"不可达"，是投递回报的判据（设计文档 §5.5）。
-    pub fn destCount(self: *ConnectionManager, realm: RealmId, dest_id: u64) usize {
-        var it = self.destConnections(realm, dest_id);
-        var n: usize = 0;
-        while (it.next()) |_| n += 1;
-        return n;
+    pub fn groupConnections(self: *ConnectionManager, realm: RealmId, group_id: u64) Connections {
+        return .{ .manager = self, .index = .group, .cursor = self.groups.first(realm, group_id) };
     }
 
-    /// 从 `start` 下标起找下一个在用槽位。
-    ///
-    /// 给漂移巡检用（`Maintenance.rehomeDrifted`）：它要按 tick 限额分批扫全表，因此必须能
-    /// 从上次停下的地方接着走，而不是每次从 0 开始——从 0 开始的话限额会让后半张表
-    /// 永远轮不到，那些连接就一直留在错位置上。
-    ///
-    /// 返回下标而不是把游标藏在管理器里：巡检自己决定何时归零（扫完一圈），
-    /// 而管理器不该知道"一圈"这个概念。
-    pub fn nextLive(self: *ConnectionManager, start: usize) ?LiveSlot {
-        var index = start;
-        while (index < self.slots.len) : (index += 1) {
-            if (self.slots[index].in_use) return .{ .index = index, .ctx = &self.slots[index].ctx };
-        }
-        return null;
-    }
-
-    pub const LiveSlot = struct {
-        index: usize,
-        ctx: *ConnectionContext,
-    };
-
-    pub const DestIterator = struct {
+    pub const Connections = struct {
         manager: *ConnectionManager,
+        index: enum { dest, group },
         cursor: ?u32,
 
-        pub fn next(self: *DestIterator) ?*ConnectionContext {
-            const index = self.cursor orelse return null;
-            const slot = &self.manager.slots[index];
-            self.cursor = slot.next_by_dest;
-            return &slot.ctx;
+        pub fn next(self: *Connections) ?*ConnectionContext {
+            const slot = switch (self.index) {
+                .dest => blk: {
+                    const current = self.cursor orelse return null;
+                    self.cursor = self.manager.slots[current].next_by_dest;
+                    break :blk current;
+                },
+                .group => self.manager.groups.nextSlot(&self.cursor) orelse return null,
+            };
+            return &self.manager.slots[slot].ctx;
+        }
+
+        pub fn count(self: Connections) usize {
+            var it = self;
+            var n: usize = 0;
+            while (it.next()) |_| n += 1;
+            return n;
+        }
+    };
+
+    /// Charge every slot, including holes. Slicing up front bounds work even in
+    /// a sparse pool and wraps immediately when the batch ends on the last slot.
+    pub fn clientBatch(self: *ConnectionManager, cursor: *usize, budget: usize) ClientBatch {
+        const end = @min(cursor.* +| budget, self.slots.len);
+        const slots = self.slots[cursor.*..end];
+        cursor.* = if (end == self.slots.len) 0 else end;
+        return .{ .slots = slots };
+    }
+
+    pub const ClientBatch = struct {
+        slots: []Slot,
+
+        pub fn next(self: *ClientBatch) ?*ConnectionContext {
+            while (self.slots.len > 0) {
+                const slot = &self.slots[0];
+                self.slots = self.slots[1..];
+                if (slot.in_use and !slot.ctx.peer_node) return &slot.ctx;
+            }
+            return null;
         }
     };
 
@@ -412,27 +398,6 @@ pub const ConnectionManager = struct {
         slot.ctx.clearChannels();
     }
 
-    pub fn groupConnections(self: *ConnectionManager, realm: RealmId, group_id: u64) GroupIterator {
-        return .{ .manager = self, .cursor = self.groups.first(realm, group_id) };
-    }
-
-    pub fn groupCount(self: *ConnectionManager, realm: RealmId, group_id: u64) usize {
-        var it = self.groupConnections(realm, group_id);
-        var n: usize = 0;
-        while (it.next()) |_| n += 1;
-        return n;
-    }
-
-    pub const GroupIterator = struct {
-        manager: *ConnectionManager,
-        cursor: ?u32,
-
-        pub fn next(self: *GroupIterator) ?*ConnectionContext {
-            const slot = self.manager.groups.nextSlot(&self.cursor) orelse return null;
-            return &self.manager.slots[slot].ctx;
-        }
-    };
-
     /// 当前活跃连接数；drain 期间用它判断存量是否已收敛。
     pub fn count(self: *const ConnectionManager) usize {
         return self.live;
@@ -457,19 +422,10 @@ pub const ConnectionManager = struct {
         return .{ .connections = self.live, .exchanges = exchanges, .frame_spills = frame_spills };
     }
 
-    /// 池容量，即配置允许的最大并发连接数。
-    pub fn capacity(self: *const ConnectionManager) usize {
-        return self.slots.len;
-    }
-
-    pub fn workerId(self: *const ConnectionManager) u8 {
-        return self.worker_id;
-    }
-
     /// A binding with an opaque callback key translates it to a generation-checked
     /// handle at the boundary. All subsequent operations use that handle.
     pub fn handleForCallback(self: *const ConnectionManager, key: usize) ?SessionHandle {
-        const index = self.callback_index.get(key) orelse return null;
+        const index = (self.callback_index.get(.{ .key = key }) orelse return null).slot;
         const slot = &self.slots[index];
         return if (slot.in_use) slot.ctx.session_handle else null;
     }

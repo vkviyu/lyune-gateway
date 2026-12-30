@@ -55,20 +55,20 @@ pub const Router = struct {
 
     /// A reload only publishes declarations. Materialize a new route on the
     /// worker that needs it. Continuations use their original transport instead.
-    pub fn find(self: *Router, scope: registry.ScopedRoute) ?transport.BackendTransport {
+    pub fn getOrInstall(self: *Router, scope: registry.ScopedRoute) !transport.BackendTransport {
         if (self.registry.find(scope)) |found| return found;
-        const routes = self.routes orelse return null;
-        const entry = routes.catalog.find(scope) orelse return null;
+        const routes = self.routes orelse return error.RouteNotFound;
+        const entry = routes.catalog.find(scope) orelse return error.RouteNotFound;
         const instance = routes.install(&self.registry, entry) catch |err| {
             std.log.warn("[ROUTE] cannot install realm={} group=0x{x} route=0x{x}: {s}", .{
                 scope.realm, scope.route.group, scope.route.route_key, @errorName(err),
             });
-            return null;
+            return err;
         };
         std.log.info("[ROUTE] transport created on demand: realm={} group=0x{x} route=0x{x}", .{
             scope.realm, scope.route.group, scope.route.route_key,
         });
-        instance.resolve(onBackendReady, null);
+        instance.resolve(.{ .callback = onBackendReady });
         return instance;
     }
 
@@ -79,7 +79,7 @@ pub const Router = struct {
         return if (current.id() == id) current else null;
     }
 
-    pub fn cancel(self: *Router, id: usize, stream: u64) void {
+    pub fn cancel(self: *Router, id: usize, stream: transport.StreamHandle) void {
         if (self.registry.findById(id)) |found| found.invalidateStream(stream);
     }
 
@@ -99,7 +99,7 @@ pub const Router = struct {
     }
 
     pub fn start(self: *Router) void {
-        self.resolveRegistered(onBackendReady);
+        self.resolveRegistered(.{ .callback = onBackendReady });
     }
 
     pub fn maintain(self: *Router, now: u64) void {
@@ -107,15 +107,14 @@ pub const Router = struct {
             if (now -| last < maintenance_interval_us) return;
         }
         self.last_maintenance_us = now;
-        // Registering a fresh callback on each tick would grow the wait list
-        // while a replica is connecting.
+        // A maintenance sweep leaves the initial readiness notification intact.
         self.resolveRegistered(null);
         if (self.routes) |routes| routes.nats.maintain();
     }
 
     fn resolveRegistered(self: *Router, callback: ?transport.ResolveCallback) void {
         var it = self.entries();
-        while (it.next()) |entry| entry.transport.resolve(callback, null);
+        while (it.next()) |entry| entry.transport.resolve(callback);
     }
 
     pub fn entries(self: *const Router) registry.TransportRegistry.Iterator {
@@ -159,10 +158,18 @@ test "a rejected registration returns its slot and preserves the live instance" 
     const first = try routes.install(&router.registry, entry);
     try t.expectError(error.DuplicateRoute, routes.install(&router.registry, entry));
     try t.expectEqual(1, direct.live);
-    try t.expectEqual(first.id(), router.find(entry.route).?.id());
+    try t.expectEqual(first.id(), (try router.getOrInstall(entry.route)).id());
     entry.route.realm += 1;
     const second = try routes.install(&router.registry, entry);
     try t.expect(first.id() != second.id());
     try t.expect(router.boundTransport(entry.route, first.id()) == null);
     try t.expectEqual(second.id(), router.boundTransport(entry.route, second.id()).?.id());
+
+    var slots = [_]catalog.RouteEntry{.{ .route = .init(3, 2, 3) }};
+    const full_catalog = catalog.RouteCatalog{ .slots = &slots, .len = .init(1) };
+    router.routes = .{ .catalog = &full_catalog, .direct = &direct, .nats = &nats };
+    try t.expectError(error.RouteNotFound, router.getOrInstall(.init(4, 2, 3)));
+    try t.expectError(error.TooManyRoutes, router.getOrInstall(slots[0].route));
+    try t.expect(router.registry.find(slots[0].route) == null);
+    try t.expectEqual(2, direct.live);
 }

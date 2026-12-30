@@ -30,7 +30,7 @@ type WSSConfig struct {
 }
 
 // DialConfig selects QUIC with Address, WSS with WSS, or QUIC first when
-// both are supplied. Neither transport is tried after a TLS verification error.
+// both are supplied. A TLS verification error never triggers fallback.
 type DialConfig struct {
 	// Address is the QUIC endpoint in host:port form.
 	Address string
@@ -81,11 +81,16 @@ func (e *DialError) Unwrap() []error { return []error{e.QUIC, e.WSS} }
 // applies to reachability errors during the initial handshake. A new dial and
 // authentication are required after an established session disconnects.
 func Dial(ctx context.Context, cfg DialConfig, opts Options) (*Client, error) {
+	c, _, err := dial(ctx, cfg, opts, false)
+	return c, err
+}
+
+func dial(ctx context.Context, cfg DialConfig, opts Options, retry bool) (*Client, *QUICRetry, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if cfg.Address == "" && cfg.WSS == nil {
-		return nil, errors.New("a QUIC address or WSS endpoint is required")
+		return nil, nil, errors.New("a QUIC address or WSS endpoint is required")
 	}
 	cfg = cfg.withDefaults()
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
@@ -95,7 +100,7 @@ func Dial(ctx context.Context, cfg DialConfig, opts Options) (*Client, error) {
 		var err error
 		endpoint, err = wss.ParseEndpoint(cfg.WSS.URL, cfg.WSS.Origin, cfg.ServerName)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var failedQUIC error
@@ -111,46 +116,75 @@ func Dial(ctx context.Context, cfg DialConfig, opts Options) (*Client, error) {
 			attempt, stop = context.WithTimeout(ctx, limit)
 			defer stop()
 		}
-		raw, err := connectQUIC(attempt, cfg)
-		if err == nil {
-			if ctx.Err() != nil {
-				_ = raw.CloseWithError(0, "dial canceled")
-				return nil, ctx.Err()
-			}
-			name := cfg.ServerName
-			if name == "" {
-				name, _, _ = net.SplitHostPort(cfg.Address)
-			}
-			return New(raw, cfg.Address, name, opts), nil
+		first := cfg.openQUIC(attempt)
+		if first.err == nil || ctx.Err() != nil || cfg.WSS == nil || !IsReachabilityError(first.err) {
+			c, err := first.client(ctx, opts)
+			return c, nil, err
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		failedQUIC = first.err
+		if retry {
+			return raceFallback(ctx, cfg, endpoint, opts, failedQUIC)
 		}
-		if cfg.WSS == nil || !canFallback(err) {
-			return nil, err
-		}
-		failedQUIC = err
 	}
+	c, err := cfg.openWSS(ctx, endpoint, failedQUIC).client(ctx, opts)
+	if err != nil && failedQUIC != nil {
+		err = &DialError{QUIC: failedQUIC, WSS: err}
+	}
+	return c, nil, err
+}
+
+// A handshake has no application callbacks until the caller selects it.
+type handshake struct {
+	conn   transportSession
+	status Status
+	err    error
+}
+
+func (h handshake) client(ctx context.Context, opts Options) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		h.discard()
+		return nil, err
+	}
+	if h.err != nil {
+		return nil, h.err
+	}
+	return newClient(h.conn, h.status, opts), nil
+}
+
+func (h handshake) discard() {
+	if h.conn != nil {
+		h.conn.close("dial canceled")
+	}
+}
+
+func (cfg DialConfig) openQUIC(ctx context.Context) handshake {
+	conn, err := connectQUIC(ctx, cfg)
+	if err != nil {
+		return handshake{err: err}
+	}
+	name := cfg.ServerName
+	if name == "" {
+		name, _, _ = net.SplitHostPort(cfg.Address)
+	}
+	return handshake{conn: quicSession{conn}, status: Status{Target: cfg.Address, ServerName: name, Transport: TransportQUIC}}
+}
+
+func (cfg DialConfig) openWSS(ctx context.Context, endpoint wss.Endpoint, failedQUIC error) handshake {
 	conn, err := endpoint.Dial(ctx, cfg.tlsConfig(), wss.Config{KeepAlivePeriod: cfg.KeepAlivePeriod})
 	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		if failedQUIC != nil {
-			return nil, &DialError{QUIC: failedQUIC, WSS: err}
-		}
-		return nil, err
+		return handshake{err: err}
 	}
 	status := Status{Target: endpoint.URL, ServerName: endpoint.ServerName, Transport: TransportWSS}
 	if failedQUIC != nil {
 		status.FallbackReason = failedQUIC.Error()
 	}
-	return newClient(wssSession{conn}, status, opts), nil
+	return handshake{conn: wssSession{conn}, status: status}
 }
 
-// Keep this allowlist narrow. Peer refusal, TLS, ALPN and protocol errors
-// must remain visible to the caller, even if a secondary endpoint is set.
-func canFallback(err error) bool {
+// IsReachabilityError reports whether a single failed dial is eligible for
+// transport fallback. Caller cancellation, TLS, ALPN, protocol failures and
+// explicit peer refusals must remain visible even with a secondary endpoint.
+func IsReachabilityError(err error) bool {
 	var transport *quic.TransportError
 	var application *quic.ApplicationError
 	var cert *tls.CertificateVerificationError

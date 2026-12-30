@@ -2,7 +2,7 @@
 
 ## 接入边界
 
-客户端通过 Raw QUIC 或 WSS 进入相同的 Worker，网关仍负责 SNI、认证策略、连接令牌、成员关系和下行投递。每条 `(realm, group, route_key)` 路由引用一个具名后端。`quic` 使用 Direct，`nats` 使用 Relay，两者可以混用。客户端看不到 NATS 地址，无须更新帧头、ALPN 或客户端 ABI。节点间转发继续使用原有集群链路。
+客户端通过 Raw QUIC 或 WSS 进入相同的 Worker，网关仍负责 SNI、认证策略、连接令牌、成员关系和下行投递。每条 `(realm, group, route_key)` 路由引用一个具名后端。`quic` 使用 Direct，`nats` 使用 Relay，两者可以混用。客户端看不到 NATS 地址，无须更新帧头、ALPN 或客户端 ABI。跨节点的用户和群组投递继续使用 Peer 链路。踢下线和组成员变更须通过目标连接所属节点的回程下发，网关只在该节点内交接这些控制帧。
 
 首期使用 [Core NATS](https://docs.nats.io/learn/core-nats/) 的即时投递。服务副本用同一队列组，每个 OPEN 只交给其中一个副本。独立订阅可用于观察和单向事件。需要响应的路由只能有一个处理组。Core NATS 至多投递一次，网关不重放业务操作。重试、幂等、持久化、离线补发属于业务层。游戏 DATAGRAM 仍适合 Direct。
 
@@ -125,6 +125,8 @@ Go 服务端通过 `backend.Handler`、`Exchange` 和 `Peer` 复用 Direct 的�
 网关和该 C 库链接同一套静态 OpenSSL。nats.c 读取 .creds 文件并解析 NKey，[credentials.c](../src/backend/nats/credentials.c) 调用 [OpenSSL EVP](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-ED25519/) 完成代理随机质询的 Ed25519 签名。原生客户端库没有引入 NATS。
 
 [Go SDK](../validation/sdk/backend/nats) 使用 [nats.go v1.53.0](https://github.com/nats-io/nats.go/releases/tag/v1.53.0)，与其余 SDK 包统一使用 Go `1.27.4`。服务入口和处理器示例见 [Go SDK](go_sdk.md)。处理器应监听传入的 context，收到取消信号后尽快返回。网关默认在请求空闲 60 秒后取消，Go 端默认 90 秒清理没有收到取消信号的交换。
+
+[NATS 路由](../src/backend/nats/transport.zig) 的 `resolve` 与发送共用 `isReady`。代理会话必须可用，且当前路由必须完成旧会话的终止事件交付。两者可以按任意顺序完成。连接先恢复时，`ready` 指标会先恢复，仍在清理的路由会拒绝新请求。就绪通知不承诺队列有空位，也不保证业务服务在线。
 
 网关日志的 `[NATS_METRICS]` 按 Worker 汇总。`ready` 表示就绪连接数与具名连接总数。`streams` 是在途数量，`waiting` 是等待副本绑定的 DATA 数，`incoming` 和 `outgoing` 是接收与发送队列中的消息数。`rejected` 统计本地限额和接收失败，`no_responders` 统计代理返回的无人订阅通知，`reconnects` 统计成功恢复次数。原 `[METRICS]` 内的 `backend_connections` 和 `recv_slots` 只统计 Direct。
 

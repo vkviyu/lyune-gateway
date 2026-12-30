@@ -45,13 +45,13 @@ test "one exchange rides one backend stream and finishes on eof" {
     );
     try std.testing.expectEqual(@as(usize, 1), recorder.opened);
     try std.testing.expectEqual(@as(usize, 0), recorder.fins);
-    try std.testing.expectEqual(StreamRecorder.opened_handle, ctx.inboundExchange(client_stream).?.backend.?.key.stream);
+    try std.testing.expectEqual(StreamRecorder.opened_handle, ctx.inboundExchange(client_stream).?.input.service.key.stream);
 
     const middle = try encoder.encodeData(.{}, "body");
     _ = dispatch.dispatchFrame(&worker, &ctx, client_stream, try codec.parseExactFrame(middle));
     try std.testing.expectEqual(@as(usize, 1), recorder.opened);
     try std.testing.expectEqual(@as(usize, 1), recorder.appended);
-    try std.testing.expectEqual(@as(?u64, StreamRecorder.opened_handle), recorder.last_handle);
+    try std.testing.expectEqual(@as(?backend.transport.StreamHandle, StreamRecorder.opened_handle), recorder.last_handle);
     try std.testing.expectEqual(@as(usize, 0), recorder.fins);
 
     const end = try encoder.encodeData(protocol.frame.Flags.last(), "tail");
@@ -62,8 +62,7 @@ test "one exchange rides one backend stream and finishes on eof" {
     // eof 之后句柄就该丢掉（后端流已 fin），但条目留着当"这条流用过了"的凭据；
     // 回程映射也要留着等后端响应，且只登记一次。
     const finished = ctx.inboundExchange(client_stream).?;
-    try std.testing.expect(finished.input_complete);
-    try std.testing.expect(finished.backend == null);
+    try std.testing.expect(finished.input == .complete);
     try std.testing.expectEqual(@as(u32, 1), worker.inflight.routeCount());
 }
 
@@ -215,18 +214,17 @@ test "a control exchange is handled locally and still leaves a record" {
 
     var buf: [128]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
-    const heartbeat = try encoder.encodeHeartbeat();
+    const heartbeat = try encoder.encodeControlFrame(.heartbeat, &.{});
 
     try std.testing.expectEqual(
         dispatch.FrameOutcome.continue_stream,
         dispatch.dispatchFrame(&worker, &ctx, 4, try codec.parseExactFrame(heartbeat)),
     );
     try std.testing.expectEqual(@as(usize, 0), recorder.opened);
-    try std.testing.expect(ctx.inboundExchange(4).?.input_complete);
-    try std.testing.expect(ctx.inboundExchange(4).?.backend == null);
+    try std.testing.expect(ctx.inboundExchange(4).?.input == .complete);
 
     // 同一条流上再来一个控制交换必须被判违规。
-    const again = try encoder.encodeHeartbeat();
+    const again = try encoder.encodeControlFrame(.heartbeat, &.{});
     try std.testing.expectEqual(
         dispatch.FrameOutcome.close_connection,
         dispatch.dispatchFrame(&worker, &ctx, 4, try codec.parseExactFrame(again)),
@@ -254,10 +252,14 @@ test "an unknown route fails the exchange without touching the connection" {
     const stray = try encoder.encodeOpen(.service, RouteId.init(0x99, 0x99), .required, protocol.frame.Flags.last(), "nowhere");
 
     try std.testing.expectEqual(
-        dispatch.FrameOutcome.continue_stream,
+        dispatch.FrameOutcome.refused,
         dispatch.dispatchFrame(&worker, &ctx, 4, try codec.parseExactFrame(stray)),
     );
     try std.testing.expectEqual(@as(usize, 0), recorder.opened);
-    // 不留条目：后续分片会走"查不到交换"那条丢弃路径，而不是被判违规。
     try std.testing.expect(ctx.inboundExchange(4) == null);
+    const retry = try encoder.encodeOpen(.service, test_route, .required, .last(), "valid");
+    try std.testing.expectEqual(dispatch.FrameOutcome.stop_stream, dispatch.dispatchFrame(&worker, &ctx, 4, try codec.parseExactFrame(retry)));
+    try std.testing.expectEqual(0, recorder.opened);
+    try std.testing.expectEqual(dispatch.FrameOutcome.continue_stream, dispatch.dispatchFrame(&worker, &ctx, 8, try codec.parseExactFrame(retry)));
+    try std.testing.expectEqual(1, recorder.opened);
 }

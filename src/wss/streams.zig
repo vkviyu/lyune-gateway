@@ -9,7 +9,7 @@ pub const Streams = struct {
     server: ?u64 = null,
 
     pub fn claim(self: *Streams, id: u64) bool {
-        if (id >= StreamType.limit or id & 3 != 0) return false;
+        if (StreamType.fromStreamId(id) != .client_bidi) return false;
         if (self.client) |previous| if (id <= previous) return false;
         self.client = id;
         return true;
@@ -17,8 +17,8 @@ pub const Streams = struct {
 
     /// TransportSession 顺序分配 1、5、9……，已开始的推送允许后续 DATA。
     pub fn noteWrite(self: *Streams, id: u64) bool {
-        if (!StreamType.validBidi(id)) return false;
-        if (id & 3 == 0) return true;
+        const stream = StreamType.fromStreamId(id) orelse return false;
+        if (stream == .client_bidi) return true;
         if (self.server) |previous| {
             if (id <= previous) return true;
             if (id != previous + 4) return false;
@@ -29,7 +29,9 @@ pub const Streams = struct {
 
     /// envelope.decode 已验证流编号。客户端在推送反向只能发送空 FIN 或方向控制。
     pub fn accepts(self: *const Streams, record: envelope.Record) bool {
-        if (!record.isServerInitiated()) return true;
+        if (record.record_type == .ephemeral) return true;
+        const stream = StreamType.fromStreamId(record.stream_id) orelse return false;
+        if (stream == .client_bidi) return true;
         const highest = self.server orelse return false;
         if (record.stream_id > highest) return false;
         return record.record_type != .stream or (record.fin and record.payload.len == 0);
@@ -55,6 +57,9 @@ test "only an existing push can receive an empty FIN, RESET or STOP" {
     var streams = Streams{};
     const ack = envelope.Record{ .record_type = .stream, .stream_id = 1, .fin = true };
     try std.testing.expect(!streams.accepts(ack));
+    try std.testing.expect(streams.accepts(.{ .record_type = .ephemeral }));
+    try std.testing.expect(!streams.accepts(.{ .record_type = .reset, .stream_id = 2 }));
+    try std.testing.expect(!streams.accepts(.{ .record_type = .stop, .stream_id = StreamType.limit }));
     try std.testing.expect(!streams.claim(1));
     try std.testing.expect(!streams.claim(1 << 62));
     try std.testing.expect(streams.noteWrite(1));

@@ -9,40 +9,19 @@ pub const Connection = struct {
     /// inner 存储 picoquic 的 C 连接指针（picoquic_cnx_t*）。这是对 C 结构体的包装
     inner: quic_c.QuicCnx,
 
-    /// 可选的用户数据指针，用于关联自定义数据到连接上。?*anyopaque 是 Zig 的可空任意指针类型。
-    user_ctx: ?*anyopaque = null,
-
     /// 工厂方法：把 C 指针包装成 Zig 的 Connection 结构
     pub fn fromRaw(cnx: quic_c.QuicCnx) Connection {
         return .{ .inner = cnx };
     }
 
-    /// 获取连接状态
-    ///
-    /// 调用 C 函数获取链接状态，然后用 @enumFromInt 把整数转换为我们定义的枚举类型
-    pub fn getState(self: *const Connection) quic_c.ConnectionState {
-        const state = quic_c.c.picoquic_get_cnx_state(self.inner);
-        return @enumFromInt(state);
-    }
-
-    /// 连接是否已建立
+    /// 只在完整握手之后发送应用数据。
     pub fn isConnected(self: *const Connection) bool {
-        return self.getState().isConnected();
-    }
-
-    /// 连接是否已断开
-    pub fn isDisconnected(self: *const Connection) bool {
-        return self.getState().isDisconnected();
+        return quic_c.c.picoquic_get_cnx_state(self.inner) == quic_c.c.picoquic_state_ready;
     }
 
     /// 获取本地连接 ID
     pub fn getLocalConnectionId(self: *const Connection) quic_c.ConnectionId {
         return quic_c.c.picoquic_get_local_cnxid(self.inner);
-    }
-
-    /// 获取远端连接 ID
-    pub fn getRemoteConnectionId(self: *const Connection) quic_c.ConnectionId {
-        return quic_c.c.picoquic_get_remote_cnxid(self.inner);
     }
 
     /// 向 stream 写入数据
@@ -77,26 +56,6 @@ pub const Connection = struct {
         if (rc != 0) return Error.DatagramSendFailed;
     }
 
-    /// 标记 stream 为活跃状态
-    ///
-    /// picoquic 会在下次发送时处理该 stream
-    pub fn markStreamActive(
-        self: *Connection,
-        stream_id: u64,
-        is_active: bool,
-        context: ?*anyopaque,
-    ) Error!void {
-        const rc = quic_c.c.picoquic_mark_active_stream(
-            self.inner,
-            stream_id,
-            if (is_active) 1 else 0,
-            context,
-        );
-        if (rc != 0) {
-            return Error.MarkStreamFailed;
-        }
-    }
-
     /// 关闭 stream
     ///
     /// 发送 RESET_STREAM 帧关闭 stream
@@ -127,38 +86,15 @@ pub const Connection = struct {
         _ = quic_c.c.picoquic_close(self.inner, @intCast(app_error_code));
     }
 
-    /// 设置连接的回调函数，用于接收事件通知
-    pub fn setCallback(
-        self: *Connection,
-        callback: quic_c.c.picoquic_stream_data_cb_fn,
-        context: ?*anyopaque,
-    ) void {
-        quic_c.c.picoquic_set_callback(self.inner, callback, context);
-    }
-
-    /// 客户端在 TLS ClientHello 里请求的 SNI（server_name）；没发则为 null。
-    ///
-    /// 网关用它确定这条连接属于哪个隔离域（见 foundation.realm）。它由证书链背书，
-    /// 因此可以当作可信输入——这是它比"客户端在帧里自称身份"强的地方。
-    ///
-    /// 可用时机：握手完成之后（`.ready` 回调里已经可读）。更早的阶段 picoquic 不向
-    /// 应用层暴露，所以隔离域只能在连接就绪时确定，不能更早。
-    ///
-    /// 返回的切片由 picotls 持有，生命周期跟随连接；需要跨连接保存必须自己拷贝。
+    /// 握手就绪后读取客户端提供的 SNI，按配置选择 realm。用户身份由该 realm 的认证策略确定。
+    /// 切片由 picotls 持有，生命周期跟随连接。
     pub fn getServerName(self: *const Connection) ?[]const u8 {
         const raw = quic_c.c.picoquic_tls_get_sni(self.inner) orelse return null;
         return std.mem.span(raw);
     }
 
-    /// 获取连接所属的 QUIC 上下文（Server/Client 实例）
-    pub fn getQuicContext(self: *const Connection) quic_c.QuicCtx {
-        return quic_c.c.picoquic_get_quic_ctx(self.inner);
-    }
-
     pub const Error = error{
         StreamWriteFailed,
-        MarkStreamFailed,
         DatagramSendFailed,
-        ConnectionClosed,
     };
 };

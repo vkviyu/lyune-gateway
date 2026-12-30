@@ -13,6 +13,7 @@ const connection = @import("connection.zig");
 const ConnectionManager = connection.ConnectionManager;
 const inflight = @import("inflight.zig");
 const Egress = @import("push_state.zig").Egress;
+const RedirectPorts = @import("placement.zig").RedirectPorts;
 const Snapshot = @import("placement.zig").Snapshot;
 const PeerLinks = @import("peer_link.zig").PeerLinks;
 
@@ -25,7 +26,7 @@ pub const DataPlane = struct {
     worker_id: u8,
     coordinator: *control.Coordinator,
     realms: *const foundation.realm.Table,
-    client_port: u16,
+    redirect_ports: RedirectPorts,
     peer_links: ?*PeerLinks = null,
     placement: Snapshot,
     backends: backend.Router,
@@ -47,7 +48,7 @@ pub const DataPlane = struct {
         worker_id: u8,
         coordinator: *control.Coordinator,
         realms: *const foundation.realm.Table,
-        client_port: u16,
+        redirect_ports: RedirectPorts,
         max_connections: u32,
         max_datagram_frame_size: u16,
     };
@@ -56,11 +57,12 @@ pub const DataPlane = struct {
     pub fn init(allocator: std.mem.Allocator, options: Options, registry: backend.TransportRegistry) !Self {
         const coordinator = options.coordinator;
         const thread_id = options.worker_id;
+        const max_nodes = coordinator.maxNodes();
         var snapshot = try Snapshot.init(allocator, .{
             .strategy = coordinator.placementStrategy(),
             .self = .{ .node_id = coordinator.nodeId(), .worker_id = thread_id },
             .worker_count = coordinator.workerCount(),
-        }, coordinator.maxNodes());
+        }, max_nodes);
         errdefer snapshot.deinit(allocator);
 
         // 会话槽位池与 QUIC 层共用同一个上限，避免出现"picoquic 接了但业务层放不下"。
@@ -69,7 +71,7 @@ pub const DataPlane = struct {
 
         // 投递回报的编码缓冲与流式会话表在这里一次分配好，之后运行期不再申请。
         // 会话号带 worker_id，所以本节点内不会撞号（见 push_session.Table.nextId）。
-        var egress_state = try Egress.init(allocator, thread_id);
+        var egress_state = try Egress.init(allocator, thread_id, max_nodes);
         errdefer egress_state.deinit();
 
         const control_scratch = try allocator.alloc(u8, protocol.frame.MAX_FRAME_SIZE);
@@ -80,7 +82,7 @@ pub const DataPlane = struct {
         // 对端能发的上限，所以这块缓冲不可能不够。
         const datagram_frame_buf = try allocator.alloc(
             u8,
-            protocol.frame.OPEN_HEADER_SIZE + 2 + protocol.body.dest_id_size +
+            protocol.frame.OPEN_HEADER_SIZE + protocol.body.TargetList.byteSize(1) +
                 options.max_datagram_frame_size,
         );
         errdefer allocator.free(datagram_frame_buf);
@@ -97,7 +99,7 @@ pub const DataPlane = struct {
             .worker_id = thread_id,
             .coordinator = coordinator,
             .realms = options.realms,
-            .client_port = options.client_port,
+            .redirect_ports = options.redirect_ports,
             .placement = snapshot,
             .backends = .{ .registry = registry },
             .conn_manager = conn_manager,
@@ -142,13 +144,6 @@ pub const DataPlane = struct {
         return ctx.session_handle;
     }
 
-    /// Only normal client FIN uses this path. Cancellation must never synthesize FIN.
-    pub fn finishBackendStream(self: *Self, stream: connection.BackendStream) backend.TransportError!void {
-        const transport = self.backends.boundTransport(stream.scope, stream.key.transport) orelse return error.Closed;
-        _ = try transport.sendStream(stream.key.stream, &.{}, true);
-        self.inflight.finishRequest(stream.key, self.nowUs());
-    }
-
     pub fn cancelBackendStream(self: *Self, key: inflight.StreamKey) void {
         self.backends.cancel(key.transport, key.stream);
     }
@@ -158,32 +153,12 @@ pub const DataPlane = struct {
     /// pub 是给 ingress.zig 用的：门禁拒绝与各类上行失败都要回一个 gateway_error。
     pub fn replyControl(self: *Self, session: SessionHandle, stream_id: u64, ctrl_type: protocol.frame.ControlType, body: []const u8) void {
         const ctx = self.conn_manager.getByHandle(session) orelse return;
-        if (ctx.responseClosed(stream_id)) return;
-
         var encoder = protocol.codec.FrameEncoder.init(self.control_scratch);
         const data = encoder.encodeControlReply(ctrl_type, body) catch |err| {
             err_handler.reportError(.session, "Failed to encode control frame", err);
             ctx.resetOpenResponse(stream_id);
             return;
         };
-        ctx.transport.write(stream_id, data, true) catch |err| {
-            err_handler.reportError(.session, "Failed to write control frame to client", err);
-            ctx.transport.resetSend(stream_id, 0);
-        };
-        ctx.noteResponseClosed(stream_id);
-    }
-
-    /// 成功接纳一个 `ResponseMode.none` 请求后关闭返回方向，不发送应用帧。
-    ///
-    /// 空 FIN 是传输层收尾，不是业务确认：它只表示认证、路由、配额检查已经通过，
-    /// 请求也已交给 BackendTransport。后端是否完成业务处理不会再回到客户端。
-    pub fn finishResponseWithoutPayload(self: *Self, session: SessionHandle, stream_id: u64) void {
-        const ctx = self.conn_manager.getByHandle(session) orelse return;
-        if (ctx.responseClosed(stream_id)) return;
-        ctx.transport.write(stream_id, &.{}, true) catch |err| {
-            err_handler.reportError(.session, "Failed to finish no-response exchange", err);
-            ctx.transport.resetSend(stream_id, 0);
-        };
-        ctx.noteResponseClosed(stream_id);
+        ctx.finishResponse(stream_id, data);
     }
 };

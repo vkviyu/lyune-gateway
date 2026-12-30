@@ -7,7 +7,6 @@ const quic = @import("../quic/mod.zig");
 const reactor = @import("../reactor/mod.zig");
 
 const backend_mod = @import("transport.zig");
-const TransportError = backend_mod.TransportError;
 const protocol = @import("../protocol/mod.zig");
 const RouteId = protocol.frame.RouteId;
 
@@ -45,10 +44,9 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
         .key_file = "server.key",
         .bind_address = .{ 127, 0, 0, 1 },
         .bind_port = 0,
-    }, 1, 0, &loop, null, &router, null);
+    }, 1, 0, &loop, null, &router, .{ .client = null });
     defer server.deinit();
-    server.setCallbacks(&probe, null, Probe.onData, null);
-    server.start();
+    server.start(.{ .context = &probe, .on_stream_data = Probe.onData });
 
     var shared = try testPool(&loop);
     defer shared.deinit();
@@ -57,11 +55,11 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     var resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, port) };
     var transport = DirectTransport.init(allocator, .{
         .endpoints = &endpoints,
-        .verify_cert = false,
+        .client = .{ .verify_cert = false },
     }, resolver.asResolver(), foundation.realm.default_realm, &shared);
     defer transport.deinit();
     const api = transport.asTransport();
-    api.resolve(null, null);
+    api.resolve(null);
     const conn = transport.conns.items[0];
     var attempts: usize = 0;
     while (!conn.isReady() and attempts < 5000) : (attempts += 1) {
@@ -90,6 +88,11 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expectError(error.RequestStopped, api.sendStream(stopped, "late", false));
     try std.testing.expectError(error.RequestStopped, api.sendStream(stopped, &.{}, true));
     try std.testing.expectEqual(@as(usize, 2), conn.queue.count);
+    // A new stream cannot consume an out-of-range QUIC ID. The pending STOP
+    // and sibling exchange remain live on the original connection.
+    conn.next_bidi_stream_id = 1 << 62;
+    try std.testing.expectError(error.StreamIdExhausted, api.send("exhausted"));
+    try std.testing.expectEqual(1 << 62, conn.next_bidi_stream_id);
     try std.testing.expectEqual(sibling, try api.sendStream(sibling, "more", false));
     // An unrelated failed write must not inherit the sibling's STOP.
     try std.testing.expectError(error.SendFailed, api.sendStream(finished, "late", true));
@@ -134,17 +137,6 @@ test "real picoquic STOP rejects append and empty FIN before Worker polls withou
     try std.testing.expect(response.is_fin);
 }
 
-const Resolution = struct {
-    done: bool = false,
-    failure: ?TransportError = null,
-
-    fn complete(ctx: ?*anyopaque, err: ?TransportError) void {
-        const self: *Resolution = @ptrCast(@alignCast(ctx.?));
-        self.failure = err;
-        self.done = true;
-    }
-};
-
 test "DirectTransport sends a complete exchange to an external Reactor" {
     if (!build_options.enable_integration_tests) return error.SkipZigTest;
 
@@ -163,21 +155,21 @@ test "DirectTransport sends a complete exchange to an external Reactor" {
     const endpoints = [_]Endpoint{.{ .host = "127.0.0.1", .port = port }};
     var transport = DirectTransport.init(t.allocator, .{
         .endpoints = &endpoints,
-        .alpn = "lyune/2",
-        .verify_cert = false,
+        .client = .{ .alpn = "lyune/2", .verify_cert = false },
     }, resolver.asResolver(), foundation.realm.default_realm, &shared);
     defer transport.deinit();
 
     const api = transport.asTransport();
     const route = RouteId.init(1, 0);
-    var resolution = Resolution{};
-    api.resolve(Resolution.complete, &resolution);
+    var resolution = @import("testing.zig").ResolveProbe{};
+    api.resolve(resolution.callback());
     for (0..600) |_| {
         try loop.run(.no_wait);
-        if (resolution.done) break;
+        if (resolution.count != 0) break;
         try std.Io.sleep(t.io, .fromMilliseconds(10), .awake);
     } else return error.ConnectionTimeout;
-    if (resolution.failure) |err| return err;
+    try t.expectEqual(1, resolution.count);
+    if (resolution.err) |err| return err;
 
     var buf: [128]u8 = undefined;
     var encoder = protocol.codec.FrameEncoder.init(&buf);
@@ -220,9 +212,9 @@ test "the first request after an idle pause must not open a stream on an expired
         .cert_file = "server.crt",
         .key_file = "server.key",
         .bind_address = .{ 127, 0, 0, 1 },
-    }, 1, 0, &loop, null, &router, null);
+    }, 1, 0, &loop, null, &router, .{ .client = null });
     defer server.deinit();
-    server.start();
+    server.start(.{});
 
     var pool = try testPool(&loop);
     defer pool.deinit();
@@ -231,12 +223,11 @@ test "the first request after an idle pause must not open a stream on an expired
     const endpoints = [_]Endpoint{.{ .host = "127.0.0.1", .port = addr.getPort() }};
     var transport = DirectTransport.init(t.allocator, .{
         .endpoints = &endpoints,
-        .verify_cert = false,
-        .idle_timeout_ms = 150,
+        .client = .{ .verify_cert = false, .idle_timeout_ms = 150 },
     }, resolver.asResolver(), foundation.realm.default_realm, &pool);
     defer transport.deinit();
     const api = transport.asTransport();
-    api.resolve(null, null);
+    api.resolve(null);
     const replica = transport.conns.items[0];
     for (0..2000) |_| {
         try loop.run(.no_wait);
@@ -264,6 +255,8 @@ test "the first request after an idle pause must not open a stream on an expired
         try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
     }
     try t.expect(replica.isReady());
+    try t.expectEqual(0, replica.failure_count);
+    try t.expectEqual(0, replica.retry_at);
     const fresh = Handle.decode(try api.sendStream(null, "new request", true));
     try t.expectEqual(0, fresh.stream);
     try t.expect(fresh.generation != generation);

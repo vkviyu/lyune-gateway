@@ -56,11 +56,14 @@
 
 - `listeners.tls` 供 Raw QUIC 和 WSS 共用。省略 `listeners.wss` 即关闭 TCP 入口，启用时应配置浏览器 Origin 白名单。当前 QUIC 监听和出站 UDP 使用 IPv4。
 - `transport: "quic"` 的 `endpoints` 声明服务副本。`alpn` 默认 `lyune/2`，`congestion_control` 默认 `bbr`。默认校验证书，需要提供 `tls.root_certificate_file`。mTLS 需成对填写 `client_certificate_file` 和 `client_private_key_file`。上例关闭证书验证，仅供本地开发。
+- 每个 Worker 的 Direct 连接池上限为 512。单条路由按 `host:port` 去重并保留首次出现的顺序。两条路由即使引用同一个具名后端，也分别占用连接。例如同一组 3 个副本供 4 条路由使用，共计 12 条连接。启动和 SIGHUP 都会在发布前检查总量，超限返回 `TooManyBackendConnections`。NATS 代理地址不占用 Direct 连接池。
 - `transport: "nats"` 的 `endpoints` 声明代理地址。该模式必须指定 `nats.subject_prefix`，默认验证 CA 和主机名，可使用 mTLS 或 `nats.credentials_file`。明文回环测试需要显式设置 `tls.enabled = false`。网关根据实际路由生成主题，客户端的 group 与 route_key 保持原样。[混合配置与全部默认值](nats_transport.md#路由和配置)
 - `runtime.workers` 默认 1，范围 1–256。`runtime.backend_receive_slots_per_worker` 默认 1024，由该 Worker 的 Direct 连接共享。每个具名 NATS 后端另有独立的队列与在途限额。
-- `runtime.backend_poll_interval_ms` 沿用原配置名，默认 10 毫秒且必须大于 0。它控制停机检查、租约、超时回收、重连检查等维护工作的调度频率。后端应答、认证和推送在本轮 I/O 回调结束时立即处理。调低该值会增加维护唤醒次数，正常收发无需设为 1 毫秒。
-- `runtime.realm_capacity` 默认 256，限制 SNI 登记数，每个别名占一项，默认域部署至少需要一个槽位。`runtime.route_capacity` 默认 256，限制所有域的路由总数。realm ID 可以稀疏分配到 65535。
-- 单机可省略 `cluster`。`runtime.node_id` 默认 1，集群参数及 seed 配置见[集群设计](cluster_design.md)。
+- `runtime.backend_poll_interval_ms` 沿用原配置名，默认 10 毫秒且必须大于 0。维护定时器实际间隔最多 5 秒，准入与租约扫描按槽位容量和实际间隔计算每轮预算。它控制停机检查、租约、超时回收、重连检查等维护工作的调度频率。后端应答、认证和推送在本轮 I/O 回调结束时立即处理。调低该值会增加维护唤醒次数，正常收发无需设为 1 毫秒。
+- `runtime.realm_capacity` 默认 256，限制 SNI 登记数，每个别名占一项，配置校验为默认域计一项，运行时默认域直接保存策略，无需分配域名表。`runtime.route_capacity` 默认 256，限制所有域的路由总数。realm ID 可以稀疏分配到 65535。
+- 单机可省略 `cluster`。`runtime.node_id` 默认 1。本机与 seed 都必须满足 `1 ≤ node_id < cluster.max_nodes`。默认 `max_nodes` 为 1,024。成员表、选址和投递按相同范围寻址，详见[集群设计](cluster_design.md)。
+
+`cluster.handoff_queue_capacity` 和 `cluster.message_queue_capacity` 分别限制每个 Worker 的原始包和应用消息积压数。每条队列在配置容量之外保留一个出队槽，供消费者在锁外读取。两个额外槽位每个 Worker 合计预留 2,048 + 65,543 字节载荷空间。默认容量分别为 1,024 和 16。包含队列结构和所有槽位元数据的测量见[路由和传输契约复验](validation.md#路由和传输契约复验)。
 
 ## SIGHUP
 

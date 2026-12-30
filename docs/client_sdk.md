@@ -163,6 +163,10 @@ await client.unbindChannel(2)
 | `lyune_client_bind_channel`、`lyune_client_unbind_channel` | 等待同 ID 的控制回执。`lyune_client_send_datagram` 不产生可靠回执 |
 | `lyune_client_decode_datagram` | 解析 `EPHEMERAL`，返回载荷借用输入缓冲区。若输入来自事件队列，必须在 `pop` 前用完或复制 |
 
+原生核心在一条连接上共享 64 个交换槽位。用满时主动请求返回 `TooManyStreams`，新推送产生带对应流号的 `OVERFLOW` 并结束该流。其他已接纳请求可以继续。宿主仍需及时消费事件，接收时若事件队列也已用满，连接仍可能失败。
+
+在 WSS 上取消上传和回程都未结束的请求，`lyune_client_cancel` 将 RESET 和 STOP 成对入队。遇到 `EventQueueFull` 可先发送并弹出待写事件再重试。取消失败保留原交换，不会只排入其中一条。队列和分配故障测试见[原生客户端测试](../src/client/tests.zig)与 [C 宿主](../validation/client-sdk-abi.c)。
+
 上述事件在 C 中带 `LYUNE_` 前缀。Node 低级入口使用 `native.events`、`native.controls` 中的具名常量，`native.next(handle)` 已经复制 Buffer 并弹出队首，空队列返回 `undefined`。同一个句柄只能有一个事件消费者。
 
 当前 Raw 拨号使用 IPv4。集群 redirect 后的自动重连认证和移动端宿主绑定仍待实现。远程 Linux 与移动设备的运行验证仍在后续阶段。

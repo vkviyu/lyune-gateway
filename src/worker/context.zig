@@ -1,6 +1,6 @@
 //! State scoped to a single logical client session and its incoming exchanges.
 const std = @import("std");
-const Buffers = @import("ingress/buffers.zig").Buffers;
+const ClientBuffers = @import("frame_buffers.zig").ClientBuffers;
 
 const foundation = @import("../foundation/mod.zig");
 const RealmId = foundation.realm.RealmId;
@@ -12,64 +12,27 @@ const client_session = @import("../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
 const TransportSession = client_session.TransportSession;
 
-/// 一条已开出的后端流。
+/// OPEN 固定后端实例和带 realm 的路由，后续 DATA 和空 FIN 都只能写到这条流。
 pub const BackendStream = struct {
-    /// 这条流在在途表里的键：transport 实例身份 + 该实例内部的句柄。
-    ///
-    /// 存整个键而不只存句柄，是为了让"作废这次交换"在任何分支上都能执行——包括
-    /// transport 中途消失（配置重载、后端摘除）那一支，那时已经拿不到 transport
-    /// 实例了，但条目还必须删掉。
-    ///
-    /// 同一次交换的所有 DATA 帧都写到 `key.stream` 上，后端因此看到一条完整有序的
-    /// 字节流。
     key: inflight.StreamKey,
-    /// 开流时使用的注册表键（realm + 路由键）。客户端中途断开时要靠它找回
-    /// transport 去 fin 后端流，否则后端会一直等一个永远不来的结束标记。
-    ///
-    /// 存下来而不是每次从连接上下文再读一次 realm：那样"用哪个 realm 查表"就变成了
-    /// 每个调用点各自的判断，而查错 realm 的后果是把字节写进另一个接入方的后端。
     scope: ScopedRoute,
+    response_mode: protocol.frame.ResponseMode,
+    /// 客户端 FIN 抢在已排队的后端 STOP 前到达，消费 STOP 时无需再通知客户端。
+    transport_fin: bool = false,
 };
 
-/// 本端在一条入站流上接收应用交换时保存的状态。
-///
-/// 协议规定"一条 QUIC 流 = 一次交换"（OPEN + N×DATA，末帧带 eof）。条目的存在
-/// 表示"这条流上有一次已被接纳的交换"，由此得到两条判据（设计文档 §7.5）：
-///
-/// - 交换还在进行却又来 OPEN → 一条流上塞了两次交换，协议违规
-/// - 交换已 `completed` 却又来帧 → eof 之后继续发，协议违规
-///
-/// 反过来，被拒绝的交换**不登记**：网关回了错误帧就当这次交换没发生。这样后续
-/// 分片会因为"查不到交换"被丢弃，而不是升级成协议违规——一次配额拒绝不该
-/// 顺带杀掉整条连接。
-///
-/// 条目在 QUIC FIN 或流被终止时清理，因此"客户端发了 eof 却迟迟不发 FIN"会
-/// 让条目滞留。这只会占用它自己那份 `max_inbound_exchanges_per_connection` 额度，
-/// 伤不到别的连接。
-/// 它只描述“对端正在向本端发送什么”，不代表完整的请求/响应生命周期；请求转给
-/// 后端后的相关性由 `inflight.Tables` 单独持有。这个边界让请求输入完成后仍可等待
-/// 流式响应，而不会把 QUIC 流、入站解析和后端在途三个生命周期混为一谈。
+/// 入站条目从接纳 OPEN 保留到传输 FIN。应用 EOF 之后只需记住流已用过，
+/// 后端回程由 inflight.Tables 独立持有。被拒绝的 OPEN 不登记。
 pub const InboundExchange = struct {
-    /// 后端流；仅当目的地是 `.service` 且交换仍在进行时有值。
-    ///
-    /// 一次性交换（OPEN 直接带 eof）不留句柄：后端流已经随首帧 fin 了，
-    /// 再存着只会给"这条流还能追加"这个错觉。
-    backend: ?BackendStream = null,
-    /// 这条流承载的流式推送会话号；0 表示不是（设计文档 §5.3）。
-    ///
-    /// 只可能出现在**对等网关节点**的连接上：那一侧的入站流是别的节点开的会话流，
-    /// 会话身份就是这条流。客户端连接上永远是 0——客户端无权寻址 `.peer`。
-    push_session: u64 = 0,
-    /// 发起方是否需要应用层响应；`.none` 成功接纳后只回空 FIN。
-    response_mode: protocol.frame.ResponseMode = .required,
-    /// 已收到带 eof 的帧，这次入站输入结束了，但流还没被 QUIC FIN 收走。
-    input_complete: bool = false,
-    /// 已要求客户端停写；迟到的输入及 RESET 不得中止响应方向。
-    input_stopped: bool = false,
-    /// 活动上传的响应结束状态不能随有界历史窗口淘汰。
-    response_closed: bool = false,
-    /// FIN arrived while the backend's STOP event was still queued.
-    transport_fin: bool = false,
+    pub const Input = union(enum) {
+        service: BackendStream,
+        peer: u64, // 跨节点流式推送的会话号
+        complete,
+    };
+
+    input: Input,
+    /// 上传期间响应可能先结束，不能让历史窗口淘汰这个事实。
+    response_closed: bool,
 };
 
 /// Bounded retirement history. Active exchanges always take precedence over this
@@ -111,21 +74,16 @@ pub const StreamHistory = struct {
 /// 对后端**不透明**：它只负责原样存下、原样回传。位段布局是网关的内部约定，
 /// 后端不解析、也不构造。
 pub const ConnToken = packed struct(u128) {
-    /// 槽位复用计数器，防 ABA：槽位被新连接复用后，旧 token 必须失配。
-    ///
-    /// u16 意味着同一槽位被复用 65536 次之后会绕回。要撞上得让一个后端持有某个
-    /// token 跨越同一槽位的 65536 次连接更替，实践上不可达；而绕回的后果是一次
-    /// 误踢，不是权限逃逸——realm 仍然会被单独校验。
+    /// 槽位代次低 16 位。高位随 incarnation 编码，保持 16 字节线格式。
     generation: u16 = 0,
     /// 会话槽位下标。
-    slot: u24 = 0,
+    slot: foundation.config.SessionSlot = 0,
     /// 这条连接所在的 Worker。
     worker_id: u8 = 0,
     /// 这条连接所在的节点。
     node_id: u16 = 0,
 
-    /// Gateway 进程启动时生成的随机 incarnation。同一 node/worker/slot/generation 在
-    /// 进程重启后会重新出现；没有它，旧 presence/kick 会与新连接确定性碰撞。
+    /// 进程随机基值与本槽位的代次高位组合，其他槽位复用不会改变本连接的 token。
     incarnation: u64 = 0,
 
     /// 线格式是大端 u128；后端把它当不透明 16 字节值存储。
@@ -193,7 +151,7 @@ pub const ConnectionContext = struct {
     /// Gateway 周期刷新；进程崩溃来不及发 offline 时，租约也会自行失效。
     lifecycle_refreshed_at: u64 = 0,
 
-    spills: Buffers,
+    spills: ClientBuffers,
 
     /// 入站 stream_id -> 接收状态。它不保存后端响应本身的生命周期。
     inbound_exchanges: std.AutoHashMap(u64, InboundExchange),
@@ -247,6 +205,16 @@ pub const ConnectionContext = struct {
         self.closed_responses.remember(stream_id);
     }
 
+    /// 控制回复、认证结果和空 FIN 都会结束返回方向。STOP 已先到达时不再写入。
+    pub fn finishResponse(self: *ConnectionContext, stream_id: u64, bytes: []const u8) void {
+        if (self.responseClosed(stream_id)) return;
+        self.transport.write(stream_id, bytes, true) catch |err| {
+            foundation.err.reportError(.session, "Failed to finish client response", err);
+            self.transport.resetSend(stream_id, 0);
+        };
+        self.noteResponseClosed(stream_id);
+    }
+
     /// RESET is a terminal write. Preserve any response that already reached FIN.
     pub fn resetOpenResponse(self: *ConnectionContext, stream_id: u64) void {
         if (!self.responseClosed(stream_id)) self.transport.resetSend(stream_id, 0);
@@ -254,12 +222,26 @@ pub const ConnectionContext = struct {
     }
 
     /// 登记一次新交换。
-    pub fn registerInboundExchange(self: *ConnectionContext, stream_id: u64, entry: InboundExchange) !void {
-        try self.inbound_exchanges.put(stream_id, entry);
+    pub fn registerInboundExchange(self: *ConnectionContext, stream_id: u64, input: InboundExchange.Input) !void {
+        try self.reserveInboundExchange();
+        self.registerInboundExchangeAssumeCapacity(stream_id, input);
     }
 
-    /// 移除交换状态（QUIC FIN，或这条流被终止）。
-    pub fn removeInboundExchange(self: *ConnectionContext, stream_id: u64) void {
+    /// 业务 OPEN 在转发前预留条目，避免后端已处理请求后本地登记失败。
+    pub fn reserveInboundExchange(self: *ConnectionContext) !void {
+        try self.inbound_exchanges.ensureUnusedCapacity(1);
+    }
+
+    pub fn registerInboundExchangeAssumeCapacity(self: *ConnectionContext, stream_id: u64, input: InboundExchange.Input) void {
+        self.inbound_exchanges.putAssumeCapacityNoClobber(stream_id, .{
+            .input = input,
+            .response_closed = self.closed_responses.contains(stream_id, false),
+        });
+    }
+
+    /// 释放输入侧的解析状态和交换条目。分帧回调期间的 drop 会推迟到安全时刻。
+    pub fn retireInput(self: *ConnectionContext, stream_id: u64) void {
+        self.spills.drop(stream_id);
         if (!self.peer_node) self.retired_inputs.remember(stream_id);
         _ = self.inbound_exchanges.remove(stream_id);
     }

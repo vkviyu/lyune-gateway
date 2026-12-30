@@ -13,7 +13,7 @@ fn beginAuth(f: *Fixture, stream: u64) !StreamKey {
     ctx.auth_policy.route = fixture.test_route;
     var buf: [128]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
-    const request = try encoder.encodeAuthRequest("login");
+    const request = try encoder.encodeControlFrame(.auth_request, "login");
     f.handler.streamData(f.session, stream, request, true);
     const sent = &f.server.sent;
     const key = StreamKey{ .transport = f.server.transport().id(), .stream = sent.stream };
@@ -42,7 +42,7 @@ test "oversized authentication response without FIN retires only its own exchang
     @memset(body, 'x');
     const grant: protocol.body.AuthGrant = .{ .dest_id = 32, .ttl_seconds = 500 };
     try grant.encode(body);
-    const bytes = try encoder.encodeAuthSuccess(body);
+    const bytes = try encoder.encodeControlFrame(.auth_success, body);
     try f.deliver(bad, .data, bytes, false);
     try f.client.quiet();
     try t.expect(!ctx.authenticated);
@@ -54,7 +54,7 @@ test "oversized authentication response without FIN retires only its own exchang
     try t.expect(!ctx.authenticated);
     var failure: [128]u8 = undefined;
     var reply = codec.FrameEncoder.init(&failure);
-    try f.client.expect(.write, 0, try reply.encodeAuthFailure("invalid auth service response"), true);
+    try f.client.expect(.write, 0, try reply.encodeControlFrame(.auth_failure, "invalid auth service response"), true);
 
     // The largest legal frame still works, even with a split header and an empty FIN.
     try f.deliver(sibling, .data, bytes[0..2], false);
@@ -62,6 +62,9 @@ test "oversized authentication response without FIN retires only its own exchang
     try f.client.quiet();
     try f.deliver(sibling, .data, "", true);
     try f.client.expect(.write, 4, bytes, true);
+    // A late STOP cannot reset an authentication reply that already carried FIN.
+    f.handler.control(f.session, 4, .stop);
+    try f.client.quiet();
     try t.expect(ctx.authenticated);
     try t.expectEqual(32, ctx.dest_id);
     try t.expectEqual(0, f.worker.inflight.authCount());
@@ -77,7 +80,7 @@ test "a trailing byte before FIN rejects authentication even when the caller sto
     try f.client.expect(.reset, 0, "", false);
     var buf: [128]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
-    const reply = try encoder.encodeAuthFailure("wrong");
+    const reply = try encoder.encodeControlFrame(.auth_failure, "wrong");
     try f.deliver(key, .data, reply, false);
     try t.expect(f.worker.inflight.hasAuth(key));
     try f.deliver(key, .data, "x", false);
@@ -95,8 +98,72 @@ test "a legal full-size ping has a full-size pong and does not touch the backend
     @memset(payload, 'p');
     var buf: [frame.MAX_FRAME_SIZE]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
-    const request = try encoder.encodePing(payload);
+    const request = try encoder.encodeControlFrame(.ping, payload);
     f.handler.streamData(f.session, 0, request, true);
-    try f.client.expect(.write, 0, try encoder.encodePong(payload), true);
+    try f.client.expect(.write, 0, try encoder.encodeControlFrame(.pong, payload), true);
     try f.server.sent.quiet();
+}
+
+test "authentication reservation failure never forwards the login" {
+    var f = Fixture{};
+    try f.init();
+    defer f.deinit();
+    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    ctx.auth_policy.route = fixture.test_route;
+    f.worker.inflight.allocator = t.failing_allocator;
+    defer f.worker.inflight.allocator = t.allocator;
+
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const request = try encoder.encodeControlFrame(.auth_request, "login");
+    f.handler.streamData(f.session, 0, request, true);
+    try f.server.sent.quiet();
+    try f.client.expect(.write, 0, try encoder.encodeControlReply(.auth_failure, "authentication service busy"), true);
+    try t.expect(!ctx.authenticated);
+    try t.expectEqual(0, ctx.inboundExchangeCount());
+    try t.expectEqual(0, f.worker.inflight.authCount());
+    try t.expectEqual(0, f.worker.inflight.auth_quota.total);
+    try t.expect(f.worker.inflight.next_expiry_at == null);
+}
+
+test "reauthentication retains memberships only for the same unexpired identity" {
+    const Case = struct { expires_at: u64, dest_id: u64 = 42, retain: bool = false };
+    for ([_]Case{
+        .{ .expires_at = 101, .retain = true },
+        .{ .expires_at = 100 },
+        .{ .expires_at = 99 },
+        .{ .expires_at = 101, .dest_id = 43 },
+    }) |case| {
+        var f = Fixture{};
+        try f.init();
+        defer f.deinit();
+        f.worker.nowUs = struct {
+            fn now() u64 {
+                return 100;
+            }
+        }.now;
+        const manager = &f.worker.conn_manager;
+        const ctx = manager.getByHandle(f.session).?;
+        ctx.authenticated = true;
+        ctx.auth_expires_at = case.expires_at;
+        manager.bindDest(f.session, 42);
+        try manager.joinGroup(f.session, 77);
+        ctx.bindChannel(1, 77);
+
+        const key = try beginAuth(&f, 0);
+        const grant = protocol.body.AuthGrant{ .dest_id = case.dest_id, .ttl_seconds = 12 };
+        var body: [protocol.body.AuthGrant.SIZE]u8 = undefined;
+        try grant.encode(&body);
+        var buf: [128]u8 = undefined;
+        var encoder = codec.FrameEncoder.init(&buf);
+        const bytes = try encoder.encodeControlReply(.auth_success, &body);
+        try f.deliver(key, .data, bytes, true);
+        try f.client.expect(.write, 0, bytes, true);
+        try t.expect(ctx.authenticated);
+        try t.expectEqual(case.dest_id, ctx.dest_id);
+        try t.expectEqual(100 + 12 * std.time.us_per_s, ctx.auth_expires_at);
+        try t.expectEqual(case.retain, manager.isGroupMember(f.session, 77));
+        try t.expectEqual(case.retain, ctx.channelGroup(1) != null);
+        try t.expectEqual(@intFromBool(case.retain), manager.groups.quota.total);
+    }
 }

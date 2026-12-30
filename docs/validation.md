@@ -4,6 +4,8 @@
 >
 > 当前状态：Raw QUIC 与 WSS 的 Mac 自动化 M0–M18 均已通过。用户已在真实浏览器确认共享历史，以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；多传输双向实时互通的人工证据已经关闭，完整 UI 操作/负例清单仍单独跟踪。继续在 Mac 上进行源码审计和回归。尚未进入远程 Linux 阶段，也未创建 release。
 
+2026-12-30 的[交换与推送回归](#交换与推送回归)记录了在途表、连接代次、节点控制和原生客户端的验证范围。
+
 2026-12-21 增补 [Core NATS 后端回归](#core-nats-后端回归)，覆盖混合路由、双向 TLS、两副本流亲和、断线恢复与真实 IM。
 
 2026-12-20 增补 [QUIC 调度与群聊延迟回归](game_regression.md)，覆盖并发建连、游戏 DATAGRAM、后端回程及 OpenSSL 构建。
@@ -382,7 +384,7 @@ remote Linux: lyune-reactor
 - 断线与慢端：接收者离线期间消息 1346 已先写 SQLite，重连历史补齐后消息 1347 实时推送恢复。真实暂停 TCP reader 后连续写入 1200 条约 1900 字节消息，慢会话在独立输出边界关闭；健康发送者随后请求成功并收到消息 2548 的 push，Gateway 只剩 listener FD。
 - lifecycle 与长流：同账号两条 WSS 的 presence 为 `2 → 1 → 跨 16 秒续租仍为 1 → 0`。120,007 ms 活跃流在 `11/30,014/60,011/90,009/120,005 ms` 收到五段响应；静默 sibling 在 60,012 ms 得到 `backend response timeout`，75 秒迟到 DATA 被隔离，之后同连接 ping 成功。
 - 双 Worker：`./run-im-demo.sh --workers 2` 启动两套 Raw UDP listener、WSS TCP listener、事件循环和每 Worker 4 条后端连接。首次三用户混合测试暴露旧 `.peer` 路径把 HRW 首选 Worker 当成实际连接所有者：三条会话都由 reuseport 放在 worker 1，但一个目标被错误转投 worker 0，日志为 `targets=3 delivered=2 routed=1` 并最终 push timeout。
-- 修复：HRW 继续只决定跨节点 home；目标节点内无论 WSS/Raw 都对其他 Worker 各交接一次，并在发起 Worker 无条件查本地索引。一次性 `.peer`、peer 入站和流式 OPEN 共用这一规则，布尔 RouteSet 保证每个 Worker 每帧最多一份。新增单测专门钉住“HRW 首选为当前 Worker 时仍必须探测其他 Worker”。修复后连续五轮两个 WSS + 一个 Raw 群聊全部通过，四次 push/轮均为 `targets=3 delivered=3 routed=1 unreachable=0`；断线、负例、慢消费者和 64/65 容量随后在双 Worker 配置复跑通过。
+- 修复：HRW 继续只决定跨节点 home；目标节点内无论 WSS/Raw 都对其他 Worker 各交接一次，并在发起 Worker 无条件查本地索引。一次性 `.peer`、peer 入站和流式 OPEN 共用这一规则，位图 `RouteSet` 保证每个 Worker 每帧最多一份。新增单测专门钉住“HRW 首选为当前 Worker 时仍必须探测其他 Worker”。修复后连续五轮两个 WSS + 一个 Raw 群聊全部通过，四次 push/轮均为 `targets=3 delivered=3 routed=1 unreachable=0`；断线、负例、慢消费者和 64/65 容量随后在双 Worker 配置复跑通过。
 - 静态门禁：新增回归后 `zig build test --summary all` 为 283 pass/1 skip（284 total）；代码格式检查通过。完整 ReleaseSafe、Go、React 与文档一致性在本轮最终收口时统一复跑。
 - 结果：WSS 的 M2–M5、M7–M13 主要传输语义和多 Worker 增量风险已关闭；仍需反复 Gateway/Reactor/agent 故障恢复、混合 soak/资源趋势、M18 新数据库总复跑，以及用户手工信任开发证书后的真实浏览器双标签页。此前不进入远程 Linux、不创建 tag/release。
 
@@ -716,3 +718,210 @@ SDK_GO_IM_RUNS=10 ./validation/run-client-sdk-im.sh --go-only --nats
 | 拨号与异常路径 | 本机 TLS 测试覆盖证书错误不回退、Host 与 SNI、Origin、子协议、握手取消、双路径错误、静默超时和关闭前最后一条通知。模拟对端下并发提交 160 个请求，核对流号与回复，和真实群聊的并发量分开统计 |
 
 Debug 和 ReleaseSafe 各通过 381 项 Zig 测试，另通过 C ABI、Go vet、Go 竞态和 NATS 集成检查。Go 客户端包可交叉编译至 Linux amd64/arm64、Windows amd64、macOS amd64、Android arm64 和 iOS arm64。以上交叉编译只覆盖 Go 包，其他平台的应用链接、设备联网和远程 Linux 测试尚未执行。
+
+## 网关结构与推送回归
+
+本节保留上一轮收尾与推送重构的测量。就绪通知、节点位图和交接队列的最新结果见[路由和传输契约复验](#路由和传输契约复验)。
+
+2026-12-30 在 macOS arm64 上使用 Zig 0.16.0、Go 1.27.4 和 Node.js 24.22.3。测试连接本机回环地址，使用临时 SQLite。控制事件与续传失败的最小复现见[审计记录](code_audit.md#2026-12-30-交换收尾与流式推送)，数据路径见[执行流](execution_flow.md)。
+
+### 核心与传输
+
+| 复验入口 | 本轮结果 |
+| --- | --- |
+| `./validation/run-core-tests.sh Debug` 和 `./validation/run-core-tests.sh ReleaseSafe` | 两种构建均通过 393 项 Zig 测试，包含真实 Go Reactor 和 mTLS 对等链路。架构检查、C 宿主、Go vet 与竞态检查通过。客户端动态库导出 18 个头文件声明的函数。 |
+| `./validation/run-nats-regression.sh` | 本机 nats-server 2.15.4 通过普通与凭据模式，覆盖混合路由、队列组、取消、重载和断线。 |
+| `SDK_GO_IM_RUNS=3 ./validation/run-client-sdk-im.sh`，另加 `--nats` 再跑 | 两种后端各通过 3 轮 Go 混合群聊，Node 通过双向推送和 QUIC 到 WSS 回退。Direct 另测多 realm 独立认证、热加载、Go 与原生客户端互通。 |
+| `./validation/run-im-regression.sh --full`，另加 `--nats` 再跑 | 两种后端各通过 38 项 Node 测试。WSS 接纳 64 个连接并拒绝第 65 个，慢消费场景入库 1,200 条。活跃流持续 120 秒，静默流约 60 秒单独取消。 |
+| 同一脚本的双 Worker 场景 | 两种后端均有 8 人入群，每人收到 32 条消息和 64 次输入状态推送。各通过 3 轮 Reactor 重启和 2 轮网关重启，NATS 另通过 2 轮 broker 重启。 |
+
+Debug 检查将构建产物写入独立目录，保留原有 `zig-out`。本轮通过 Node 客户端、Go 代理和原生 SDK 验证协议与 IM。未启动 Electron 界面，未执行远程 Linux 测试。
+
+### 双 Worker 延迟复查
+
+在整理出站配置之前，一次 Direct 双 Worker 回归的 Raw → WSS 群聊 P50 为 8.348 ms，触发 `wss-mixed-im.mjs` 的 8 ms 门槛。三名客户端都在 Worker 1。数据库中 3 条功能消息和 100 条计时消息的 ID 连续，推送与回复一致。脚本在这一方向的延迟检查处退出。保留脚本和门槛，单独重跑整套 Direct 验证通过，双 Worker 的 Raw → WSS 和 WSS → Raw 中位数分别为 1.167 ms 与 1.302 ms。
+
+以 `3f2d410` 和当时的重构版为对照，复查使用相同的 ReleaseSafe 参数和 C 依赖，只切换网关二进制。先按新、旧、旧、新的顺序启动四次，再反序启动四次。每次启动使用独立 SQLite，每次执行 3 组，每组每个方向 100 条。两版各 12 组均通过原门槛。
+
+| 阶段与统计口径 | 旧版 Raw → WSS | 新版 Raw → WSS | 旧版 WSS → Raw | 新版 WSS → Raw |
+| --- | ---: | ---: | ---: | ---: |
+| 原脚本，每版 6 组 P50 的范围 | 1.403–3.357 ms | 1.177–5.015 ms | 0.830–2.030 ms | 0.757–3.433 ms |
+| 反序复查，每版每方向合并 600 条的 P50 | 1.193 ms | 1.233 ms | 0.775 ms | 0.773 ms |
+| 反序复查，同批消息的 Reactor `SaveMessage` P50 | 0.176 ms | 0.186 ms | 0.151 ms | 0.151 ms |
+
+反序复查用临时 Go overlay 给 `SaveMessage` 计时，按消息 ID 关联客户端观测值。总耗时包含 HTTP 代理、消息入库、发送回执和三人推送。日志显示这些回环连接落在同一 Worker，无法据此估计跨 Worker 延迟。超限原因未确定，不能据此认定网关提速或退化。
+
+单独构建旧版作对照时，Zig 的 Clang 前端曾在编译 OpenSSL 时以 138 退出。复用同一套已编译 C 依赖后两版都构建成功。
+
+整理出站配置后，在构建另一份隔离测试程序期间，NATS 双 Worker 的 Raw → WSS 群聊 P50 达到 11.645 ms。客户端逐条核对通过，SQLite 中 3 条功能消息和 100 条计时消息的 ID 连续。该轮在延迟检查处退出，未运行后续场景。编译与测量重叠可能影响结果，尚不能确定原因。
+
+最终代码按原脚本和原门槛复验，NATS 在临时构建结束后单独重跑。每格为 100 条消息的 P50。双 Worker 组的三名用户都落在 Worker 1。
+
+| 后端 | 单 Worker Raw → WSS | 单 Worker WSS → Raw | 双 Worker Raw → WSS | 双 Worker WSS → Raw |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 1.901 ms | 1.136 ms | 5.923 ms | 4.427 ms |
+| NATS | 3.293 ms | 2.283 ms | 1.615 ms | 0.939 ms |
+
+### 指定 Worker 的跨线程验证
+
+普通 Mac 回环测试可能把 Raw 和 WSS 连接都分给同一个 Worker。为了确认实际跨线程交接，在临时源码副本中只调整 [监听器预绑定](../src/app/listeners.zig)。将测试 UDP 端口交给 Worker 1，测试 TCP 端口交给 Worker 0，另两个套接字使用回环临时端口。每轮根据 `[CONN]` 日志检查实际归属。此分配只用于本轮验证，仓库保留原有监听逻辑。
+
+- 通过临时 Go overlay 将 [SDK 房间互通测试](../validation/client-agent/game/sdk_interop_test.go) 的 Worker 数设为 2，并断言上述归属。Go 和 Node 原生客户端各通过 5 轮，覆盖双向数据报和 99,000 字节多帧组播。Go 用例还验证了两端收到踢下线通知。
+- 用 [混合群聊脚本](../validation/wss-mixed-im.mjs) 打开 `--latency`，每组两名 WSS 用户和一名 Raw 用户。每个方向 100 条计时消息，逐条核对回执与三人推送。两种后端分别建了 3 个群，各入库 609 条不同消息，其中功能消息 9 条。所有组都通过原来的 8 ms 中位数门槛。
+
+| 后端 | Raw → WSS 的 3 组 P50 范围 | WSS → Raw 的 3 组 P50 范围 |
+| --- | ---: | ---: |
+| Direct | 4.350–5.761 ms | 4.038–5.220 ms |
+| NATS | 3.991–6.205 ms | 3.388–4.038 ms |
+
+这些是含落库、回执与三人推送的群聊端到端耗时。测试确认了跨 Worker 消息到达，不能用它单独计算队列耗时或推断系统默认的端口分配策略。
+
+### 并发和游戏数据报
+
+- 用临时程序对 [MessageRouter](../src/io/handoff.zig) 并发写入。4 个生产线程各发 20,000 条，1 个消费线程核对序号、realm 与全部有效载荷。分别使用轮询和真实 libxev 唤醒，两种方式都测试容量 1 和 16，队满时重试。两种方式各核对 160,000 条，保持每个生产者自身的顺序，结束时配额归零。libxev 在生产者开始写入后才注册通知，覆盖了启动前已有消息的情况。
+- `./validation/run-game-regression.sh` 通过单 Worker 和四 Worker 并发入场、频道收发和后端唤醒检查。维护周期设为 250 ms 时，24 次回显的 P95 在配置整理前为 0.555 ms，最终复验为 0.311 ms。
+- 20 人房间以 60 Hz 发送。同帧与错开各投递 228,000 份，缺失、重复、乱序均为 0。配置整理前迟于一帧的分别为 171 份和 1,216 份。最终复验为 133 份和 164 份，超期率为 0.058% 和 0.072%，均在 1% 门槛内。
+
+### 内存布局
+
+用 Zig `@sizeOf` 对比重构前后的相同原生目标。下表单位为字节，只度量类型布局与指定容量的数组，不计分配器开销、队列之外的配额数组或进程 RSS。
+
+| 对象 | 重构前 | 重构后 |
+| --- | ---: | ---: |
+| 一个 QUIC 端点配置 | 168 | 128 |
+| 一条路由目录记录 | 160 | 160 |
+| 一个已安装的 `DirectTransport` | 240 | 288 |
+| 一组共享的出站 QUIC 客户端 | 71,360 | 71,152 |
+| 每个连接槽 | 464 | 464 |
+| 每个 `InboundExchange` | 48 | 40 |
+| 一次投递的选址与受理集合 | 2,576 | 320 |
+| 每个 `push_session.Session` | 1,456 | 1,264 |
+| 每 Worker 的 64 个流式会话槽 | 93,184 | 80,896 |
+| 每 Worker 默认两条交接队列及全部槽位 | 3,195,464 | 3,279,728 |
+
+该轮重构让 `DirectTransport` 直接保存完整的出站参数，每条已安装的 Direct 路由在每个 Worker 多用 48 字节。回归用例检查了相同的参数在不同内存中仍能复用客户端，去掉客户端证书或改变流额度会分别创建新客户端。
+
+旧的 `RouteSet` 同时保存待发与已受理的位置。该轮拆分后的两份位图各占 160 字节。队列按默认容量 1,024 个原始包、16 条应用消息计算。新队列各多一个出队槽，保留切片指向的数据直到消费者下一次出队。队列结构与槽位合计多 84,264 字节，流式会话槽合计少 12,288 字节。两类队列都只复制载荷的实际字节，接收侧无需按值复制整块缓冲。
+
+## 路由和传输契约复验
+
+2026-12-30 在 macOS arm64 上使用 Zig 0.16.0、Go 1.27.4、Node.js 24.22.3、Electron 41.0.4 和 nats-server 2.15.4。全部服务运行在本机回环地址，IM 使用临时 SQLite。本节不覆盖远程 Linux。
+
+### 可重复运行的检查
+
+| 入口 | 结果 |
+| --- | --- |
+| `zig build test` | 默认入口通过 396 项，跳过依赖外部 Reactor 和节点证书的 2 项。 |
+| `./validation/run-core-tests.sh Debug` 与 `./validation/run-core-tests.sh ReleaseSafe` | 脚本启动真实 Go Reactor 并生成节点 mTLS 证书。两种构建均通过 398/398 项。架构边界检查、C 宿主测试、Go vet 与竞态检查通过。动态库导出与 C 头文件声明的 18 个函数一致。 |
+| `./validation/run-nats-regression.sh` | 普通连接和凭据认证均通过。覆盖混合路由、队列组亲和、半关闭、取消、重载和断线清理。 |
+| `SDK_GO_IM_RUNS=3 ./validation/run-client-sdk-im.sh`，默认模式与 `--nats` 各运行一次 | 每种后端各通过 3 轮 Go 混合群聊。Node 与 Electron 在两种后端均验证双向推送、认证失败、回退至 WSS 和拒绝无效证书。Direct 另测 Go 与原生客户端互通、三个 realm 的认证隔离、追加新域和错误重载保留原策略。 |
+| `./validation/run-im-regression.sh --full`，默认模式与 `--nats` 各运行一次 | 两次各通过 38 项 Node 测试。WSS 接纳 64 条连接并拒绝第 65 条，慢消费时各落库 1,200 条。活跃流持续 120 秒并收到 5 帧，同连接的静默流约 60 秒时单独取消。 |
+| 同一脚本的双 Worker 和恢复场景 | 每种后端均用两个 Chromium 窗口操作 React 客户端，覆盖注册、加入群聊、双向推送、刷新、登录失败、历史补齐和恢复推送。8 人混合群聊中每人收到 32 条消息和 64 次输入状态推送。每种后端通过 3 轮 Reactor 重启和 2 轮网关重启，NATS 另通过 2 轮 broker 重启。 |
+| `./validation/run-game-regression.sh -test.run='^Test(Concurrent\|MultiWorker)Admission$' -test.count=250 -test.failfast` | 单 Worker 和四 Worker 各通过 250 轮。每轮并发 20 人，合计 10,000 人次的建连、认证、频道绑定和后端离线回执全部通过。 |
+
+在 Mac 本地额外交叉构建 `x86_64-linux-musl`、`aarch64-linux-musl` 和 `x86_64-macos.13.0` 的 ReleaseSafe 网关与客户端。两个 Linux 网关均为静态 ELF。三个目标的 SDK 头文件与本机相同，18 个导出均匹配，C11 宿主交叉链接通过。交叉构建的产物仅检查文件、符号和链接，未运行。
+
+### DATAGRAM 延迟复核
+
+20 人房间按 60 Hz 发送，每种模式各投递 228,000 份。沿用[游戏回归门槛](game_regression.md#负载与通过条件)，单组超过一帧或缺失的比例不得超过 1%，实际发送频率至少 57 Hz。所有轮次都计入记录。
+
+| 检查 | 超期率 | 结论 |
+| --- | --- | --- |
+| 首轮 `./validation/run-game-regression.sh` | 同帧 0.167%，错开 5.406% | 错开组未通过。维护周期 250 ms 的后端回显 P95 为 0.274 ms。 |
+| 当前工作区，错开加 `-observe-clock` | 0.008%、0.311%、0.273% | 三轮均通过。在采样间隔小于 3 ms 的窗口内，655,405 份投递均未超期。 |
+| `3f2d410` 对照，错开加采样 | 0.954%、1.496%、5.834% | 两轮未通过。 |
+| 当前工作区对照，错开加采样 | 0.069%、2.537%、1.444% | 两轮未通过，最后一轮发包频率也只有 56.64 Hz。 |
+| 最后用未插桩的工作区网关运行 `./validation/run-game-regression.sh -test.count=3` | 同帧 0.386%、0.333%、0.167%。错开 0.264%、0.179%、0.008% | 六组均通过。共 1,368,000 份，3,047 份超期，缺失、重复、乱序均为 0。实际发送 58.93–59.90 Hz。 |
+
+对照使用同一个 Go 发包程序和 `GOMAXPROCS=2`，两份网关都在本机独立构建为 ReleaseSafe。运行顺序为提交版、工作区版、工作区版、提交版、提交版、工作区版。提交版早于本轮和上一轮重构。两版都出现过超期，单靠这组结果无法把差异归因到某一次修改。工作区版第二轮的 5,784 次超期中，5,404 次出现在独立采样间隔小于 3 ms 的窗口，不能只用整机暂停解释。
+
+为进一步定位，在临时副本的 128 字节测试负载中记录时间，区分客户端发送、网关处理与下发、客户端接收。端到端判定仍用原测试的单调时钟。分段用本机墙钟关联，只用于归因参考。临时计时代码未进入网关或 SDK。
+
+8 轮错开发包共 1,824,000 份，缺失、重复和乱序均为 0。超期 10,785 份，其中一轮超期率 2.425%，未达标。按每份超期投递中最长的一段统计如下。
+
+| 区间 | 最长耗时落在该段的超期投递数 |
+| --- | ---: |
+| 客户端开始发送到 quic-go 写入 DATAGRAM 帧 | 381 |
+| 客户端组帧到网关的 picoquic DATAGRAM 回调 | 8,619 |
+| 网关回调到提交出站 DATAGRAM | 0 |
+| 网关排队到 picoquic 组帧 | 1,223 |
+| 网关组帧到接收方 quic-go 入队 | 479 |
+| 接收队列到客户端取出 | 83 |
+
+网关回调到提交出站 DATAGRAM 的单轮 P99 最高为 27 微秒。占比最高的一段同时覆盖客户端发送、内核和调度等待、网关收包和解码。现有观测无法进一步区分这些因素。最后三轮未插桩复验均通过，但此前错开组未达标的样本仍然有效，目前不能保证每次都达到 1% 的延迟门槛。
+
+### 边界复验
+
+[AUDIT-019 至 AUDIT-022](code_audit.md#2026-12-30-节点投递与后端就绪) 对应仓库里的回归测试。同一进程内的节点 mTLS 测试检查高编号节点实际收到的数据与 realm。NATS 单元测试分别覆盖先重连和先清理两种顺序，每种顺序都要结束 512 条请求和 512 条推送，再确认就绪通知之后可以发送新流。
+
+本轮还做了两项临时验证，均未纳入常驻脚本。
+
+- 在本机启动两个网关进程，各用 2 个 Worker，节点编号为 1 和 1500，`max_nodes=2048`。双方的 SWIM 活跃对端数均为 1，解码和认证失败为 0。SIGHUP 先新增域名，再尝试删除域名，最后恢复原文件，三次分别得到新增 1 个域名、`RealmRemoved` 和无增量。两个进程均正常退出。
+- 用 4 个生产者、2 个消费者和并发统计采样验证队列。容量 1 和 16 各投递 96,000 条，逐条核对来源顺序、realm 和载荷。重试数与目标队列拒绝数相符，结束时占用归零。
+
+### 内存变化
+
+以下为同一 macOS arm64 目标上本轮前后的字节数。结构体用 `@sizeOf` 测量。队列合计包含全部槽位，不含独立的 realm 配额表和分配器开销。各行统计范围不同，不能直接相加作为进程占用。
+
+| 对象 | 本轮前 | 本轮后 |
+| --- | ---: | ---: |
+| 每个已安装的 `DirectTransport` | 288 | 272 |
+| 选址或受理的单个 `RouteSet` 值 | 160 | 48 |
+| 每 Worker 的 `Egress` 结构 | 176 | 200 |
+| 每个流式推送 `Session` | 1,264 | 1,264 |
+| 每进程的两个交接路由器结构合计 | 128 | 96 |
+| 每 Worker 默认两条交接队列及全部槽位 | 3,279,728 | 3,279,760 |
+
+`RouteSet` 现在借用 Worker 的节点位图。表中 48 字节只包含 Worker 位图和借用描述。两个节点位图在 Worker 初始化时分配，分别保存待发送和已受理的节点，后续投递复用。用 `FixedBufferAllocator` 测量两份存储合计，`max_nodes` 为 1,024、2,048、65,535 时分别需要 272、528、16,400 字节。队列的 32 字节增量来自按目标队列保存的成功和拒绝计数。
+
+## 交换与推送回归
+
+2026-12-30 在 Apple Silicon Mac 上验证相对 `3f2d410` 的改动。使用 Zig 0.16.0、Go 1.27.4、Node 24.22.3 和 Electron 41.0.4。网关协议仍为 `lyune/2` 和 `lyune.v2`，原生客户端为 C ABI v1。改动及对应测试见[源码审计](code_audit.md#2026-12-30-交换推送与资源回收)。
+
+### 在途表的对照测量
+
+独立入口为 [bench_inflight.zig](../src/bench_inflight.zig)。在仓库根目录运行 `zig run src/bench_inflight.zig -OReleaseSafe` 复测当前实现。每个场景预热 4 轮，采样 51 轮，输出中位数和 p95。计时只包含表操作，不包含传输回调、重新计算最早截止时间或网络收发。
+
+对照组保留旧散列表和每批 64 条的清理方式，实验组使用紧凑数组和逆序交换删除。两组使用相同的 96 位内部句柄和发送前容量预留。下表取两轮交替执行中的第二轮中位数，旧实现只用于临时对照。
+
+| 场景 | 旧表 | 新表 |
+| --- | ---: | ---: |
+| 16,384 条同时过期 | 3.320 ms | 0.411 ms |
+| 16,384 条中隔条过期 | 4.743 ms | 0.338 ms |
+| 满表中关闭只关联一条请求的会话 | 119.9 µs | 20.8 µs |
+| 16,384 条依次登记、查找、完成 | 1.070 ms | 1.295 ms |
+
+登记、查找、完成合计每条多约 14 ns。新表查找多一次索引访问，删除需要移动末项并更新索引。交换批量过期时不再反复从头搜索。另一次在运行 IM 时复测，全部过期中位数为 0.448 ms，p95 为 1.736 ms。并行负载会增加波动，以上结果不能用作端到端延迟承诺。
+
+临时分配计数器记录了每 Worker 两张表分别逐条增长至 16,384 项、认证响应缓冲为空时的存活堆请求量。含 0.5 MiB 的两份配额计数，旧 64 位句柄版约 5.06 MiB，旧表换 96 位句柄后约 6.06 MiB，新表约 4.45 MiB。该值不含分配器页取整、扩容瞬时峰值、I/O 和业务数据，不能直接与 RSS 比较。
+
+### 本机回归结果
+
+| 入口 | 结果 |
+| --- | --- |
+| `./validation/run-core-tests.sh Debug` 与 `./validation/run-core-tests.sh ReleaseSafe` | 两种模式分别通过 428/428 项。覆盖临时 Go Reactor、节点 mTLS、架构检查、Go vet、竞态和 C11 宿主。动态库导出的 18 个函数与头文件一致。 |
+| `./validation/run-nats-regression.sh` | 使用本地 nats-server 2.15.4 和 ReleaseSafe 网关，普通回归与凭据回归均通过。覆盖半关闭、取消、独立推送、混合路由、热加载、断连与恢复。 |
+| `./validation/run-client-sdk-im.sh` 以及加 `--nats` 的运行 | 两种后端均通过 Go、Node 与 Electron 客户端验收。Raw 和 WSS 各传输 294,912 字节并验证取消。Direct 另测 99,000 字节组播及多 realm 认证。 |
+| `zig build test --summary all` | 默认运行 426 项，跳过依赖 Go Reactor 与 Peer 证书的 2 项。完整脚本运行全部 428 项。 |
+| [Go 重试测试](../validation/sdk/client/retry_test.go) | 竞态检测连续 10 轮 通过。覆盖并发回退、候选连接释放、取消和握手错误。 |
+| `./validation/run-im-regression.sh --full` | Direct 通过。单 Worker 验证 64 条连接接纳与第 65 条拒绝、14 种网络负例、1,200 条慢消费者场景和 120 秒长流。双 Worker 验证两个真实 Chromium 窗口、双向推送、历史、presence 与混合负载。故障恢复通过 3 轮 Reactor 和 2 轮网关重启。 |
+| Linux 交叉构建 | 为 `x86_64-linux-musl`、`aarch64-linux-musl` 各执行 `zig build install client-sdk -Dtarget=<目标> -Doptimize=ReleaseSafe --prefix <独立目录>`，随后执行 `./validation/check-client-abi.sh <独立目录>`。两个网关均为静态链接的 ELF，两份 SDK 均导出 18 个函数。尚未在 Linux 实机运行。 |
+| `./validation/run-im-regression.sh --nats --full` | NATS 通过同样的单、双 Worker 和 Chromium 验收，含 120 秒长流。故障恢复通过 3 轮 Reactor、2 轮 NATS 代理和 2 轮网关重启。两种后端各观察到 3 个不同的连接令牌。 |
+| `./validation/run-game-regression.sh` | 单独运行通过。单、四 Worker 并发接入、SDK 数据报与后端唤醒均通过。20 人同帧和错开发送各应投递 228,000 份，均无丢失、重复、乱序。同帧 380 份超过一帧期限（0.167%），错开无超期。 |
+
+单独复测 Go 客户端重试与取消时，在仓库根目录运行以下命令。
+
+```bash
+go -C validation/sdk test -race -count=10 -run '^Test(Retry.*|CancelConcurrentHandshakes|AbandonedSuccessfulHandshakeReleasesSocket)$' ./client
+```
+
+两套完整 IM 脚本在不同时间运行，均设置了 `ELECTRON_BIN`，使用独立 SQLite 文件和两个 Chromium 渲染进程。每个方向串行发送 100 条，脚本要求中位数小于 8 ms。下面是首次完整回归记录，耗时单位为毫秒。
+
+| 后端 | Worker 数 | Raw → WSS 中位数 / p99 | WSS → Raw 中位数 / p99 |
+| --- | ---: | ---: | ---: |
+| Direct | 1 | 4.234 / 9.709 | 3.865 / 12.229 |
+| Direct | 2 | 5.209 / 28.247 | 3.783 / 29.222 |
+| NATS | 1 | 6.226 / 115.452 | 7.877 / 57.984 |
+| NATS | 2 | 2.195 / 4.662 | 1.351 / 2.933 |
+
+NATS 单 Worker 首轮的 WSS → Raw 中位数接近门槛，Raw → WSS 的 p99 也偏高。其他回归结束后，单独使用临时数据库运行 `./run-im-demo.sh --workers 1 --no-open --nats`，在该实例上连续执行三次 `node validation/wss-mixed-im.mjs --latency`。三轮全部通过。Raw → WSS 中位数为 1.377–1.635 ms，p99 为 3.544–4.601 ms。WSS → Raw 中位数为 0.897–1.069 ms，p99 为 2.139–8.110 ms。首次波动未在复测中重现，现有数据不能确定原因，也不能用来推断跨主机表现。

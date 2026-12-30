@@ -1,4 +1,4 @@
-//! 后端测试共享的同步解析器与小型接收池。
+//! 后端测试用的同步解析器、就绪通知记录器和小型接收池。
 const std = @import("std");
 const xev = @import("xev");
 const foundation = @import("../foundation/mod.zig");
@@ -7,6 +7,22 @@ const pool_mod = @import("pool.zig");
 const BackendPool = pool_mod.BackendPool;
 
 const Resolver = foundation.resolver.Resolver;
+const api = @import("transport.zig");
+
+pub const ResolveProbe = struct {
+    count: usize = 0,
+    err: ?api.TransportError = null,
+
+    pub fn callback(self: *ResolveProbe) api.ResolveCallback {
+        return .{ .context = self, .callback = done };
+    }
+
+    fn done(ctx: ?*anyopaque, err: ?api.TransportError) void {
+        const self: *ResolveProbe = @ptrCast(@alignCast(ctx.?));
+        self.count += 1;
+        self.err = err;
+    }
+};
 
 pub const StaticResolver = struct {
     address: foundation.net.Address,

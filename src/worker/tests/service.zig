@@ -1,6 +1,5 @@
 const std = @import("std");
-const foundation = @import("../../foundation/mod.zig");
-const err_handler = foundation.err;
+const StreamHandle = @import("../../backend/mod.zig").transport.StreamHandle;
 const protocol = @import("../../protocol/mod.zig");
 const client_session = @import("../../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
@@ -15,6 +14,55 @@ const test_realm = fixture.test_realm;
 const exchange = @import("exchange.zig");
 const ServiceTrace = exchange.Trace;
 const ServiceFixture = exchange.Fixture;
+
+test "FIN inside an OPEN rejects that stream without opening a backend request" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    var buf: [64]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const open = try encoder.encodeOpen(.service, test_route, .required, .last(), "request");
+    f.handler.streamData(f.session, 0, open[0..3], false);
+    f.handler.streamData(f.session, 0, open[3 .. open.len - 1], true);
+    try f.client.expect(.reset, 0, "", false);
+    try f.server.sent.quiet();
+    try f.expectRoutes(0);
+    try std.testing.expectEqual(0, f.worker.conn_manager.getByHandle(f.session).?.spills.count());
+
+    f.handler.streamData(f.session, 4, open, true);
+    try f.server.sent.expect(.open, 0, open, true);
+    try f.response(.{ .transport = f.server.transport().id(), .stream = 0 }, &f.client, 4, "ok", true);
+}
+
+test "FIN inside DATA cancels the upload without acknowledging it or resetting a finished reply" {
+    const Reply = enum { none, pending, finished };
+    for (std.enums.values(Reply)) |reply| {
+        var f = ServiceFixture{};
+        try f.init();
+        defer f.deinit();
+        if (reply == .none) {
+            var buf: [64]u8 = undefined;
+            var encoder = codec.FrameEncoder.init(&buf);
+            const open = try encoder.encodeOpen(.service, test_route, .none, .{}, "head");
+            f.handler.streamData(f.session, 0, open, false);
+            try f.server.sent.expect(.open, 0, open, false);
+        } else {
+            const key = try f.open(f.session, 0);
+            if (reply == .finished) try f.response(key, &f.client, 0, "early", true);
+        }
+        try serviceSpill(&f, f.session, 0);
+        f.handler.streamData(f.session, 0, "", true);
+        try f.server.sent.expect(.invalidate, 0, "", false);
+        if (reply != .finished) try f.client.expect(.reset, 0, "", false);
+        f.handler.control(f.session, 0, .reset);
+        try f.client.quiet();
+        try f.server.sent.quiet();
+        try f.expectRoutes(0);
+        const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+        try std.testing.expectEqual(0, ctx.inboundExchangeCount());
+        try std.testing.expectEqual(0, ctx.spills.count());
+    }
+}
 
 test "service response FIN preserves request DATA until application EOF or raw empty FIN" {
     var f = ServiceFixture{};
@@ -61,7 +109,7 @@ test "service backend STOP and response FIN in either order preserve business by
             const route = f.worker.inflight.lookupRoute(key) orelse return error.StopLostResponse;
             try std.testing.expect(route.request_done);
             try std.testing.expect(!route.response_done);
-            try std.testing.expectEqual(inflight.ResponseTarget.client, std.meta.activeTag(route.target));
+            try std.testing.expectEqual(stream, route.responseTarget().?.stream_id);
         }
         var buf: [64]u8 = undefined;
         var encoder = codec.FrameEncoder.init(&buf);
@@ -196,7 +244,7 @@ test "no-response early backend FIN waits for input and cancellation never ackno
         const open = try encoder.encodeOpen(.service, test_route, .none, .{}, "upload");
         f.handler.streamData(f.session, 4, open, false);
         const ctx = f.worker.conn_manager.getByHandle(f.session).?;
-        const key = ctx.inboundExchange(4).?.backend.?.key;
+        const key = ctx.inboundExchange(4).?.input.service.key;
         try f.server.sent.expect(.open, key.stream, open, false);
         try f.deliver(key, .data, "", true);
         try f.client.quiet();
@@ -255,7 +303,7 @@ test "queued backend STOP racing DATA and empty client FIN preserves business re
     try f.server.sent.quiet();
     try f.client.quiet();
     try f.expectRoutes(1);
-    try std.testing.expect(f.worker.conn_manager.getByHandle(f.session).?.inboundExchange(4).?.transport_fin);
+    try std.testing.expect(f.worker.conn_manager.getByHandle(f.session).?.inboundExchange(4).?.input.service.transport_fin);
     try f.deliver(key, .stop_sending, "", false);
     // Client already sent transport FIN; another STOP is unnecessary.
     try f.client.quiet();
@@ -266,15 +314,21 @@ test "queued backend STOP racing DATA and empty client FIN preserves business re
     try f.server.sent.quiet();
 }
 
-const ServiceReceiveErrors = struct {
-    threadlocal var count: usize = 0;
-    threadlocal var last: ?anyerror = null;
-
-    fn record(ctx: err_handler.ErrorContext) void {
-        count += 1;
-        last = ctx.raw_error;
-    }
-};
+test "a backend RESET racing an already received client FIN closes only the response" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    const key = try f.open(f.session, 4);
+    f.server.stopped_write = key.stream;
+    f.handler.streamData(f.session, 4, "", true);
+    try f.client.quiet();
+    try f.deliver(key, .stream_reset, "", false);
+    try f.server.sent.expect(.invalidate, key.stream, "", false);
+    try f.client.expect(.reset, 4, "", false);
+    try f.client.quiet();
+    try f.expectRoutes(0);
+    try std.testing.expect(f.worker.conn_manager.getByHandle(f.session).?.inboundExchange(4) == null);
+}
 
 test "service backend connection failure after response FIN stops input without rewriting the response or its sibling" {
     var f = ServiceFixture{};
@@ -284,18 +338,7 @@ test "service backend connection failure after response FIN stops input without 
     const sibling = try f.open(f.session, 8);
     try f.response(failed, &f.client, 4, "finished response", true);
     try serviceSpill(&f, f.session, 4);
-    {
-        // Capture the expected receive error; unexpected additional errors still fail.
-        ServiceReceiveErrors.count = 0;
-        ServiceReceiveErrors.last = null;
-        err_handler.setHandler(ServiceReceiveErrors.record);
-        defer err_handler.resetHandler();
-        f.server.failed_stream = failed.stream;
-        responses.drain(&f.worker, f.server.transport(), test_realm);
-        f.server.failed_stream = null;
-        try std.testing.expectEqual(@as(usize, 1), ServiceReceiveErrors.count);
-        try std.testing.expectEqual(error.ConnectionFailed, ServiceReceiveErrors.last.?);
-    }
+    try f.failBackend(.{ .mask = std.math.maxInt(StreamHandle), .value = failed.stream });
     try f.client.expect(.stop, 4, "", false);
     try f.server.sent.expect(.invalidate, failed.stream, "", false);
     try f.expectRoutes(1);
@@ -358,9 +401,9 @@ fn serviceFinishSibling(f: *ServiceFixture, session: SessionHandle, client: *Ser
     try std.testing.expect(!route.request_done);
     try std.testing.expect(!route.response_done);
     const ctx = f.worker.conn_manager.getByHandle(session) orelse return error.SiblingSessionLost;
-    const input = ctx.inboundExchange(stream) orelse return error.SiblingInputLost;
-    try std.testing.expect(!input.input_stopped);
-    try std.testing.expectEqual(key, input.backend.?.key);
+    const active = ctx.inboundExchange(stream) orelse return error.SiblingInputLost;
+    try std.testing.expect(active.input == .service);
+    try std.testing.expectEqual(key, active.input.service.key);
     var buf: [64]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
     const end = try encoder.encodeData(.{ .eof = true }, "sibling request");
@@ -387,7 +430,7 @@ fn serviceSpill(f: *ServiceFixture, session: SessionHandle, stream: u64) !void {
     try f.client.quiet();
 }
 
-test "service raw empty FIN without application EOF clears a partial frame in either response FIN order" {
+test "service clean FIN at a frame boundary completes input in either response FIN order" {
     var f = ServiceFixture{};
     try f.init();
     defer f.deinit();
@@ -395,7 +438,6 @@ test "service raw empty FIN without application EOF clears a partial frame in ei
         const stream: u64 = 4 * i;
         const key = try f.open(f.session, stream);
         if (response_first) try f.response(key, &f.client, stream, "early response", true);
-        try serviceSpill(&f, f.session, stream);
         f.handler.streamData(f.session, stream, "", true);
         try f.server.sent.expect(.write, key.stream, "", true);
         const ctx = f.worker.conn_manager.getByHandle(f.session).?;
@@ -491,9 +533,9 @@ test "revocation releases all routing grants even if the transport remains open"
     lifecycle.revokeAdmission(&f.worker, ctx, .admission_expired);
     lifecycle.revokeAdmission(&f.worker, ctx, .admission_expired);
     try std.testing.expect(manager.getByHandle(f.session) != null);
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(test_realm, 42));
-    try std.testing.expectEqual(@as(usize, 0), manager.groupCount(test_realm, 55));
-    try std.testing.expectEqual(@as(usize, 0), manager.groupCount(test_realm, 66));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(test_realm, 42).count());
+    try std.testing.expectEqual(@as(usize, 0), manager.groupConnections(test_realm, 55).count());
+    try std.testing.expectEqual(@as(usize, 0), manager.groupConnections(test_realm, 66).count());
     try std.testing.expectEqual(@as(usize, 0), manager.groups.quota.total);
     try std.testing.expect(ctx.channelGroup(1) == null and ctx.channelGroup(2) == null);
     try f.client.quiet();
@@ -504,7 +546,7 @@ test "incomplete OPENs are bounded before admission without blocking sibling str
     try f.init();
     defer f.deinit();
     const ctx = f.worker.conn_manager.getByHandle(f.session).?;
-    const limit = @import("../ingress/buffers.zig").Buffers.max_partial_frames;
+    const limit = @import("../frame_buffers.zig").ClientBuffers.max_partial_frames;
     const overflow = limit * 4;
     const header = [_]u8{0};
     for (0..limit) |i| f.handler.streamData(f.session, i * 4, &header, false);
@@ -532,7 +574,7 @@ test "exhausting partial buffers cancels just the unfinished backend upload" {
     try f.init();
     defer f.deinit();
     const ctx = f.worker.conn_manager.getByHandle(f.session).?;
-    const limit = @import("../ingress/buffers.zig").Buffers.max_partial_frames;
+    const limit = @import("../frame_buffers.zig").ClientBuffers.max_partial_frames;
     const stream = limit * 4;
     const header = [_]u8{0};
     for (0..limit) |i| f.handler.streamData(f.session, i * 4, &header, false);
@@ -547,4 +589,102 @@ test "exhausting partial buffers cancels just the unfinished backend upload" {
     try std.testing.expectEqual(limit, ctx.spills.count());
     try f.expectRoutes(1);
     try serviceFinishSibling(&f, f.session, &f.client, stream + 4, sibling);
+}
+
+test "an invalid logical stream never reaches the backend" {
+    const limit = client_session.StreamType.limit;
+    var buf: [64]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const open = try encoder.encodeOpen(.service, test_route, .required, .last(), "request");
+    for ([_]u64{ 2, 3, limit, limit + 1 }) |invalid| {
+        var f = ServiceFixture{};
+        try f.init();
+        defer f.deinit();
+        f.handler.streamData(f.session, invalid, open, true);
+        try f.client.expect(.close, 0, "", false);
+        try f.server.sent.quiet();
+        try f.expectRoutes(0);
+    }
+}
+
+test "a rejected OPEN cannot send a request before both tracking entries are reserved" {
+    for ([_]bool{ false, true }) |fail_inbound| {
+        var f = ServiceFixture{};
+        try f.init();
+        defer f.deinit();
+        const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+        var buf: [96]u8 = undefined;
+        var encoder = codec.FrameEncoder.init(&buf);
+        const open = try encoder.encodeOpen(.service, test_route, .none, .last(), "request");
+        const allocator = if (fail_inbound) &ctx.inbound_exchanges.allocator else &f.worker.inflight.allocator;
+        const original = allocator.*;
+        allocator.* = std.testing.failing_allocator;
+        f.handler.streamData(f.session, 0, open, true);
+        allocator.* = original;
+
+        var reply_buf: [96]u8 = undefined;
+        var reply = codec.FrameEncoder.init(&reply_buf);
+        try f.client.expect(.write, 0, try reply.encodeControlReply(.gateway_error, "gateway busy"), true);
+        // Even when allocation is possible again, a second OPEN on the rejected stream is stale.
+        f.handler.streamData(f.session, 0, open, true);
+        try f.client.quiet();
+        try f.server.sent.quiet();
+        try f.expectRoutes(0);
+        try std.testing.expectEqual(0, ctx.inboundExchangeCount());
+        try std.testing.expect(f.worker.inflight.next_expiry_at == null);
+
+        f.handler.streamData(f.session, 4, open, true);
+        try f.server.sent.expect(.open, 0, open, true);
+        try f.client.expect(.write, 4, "", true);
+        try f.expectRoutes(1);
+    }
+}
+
+test "a rejected service OPEN stops parsing the rest of the same input" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    var buf: [128]u8 = undefined;
+    var first = codec.FrameEncoder.init(&buf);
+    const unknown = protocol.frame.RouteId.init(test_route.group, test_route.route_key + 1);
+    const bad = try first.encodeOpen(.service, unknown, .required, .last(), "bad");
+    var rest = codec.FrameEncoder.init(buf[bad.len..]);
+    const good = try rest.encodeOpen(.service, test_route, .required, .last(), "good");
+    f.handler.streamData(f.session, 0, buf[0 .. bad.len + good.len], true);
+    try f.server.sent.quiet();
+    try f.expectRoutes(0);
+    try f.client.expect(.write, 0, try first.encodeControlReply(.gateway_error, "route not found"), true);
+}
+
+test "lifecycle notifications do not reach the backend without a completion slot" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    ctx.auth_policy.lifecycle_route = test_route;
+    f.worker.inflight.allocator = std.testing.failing_allocator;
+    defer f.worker.inflight.allocator = std.testing.allocator;
+    @import("../lifecycle.zig").publishOnline(&f.worker, ctx);
+    try f.server.sent.quiet();
+    try f.expectRoutes(0);
+    try std.testing.expect(f.worker.inflight.next_expiry_at == null);
+}
+
+test "rejecting an OPEN without transport FIN stops further input after the reply" {
+    var f = ServiceFixture{};
+    try f.init();
+    defer f.deinit();
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const unknown = protocol.frame.RouteId.init(test_route.group, test_route.route_key + 1);
+    const bad = try encoder.encodeOpen(.service, unknown, .required, .{}, "bad");
+    f.handler.streamData(f.session, 0, bad, false);
+    try std.testing.expectEqual(2, f.client.calls);
+    try std.testing.expectEqual(ServiceTrace.Op.stop, f.client.op);
+    try std.testing.expectEqual(0, f.client.stream);
+    f.client.calls = 0;
+    f.handler.control(f.session, 0, .reset);
+    try f.client.quiet();
+    try f.server.sent.quiet();
+    try f.expectRoutes(0);
 }

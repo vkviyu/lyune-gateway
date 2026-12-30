@@ -78,6 +78,8 @@ const char *lyune_client_send_datagram(lyune_client *client, uint8_t channel,
                                        const uint8_t *body, size_t len);
 const char *lyune_client_decode_datagram(const uint8_t *data, size_t len, uint8_t *channel,
                                          const uint8_t **payload, size_t *payload_len);
+/* A failed WSS cancellation leaves the exchange intact. Drain pending writes
+ * before retrying EventQueueFull. No partial RESET/STOP pair is emitted. */
 const char *lyune_client_cancel(lyune_client *client, uint64_t id);
 const char *lyune_client_feed_wss(lyune_client *client, const uint8_t *message, size_t len);
 /* peek returns 1 on success. Data is borrowed until pop or destroy. */

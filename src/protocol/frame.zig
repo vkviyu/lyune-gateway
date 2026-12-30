@@ -316,42 +316,6 @@ pub const ControlType = enum(u8) {
             else => null,
         };
     }
-
-    /// 判断是否为心跳类
-    pub fn isHeartbeat(self: ControlType) bool {
-        const v = @intFromEnum(self);
-        return v <= 0x0F;
-    }
-
-    /// 判断是否为认证类
-    pub fn isAuth(self: ControlType) bool {
-        const v = @intFromEnum(self);
-        return v >= 0x10 and v <= 0x1F;
-    }
-
-    /// 判断是否为连接控制类
-    pub fn isConnectionControl(self: ControlType) bool {
-        const v = @intFromEnum(self);
-        return v >= 0x20 and v <= 0x2F;
-    }
-
-    /// 判断是否为会话类
-    pub fn isSession(self: ControlType) bool {
-        const v = @intFromEnum(self);
-        return v >= 0x30 and v <= 0x3F;
-    }
-
-    /// 判断是否为组播类
-    pub fn isMulticast(self: ControlType) bool {
-        const v = @intFromEnum(self);
-        return v >= 0x40 and v <= 0x4F;
-    }
-
-    /// 判断是否为系统类
-    pub fn isSystem(self: ControlType) bool {
-        const v = @intFromEnum(self);
-        return v >= 0xF0;
-    }
 };
 
 // ============================================================================
@@ -727,32 +691,15 @@ test "peer and multicast reuse the reserved route bytes as a realm hint" {
     try std.testing.expectEqual(@as(?u16, null), FrameHeader.initData(.{}, 0).realmHint());
 }
 
-test "ControlType category detection" {
-    // 心跳类
-    try std.testing.expect(ControlType.heartbeat.isHeartbeat());
-    try std.testing.expect(ControlType.heartbeat_ack.isHeartbeat());
-    try std.testing.expect(ControlType.ping.isHeartbeat());
-    try std.testing.expect(ControlType.pong.isHeartbeat());
-    try std.testing.expect(!ControlType.heartbeat.isAuth());
-
-    // 认证类
-    try std.testing.expect(ControlType.auth_request.isAuth());
-    try std.testing.expect(ControlType.auth_success.isAuth());
-    try std.testing.expect(ControlType.auth_failure.isAuth());
-    try std.testing.expect(!ControlType.auth_request.isHeartbeat());
-
-    // 连接控制类
-    try std.testing.expect(ControlType.kick_off.isConnectionControl());
-    try std.testing.expect(ControlType.disconnect.isConnectionControl());
-    try std.testing.expect(ControlType.force_close.isConnectionControl());
-    try std.testing.expect(!ControlType.kick_off.isAuth());
-
-    // 会话类
-    try std.testing.expect(ControlType.session_resume.isSession());
-    try std.testing.expect(ControlType.session_resume_ack.isSession());
-    try std.testing.expect(ControlType.session_resume_fail.isSession());
-
-    // 系统类
-    try std.testing.expect(ControlType.gateway_error.isSystem());
-    try std.testing.expect(ControlType.maintenance.isSystem());
+test "client control permissions cover all 256 wire values and reject unknown codes" {
+    const t = std.testing;
+    for (0..256) |byte| {
+        const ctrl: ControlType = @enumFromInt(byte);
+        const expected: ?ResponseMode = switch (byte) {
+            0x00, 0x02, 0x10, 0x24, 0x25 => .required,
+            0x21 => .none,
+            else => null,
+        };
+        try t.expectEqual(expected, ctrl.clientRequestMode());
+    }
 }

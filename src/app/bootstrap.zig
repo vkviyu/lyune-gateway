@@ -189,6 +189,7 @@ fn runSingleWorker(
 
     var worker = try worker_rt.GatewayWorker.init(allocator, .{
         .config = config.server_quic,
+        .wss_port = if (config.wss) |wss_config| wss_config.bind_port else null,
         .worker_id = thread_id,
         .realms = &config.realms,
         .backend_poll_interval_ms = config.backend_poll_interval_ms,
@@ -233,19 +234,7 @@ fn runSingleWorker(
         wss_listener = try wss.listener.Listener.init(
             allocator,
             worker.event_loop,
-            .{
-                .bind_address = wss_config.bind_address,
-                .bind_port = wss_config.bind_port,
-                .cert_file = wss_config.cert_file,
-                .key_file = wss_config.key_file,
-                .allowed_origins = wss_config.allowed_origins,
-                .allow_missing_origin = wss_config.allow_missing_origin,
-                .max_connections = wss_config.max_connections_per_worker,
-                .max_queued_bytes = wss_config.max_queued_bytes,
-                .max_queued_records = wss_config.max_queued_records,
-                .tls_bio_capacity = wss_config.tls_bio_capacity,
-                .handshake_timeout_ms = wss_config.handshake_timeout_ms,
-            },
+            wss_config,
             worker.sessionHandler(),
             pending_wss,
         );

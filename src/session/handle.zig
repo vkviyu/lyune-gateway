@@ -8,7 +8,8 @@ const std = @import("std");
 
 pub const SessionHandle = struct {
     slot: u32,
-    generation: u16,
+    // Keep the full lifetime here. Only ConnToken has a 16-bit wire field.
+    generation: u64,
 
     pub fn eql(self: SessionHandle, other: SessionHandle) bool {
         return self.slot == other.slot and self.generation == other.generation;

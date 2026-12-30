@@ -19,7 +19,7 @@
 //! - 写者先填好槽位，再用 release 序发布长度；读者用 acquire 序读长度，因此读到的长度
 //!   所覆盖的槽位内容必定已经写完。
 //!
-//! 只有一个写者（处理 SIGHUP 的那条线程，见 app/reload.zig），所以追加不需要 CAS。
+//! app/config.zig 的 appendRouting 是唯一写入路径，先发布路由，再发布对应的 SNI。
 //! 不支持删除：一条还有在途交换的路由没有安全的移除时机，而"上线一个新接入方"只需要追加。
 //!
 //! 配置中的端点、主题前缀和路径等切片借用别处的内存，那块内存的生命周期必须覆盖整个进程
@@ -31,13 +31,6 @@ const backend_config = @import("config.zig");
 const registry = @import("registry.zig");
 
 const ScopedRoute = registry.ScopedRoute;
-
-pub const Error = error{
-    /// 目录已满（`slots` 用尽）。
-    CatalogFull,
-    /// 这个 ScopedRoute 已经登记过了。
-    DuplicateRoute,
-};
 
 /// 一条后端路由的声明。
 pub const RouteEntry = struct {
@@ -59,81 +52,21 @@ pub const RouteCatalog = struct {
 
     /// 查一条路由的声明。
     ///
-    /// 线性扫描：它只在 `TransportRegistry` 查不到时才被调用，也就是每条路由在每个
-    /// Worker 上一生一次，不在任何热路径上。
+    /// 配置追加时查重。运行时只在 Worker 的 TransportRegistry 未命中时扫描。
     pub fn find(self: *const RouteCatalog, route: ScopedRoute) ?RouteEntry {
         for (self.entries()) |entry| {
             if (@as(u32, @bitCast(entry.route)) == @as(u32, @bitCast(route))) return entry;
         }
         return null;
     }
-
-    /// 追加一条路由声明。`endpoints` 必须在进程生命周期内有效（本目录只借用）。
-    ///
-    /// 只允许单一写者调用。写槽位与发布长度的顺序不能调换——先发布长度就等于让读者
-    /// 看见一个还没填好的槽位。
-    pub fn register(self: *RouteCatalog, entry: RouteEntry) Error!void {
-        if (self.find(entry.route) != null) return Error.DuplicateRoute;
-        const at = self.len.load(.monotonic);
-        if (at == self.slots.len) return Error.CatalogFull;
-        self.slots[at] = entry;
-        self.len.store(at + 1, .release);
-    }
 };
 
-// ============================================================================
-// 测试
-// ============================================================================
-
-fn testEndpoints() []const backend_config.Endpoint {
-    return &.{.{ .host = "127.0.0.1", .port = 9000 }};
-}
-
-test "a route can be found by its scoped key" {
-    var slots: [4]RouteEntry = @splat(.{});
-    var catalog = RouteCatalog{ .slots = &slots };
-
-    try catalog.register(.{ .route = ScopedRoute.init(1, 2, 3), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
-    try std.testing.expect(catalog.find(ScopedRoute.init(1, 2, 3)) != null);
-
-    // realm 参与键：同样的 (group, route_key) 在别的 realm 里是另一条路由，
-    // 这正是 §12.2 的隔离要求，也是"目录不能只按 RouteId 建键"的理由。
-    try std.testing.expect(catalog.find(ScopedRoute.init(2, 2, 3)) == null);
-}
-
-test "the catalog refuses duplicates and reports exhaustion" {
-    var slots: [2]RouteEntry = @splat(.{});
-    var catalog = RouteCatalog{ .slots = &slots };
-
-    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
-    // 重复登记会让 find 命中哪条取决于插入顺序——把一个配置错误变成一次随机的错投。
-    try std.testing.expectError(
-        Error.DuplicateRoute,
-        catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } }),
-    );
-
-    try catalog.register(.{ .route = ScopedRoute.init(2, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
-    try std.testing.expectError(
-        Error.CatalogFull,
-        catalog.register(.{ .route = ScopedRoute.init(3, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } }),
-    );
-}
-
-test "appending never disturbs what is already registered" {
-    // 这条钉住的是并发形态的核心不变量：读者手上可能正拿着一条旧条目的切片，
-    // 追加不能移动或改写它，否则那个读者会读到别人的 endpoints。
-    var slots: [8]RouteEntry = @splat(.{});
-    var catalog = RouteCatalog{ .slots = &slots };
-
-    try catalog.register(.{ .route = ScopedRoute.init(1, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
-    const first = catalog.find(ScopedRoute.init(1, 0, 0)).?;
-
-    var i: u8 = 2;
-    while (i < 8) : (i += 1) {
-        try catalog.register(.{ .route = ScopedRoute.init(i, 0, 0), .config = .{ .quic = .{ .endpoints = testEndpoints() } } });
-    }
-
-    const again = catalog.find(ScopedRoute.init(1, 0, 0)).?;
-    try std.testing.expectEqual(first.config.quic.endpoints.ptr, again.config.quic.endpoints.ptr);
-    try std.testing.expectEqual(@as(usize, 7), catalog.entries().len);
+test "lookup uses the realm and route key and ignores unpublished slots" {
+    const a = ScopedRoute.init(1, 2, 3);
+    const b = ScopedRoute.init(2, 2, 3);
+    var slots = [_]RouteEntry{ .{ .route = a }, .{ .route = b } };
+    const catalog = RouteCatalog{ .slots = &slots, .len = .init(1) };
+    try std.testing.expectEqual(a, catalog.find(a).?.route);
+    try std.testing.expect(catalog.find(b) == null);
+    try std.testing.expect(catalog.find(.init(1, 2, 4)) == null);
 }

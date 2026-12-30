@@ -2,7 +2,7 @@
 //!
 //! Coordinator 是单个网关进程的「控制面边界」，负责三类进程级状态：
 //!   1. 节点生命周期（configured → running → draining → stopped）；
-//!   2. 各 Worker 生命周期（starting → running → stopped）及在跑数量；
+//!   2. 各 Worker 生命周期（starting → running → stopped）；
 //!   3. 持有本地异常包交接器、SWIM membership runner 与节点间 forward tunnel。
 //!
 //! 它有意「不」持有 QUIC 连接状态，也不感知后端寻址（那是各 BackendTransport 的内部实现）。
@@ -75,7 +75,7 @@ pub const Config = struct {
     /// 轮换期旧密钥，仅用于验收入站消息。
     previous_secret: []const u8 = &.{},
     /// 成员表容量上限，供控制面装配 membership 状态机。
-    max_nodes: u16 = 1024,
+    max_nodes: u16 = foundation.config.default_max_nodes,
     /// 静态种子由运行期配置解析成结构化地址，runner 启动时自动 join。
     seeds: []const membership.runner.Seed = &.{},
 };
@@ -126,8 +126,6 @@ pub const Coordinator = struct {
     node_state: std.atomic.Value(NodeState) = .init(.configured),
     /// 下标即 worker_id 的状态数组。
     worker_states: []std.atomic.Value(WorkerState),
-    /// 当前处于 running 的 Worker 数量。
-    running_workers: std.atomic.Value(u16) = .init(0),
     /// 是否已请求停机。由信号处理器置位，Worker 在自己线程内观察后进入 drain。
     ///
     /// 信号处理器不能做加锁、分配或阻塞操作，因此这里只翻转一个原子标志，
@@ -137,8 +135,7 @@ pub const Coordinator = struct {
 
     /// 构造进程控制面与本地交接器；集群启用时绑定 membership socket，但尚不启动线程。
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config) !Coordinator {
-        // 节点 ID 必须在 1-255 之间
-        if (config.node_id == 0) return error.InvalidNodeId;
+        if (config.node_id == 0 or config.node_id >= config.max_nodes) return error.InvalidNodeId;
         // Worker 数量必须在 1-256 之间
         if (config.worker_count == 0 or config.worker_count > 256) return error.InvalidWorkerCount;
         // 队列容量必须大于 0，且 return_path_timeout_ms 必须大于 0
@@ -244,14 +241,34 @@ pub const Coordinator = struct {
         }
     }
 
-    /// 广播 left 后从 running 进入 draining（优雅下线）。
-    ///
-    /// left 的首次发送在状态切换前完成，避免其他节点仍把已拒绝新连接的节点视为 alive。
+    /// Worker 的维护回调只轮询。广播完成后才关闭准入，失败或超时则记录一次并继续排空。
+    pub fn pollDrain(self: *Coordinator) bool {
+        switch (self.state()) {
+            .running => {},
+            .draining => return true,
+            .configured, .stopped => return false,
+        }
+        var failure: ?anyerror = null;
+        if (self.membership_runner) |*runner| {
+            const done = runner.pollLeave() catch |err| blk: {
+                failure = err;
+                break :blk true;
+            };
+            if (!done) return false;
+        }
+        if (self.node_state.cmpxchgStrong(.running, .draining, .acq_rel, .acquire)) |state_now| {
+            return state_now == .draining;
+        }
+        if (failure) |err| std.log.warn("[SHUTDOWN] leave broadcast incomplete: {s}, draining locally", .{@errorName(err)});
+        return true;
+    }
+
+    /// 仅供进程收尾使用，此时 Worker 已退出，必须自行推进下线。
     pub fn beginDrain(self: *Coordinator) !void {
         if (self.state() != .running) return error.InvalidState;
-        if (self.membership_runner) |*runner| try runner.leave();
-        if (self.node_state.cmpxchgStrong(.running, .draining, .acq_rel, .acquire) != null) {
-            return error.InvalidState;
+        while (!self.pollDrain()) {
+            if (self.state() == .stopped) return error.InvalidState;
+            try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
         }
     }
 
@@ -287,25 +304,17 @@ pub const Coordinator = struct {
         return self.shutdown_requested.load(.acquire);
     }
 
-    /// Worker 启动成功后上报，把自己从 starting 切到 running 并计数。
+    /// Worker 只能启动一次，重复或停止后再启动均拒绝。
     pub fn workerStarted(self: *Coordinator, worker_id: u8) !void {
         const worker_state = try self.workerStatePtr(worker_id);
         if (worker_state.cmpxchgStrong(.starting, .running, .acq_rel, .acquire) != null) {
             return error.InvalidWorkerState;
         }
-        _ = self.running_workers.fetchAdd(1, .release);
     }
 
-    /// Worker 退出时上报。只有之前确实处于 running 才递减计数，避免重复扣减。
     pub fn workerStopped(self: *Coordinator, worker_id: u8) void {
         const worker_state = self.workerStatePtr(worker_id) catch return;
-        const previous = worker_state.swap(.stopped, .acq_rel);
-        if (previous == .running) _ = self.running_workers.fetchSub(1, .release);
-    }
-
-    /// 返回已成功启动且尚未停止的 Worker 数量。
-    pub fn runningWorkerCount(self: *const Coordinator) u16 {
-        return self.running_workers.load(.acquire);
+        worker_state.store(.stopped, .release);
     }
 
     /// 供 Worker/Driver 获取共享的本地包交接器。
@@ -428,7 +437,10 @@ test "coordinator starts and drains real cluster runners" {
     try std.testing.expect(sender.return_path_enabled);
     try std.testing.expectEqual(@as(usize, 8), sender.return_path_capacity);
     try std.testing.expectEqual(@as(u64, 123 * std.time.us_per_ms), sender.return_path_timeout_us);
+    try std.testing.expect(!coordinator.pollDrain());
+    try std.testing.expect(coordinator.acceptsNewConnections());
     try coordinator.beginDrain();
+    try std.testing.expect(coordinator.pollDrain());
     try std.testing.expectEqual(NodeState.draining, coordinator.state());
     coordinator.stop();
 }
@@ -446,14 +458,38 @@ test "coordinator enforces node and Worker lifecycle" {
     try coordinator.start();
     try coordinator.workerStarted(0);
     try coordinator.workerStarted(1);
-    try std.testing.expectEqual(@as(u16, 2), coordinator.runningWorkerCount());
+    try std.testing.expectError(error.InvalidWorkerState, coordinator.workerStarted(0));
+    try std.testing.expectError(error.InvalidWorkerId, coordinator.workerStarted(2));
     try std.testing.expect(coordinator.acceptsNewConnections());
 
     try coordinator.beginDrain();
     try std.testing.expect(!coordinator.acceptsNewConnections());
     coordinator.workerStopped(0);
     coordinator.workerStopped(1);
-    try std.testing.expectEqual(@as(u16, 0), coordinator.runningWorkerCount());
+    coordinator.workerStopped(0);
+    for (coordinator.worker_states) |*state| try std.testing.expectEqual(WorkerState.stopped, state.load(.acquire));
+    try std.testing.expectError(error.InvalidWorkerState, coordinator.workerStarted(1));
     coordinator.stop();
     try std.testing.expectEqual(NodeState.stopped, coordinator.state());
+}
+
+test "a failed leave broadcast still switches every worker to drain" {
+    const t = std.testing;
+    var coordinator = try Coordinator.init(t.io, t.allocator, .{
+        .cluster_enabled = true,
+        .node_id = 1,
+        .advertise_address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+        .forward_address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+        .worker_count = 2,
+        .handoff_queue_capacity = 4,
+        .secret = "0123456789abcdef",
+    });
+    defer coordinator.deinit();
+    // 模拟唯一写线程返回发送失败，不启动真实线程或等待超时。
+    coordinator.node_state.store(.running, .release);
+    try t.expect(!coordinator.pollDrain());
+    coordinator.membership_runner.?.leave_result.store(.failed, .release);
+    try t.expect(coordinator.pollDrain());
+    try t.expect(!coordinator.acceptsNewConnections());
+    try t.expect(coordinator.pollDrain());
 }

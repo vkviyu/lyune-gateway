@@ -58,7 +58,9 @@ Worker/节点携带的业务身份。底层指针、fd 和两种身份都不能�
 
 1. `main.main` 只解析 `server --config PATH`，调用 `app.serve`。
 2. `app.serve` 通过 `foundation.config.load` 做严格 JSON 解析和静态校验，再由
-   `app.config.prepare` 生成组件直接可用的 `RuntimeConfig`。
+   [app.config.prepare](../src/app/config.zig) 生成组件直接可用的 `RuntimeConfig`。
+   Raw 与 peer 各持独立的 `quic.Config`，只有 peer 端口要求客户端证书。WSS 直接使用
+   `wss.listener.Config`。Direct 的实例地址和出站 `quic.Config` 在加载时分别编译。
 3. `app.bootstrap.run` 屏蔽 SIGHUP，创建并启动 `Coordinator`，再启动专职 reload
    线程。SIGINT/SIGTERM 处理器只翻转 Coordinator 的原子停机标志。
 4. 单 Worker 直接进入 `runSingleWorker`，由各驱动创建套接字。多 Worker 先通过
@@ -67,6 +69,8 @@ Worker/节点携带的业务身份。底层指针、fd 和两种身份都不能�
 5. 全部线程创建成功后，主线程打开启动闸门。每个线程通过 `Set.take` 取走自己的一行。
    绑定失败时直接回收已建套接字。若创建线程失败，闸门通知已启动的线程退出，主线程等待它们退出并关闭全部未交接的描述符。
    运行期间任一 Worker 异常退出会终止进程，以免内核重排套接字索引后破坏 CID 归属。
+
+启动与热加载都用 [appendRouting](../src/app/config.zig) 填充未发布的槽位。分配或容量检查失败时，路由和域名的可见长度都不变。成功后先发布路由，再发布域名。默认域在启动时直接保存准入策略，不分配命名域的 SNI 槽位。
 
 ### 3.2 单个 Worker 的构造顺序
 
@@ -88,14 +92,12 @@ Worker 的 driver、event loop 和 ConnectionManager。
 
 ### 3.3 Worker 进入事件循环
 
-`GatewayWorker.run` 依次完成：
+`GatewayWorker.run` 的顺序决定了回调何时可以安全访问业务状态。
 
-1. 设置 `running`，向两条进程级交接队列登记 notifier；
-2. 向 Coordinator 报告 Worker 已运行；
-3. 给客户端 Raw QUIC driver、可选 peer driver 注册连接/流/取消回调；
-4. 启动 Raw QUIC driver、抽象 `session.Acceptor`（当前为 WSS）和 peer driver；
-5. `Router.start` 异步解析并连接已登记路由，启动统一维护计时器。此时客户端监听已开启，首个可用副本可能仍在握手。
-6. 阻塞运行本 Worker 独占的 `xev.Loop`。
+1. 向原始包队列和应用消息队列分别登记 `xev.Async`，注册接收回调，再通知 Coordinator 本 Worker 已运行。注册时会补发积压通知。
+2. 启动 Raw QUIC 监听器、可选 WSS 接入器和可选 peer 监听器。每个 QUIC 驱动在开始收包前将一份 [Callbacks](../src/quic/endpoint.zig) 交给 Endpoint。客户端和 peer 的握手回调不同，只有客户端接收 DATAGRAM。
+3. `Router.start` 异步连接已登记的后端，安排维护定时器。此时客户端监听已开启，首个可用副本可能仍在握手。
+4. 在 Worker 线程运行 `xev.Loop`。每轮处理就绪的后端响应、到期交换和待发送数据。回调通过 `loop.stopped()` 判断是否继续注册。退出时先注销唤醒源，再销毁驱动和事件循环。
 
 ## 4. 客户端连接建立
 
@@ -106,7 +108,7 @@ UDP packet
  -> io.IoLoop
  -> reactor.ServerDriver.routeInbound
  -> local Endpoint / local Worker handoff / cross-node forward
- -> picoquic handshake complete
+ -> picoquic ready → Endpoint.callbacks.on_ready
  -> bindings.handleNewConnection
  -> quic.session.init(cnx)
  -> DataPlane.acceptClientSession
@@ -149,41 +151,53 @@ Raw QUIC stream callback 与 WSS STREAM record 都进入
 `ingress.handleSessionData(plane, handle, stream_id, bytes, fin)`：
 
 1. generation 校验，迟到事件无法命中已复用槽位；
-2. 校验 stream 方向。客户端只能在 client-initiated bidi stream 发起请求；
-3. `ingress/buffers.zig` 调用 `framing.drainFrames`，就地扫描完整帧。仅跨回调的残帧需要保存。
+2. [StreamType.fromStreamId](../src/session/stream.zig) 校验流号在 `[0, 2^62)` 内。低两位为 `00` 的流可发起请求，`01` 是网关推送流，客户端只能用空 FIN 收尾。越界流号和单向流不能承载应用帧。
+3. [frame_buffers.zig](../src/worker/frame_buffers.zig) 调用 `framing.drainFrames`，就地扫描完整帧。仅跨回调的残帧需要保存。
 4. 首帧必须是 OPEN；同一 exchange 后续只能是 DATA，目的地在 OPEN 后冻结；
 5. 按 `dest_kind` 进入对应分支。
 
-三类上限作用在不同位置。QUIC 的双向流额度由传输层协商。`Buffers.max_partial_frames` 对每条接入连接限制 128 条同时保留的残帧，包括 OPEN 还未完整的流。`dispatch.max_inbound_exchanges_per_connection` 限制 64 个已接纳的上行交换。超过残帧额度时只停止受影响的流。Worker 的后端在途配额和接收槽位另行计算。
+业务拒绝已解析的 OPEN 时，立即停止解析本批后续帧，若尚未收到 FIN，还会停止该流的接收方向。收到 FIN 时仍有残缺帧，则按输入中断清理，不能把截断的 DATA 作为正常请求尾部提交。Peer 一次性投递即使没有登记输入条目，也会在收到 FIN 时结束返回方向，归还双向流额度。
+
+三类上限作用在不同位置。QUIC 的双向流额度由传输层协商。`ClientBuffers.max_partial_frames` 对每条接入连接限制 128 条同时保留的残帧，包括 OPEN 还未完整的流。`dispatch.max_inbound_exchanges_per_connection` 限制 64 个已接纳的上行交换。超过残帧额度时只停止受影响的流。Worker 的后端在途配额和接收槽位另行计算。
+
+[InboundExchange](../src/worker/context.zig) 记录输入方向和返回方向。读 DATA、FIN、RESET 时先看 `input`。
+
+| `input` | 保存什么 | 下一步 |
+| --- | --- | --- |
+| `service` | 后端路由、传输实例、流句柄、响应模式和提前到达的传输 FIN | DATA 继续写原流，收到应用 EOF 后转为 `complete` |
+| `peer` | 对等节点推送在本节点的会话号 | DATA 只写 OPEN 时选定的目标 |
+| `complete` | 无需后续输入 | 拒绝多余 DATA，等待传输层收尾 |
+
+`response_closed` 独立记录返回方向。`ConnectionContext.finishResponse` 统一处理控制回复、认证回复和空 FIN，迟到的 STOP 不会再重置已结束的回复。`retireInput` 释放残帧和输入条目，已提交请求的回程仍由 `inflight` 管理。
 
 ### 5.1 `.gateway`
 
-由 Worker 本地处理控制交换：heartbeat/ping、认证、bind/unbind channel、disconnect 等。
-控制交换当前必须一次性完成，不创建后端流。认证是例外：请求 body 原样委托到当前连接所属 realm 的认证
-route，`PendingAuth` 记录客户端会话与响应策略。
+[ControlType.clientRequestMode](../src/protocol/frame.zig) 给出客户端能发起的控制操作和应答模式。心跳、Ping、认证和通道绑定或解绑使用 `required`，主动断开使用 `none`。其余控制码不能由客户端发起。请求和单向控制帧共用 `encodeControlFrame`，复用请求操作码的回执通过 `encodeControlReply` 明确使用 `none`。
+
+控制交换只有一个 OPEN。Worker 本地处理心跳、Ping、通道操作和断开。认证由当前 realm 指定的服务处理，`PendingAuth` 记录客户端会话与响应策略。
 
 `auth.delegateAuth` 在凭据前加上网关的 `AuthContext{realm, conn_token}`。每次认证只允许一个带 eof 的响应 OPEN，最多缓冲 65,543 字节。超过声明长度会立即结束该次认证并归还配额。完整帧仍需等后端 FIN。收到后，`auth.completeAuth` 校验 grant 并执行以下步骤。
 
 1. 拿到 `dest_id` 后按放置策略决定是否重定向。需要重定向时不会先建立本地在线索引。
-2. 同一连接切换身份时，`lifecycle.revokeAdmission` 清理旧身份、群成员和关联临时通道。同一身份续期保留原有关系。
+2. 同一连接切换身份时，`lifecycle.revokeAdmission` 清理旧身份、群成员和关联临时通道。只有旧准入尚未过期且身份相同时，续期才保留成员关系。过期后即使后台巡检尚未访问该槽位，同一身份重新认证也先回收旧关系。
 3. 写入认证状态和到期时间，绑定 `(realm, dest_id)`，在新准入时发布 online。
 4. 允许回写时，沿原客户端流返回成功或失败帧。
 
 ### 5.2 `.service`
 
-1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.find`。新声明首次命中时按目录类型调用对应工厂，登记失败归还实例。
-2. `inflight.reserveRoute` 检查本 Worker 和 realm 的容量。Direct 选择就绪副本并在后端双向流写入 OPEN。NATS 将 OPEN 和唯一 Reply 地址送入有界发布队列。尚未就绪时明确返回失败。
-3. 以 `(transport id, 后端流句柄)` 登记回程。`required` 记下客户端会话和流号。`none` 或已收到 STOP 的响应方向记为 `discard`。登记失败会取消已经打开的后端流。
-4. 非终帧在 `InboundExchange` 保存原绑定。`service.append` 通过 `Router.boundTransport` 核对作用域和传输实例，DATA 不能另选副本。最后一帧带 EOF。原生空 FIN 与应用 EOF 的区别在两条后端路径都保留。
+1. [service.open](../src/worker/ingress/service.zig) 检查认证策略，用 `ScopedRoute(realm, group, route_key)` 调用 `Router.getOrInstall`。新声明首次命中时按目录类型调用对应工厂，登记失败归还实例。
+2. `inflight.Tables.reserve(.route, realm)` 检查 Worker 和 realm 配额。回程表和客户端输入表先预留空间，失败时不发请求。Direct 选择就绪副本写入 OPEN，NATS 把 OPEN 和 Reply 地址放入有界发布队列。
+3. 发送成功后，`commitRoute` 用 `(transport id, 后端流句柄)` 登记回程并扣减配额。提交和输入登记都不再分配内存。`Route.owner` 只存一份客户端身份。`none` 或已收到 STOP 时通过 `response_suppressed` 停止回写，未完成的上传仍归原会话管理。认证和生命周期通知同样在发送前预留回程空间。
+4. 非终帧在 `InboundExchange.input.service` 保存原绑定。`service.append` 通过 `Router.boundTransport` 核对作用域和传输实例，DATA 不能另选副本。应用 EOF 随最后一个 DATA 传递。没有应用 EOF 时，同一入口只补后端空 FIN。若后端已停止接收，等待已排队的控制事件处理，不重复向已发送 FIN 的客户端发 STOP。
 5. `none` 在上行完整接纳后向客户端发送空 FIN。业务处理结果不随空 FIN 返回。路由、认证或容量错误仍可通过 `gateway_error` 或流终止通知客户端。
 
-客户端不能在上行请求 `.peer` 或 `.multicast`；这两类下行能力只授予可信后端/peer link。
+客户端不能在上行请求 `.peer` 或 `.multicast`。只有可信后端和 peer 链路可以发起这些投递。
 
 ## 6. 后端回程
 
 ### NATS
 
-1. [Router.find](../src/backend/router.zig) 按 `ScopedRoute` 查找已绑定实例。[Transport.sendStreamImpl](../src/backend/nats/transport.zig) 为 OPEN 分配句柄，向所属具名后端的 [Channel](../src/backend/nats/channel.zig) 申请在途额度。绑定前的 DATA 和原始 FIN 保存在 [Request](../src/backend/nats/request.zig) 的 FIFO 中。
+1. [Router.getOrInstall](../src/backend/router.zig) 按 `ScopedRoute` 查找已绑定实例。[Transport.sendStreamImpl](../src/backend/nats/transport.zig) 为 OPEN 分配句柄，向所属具名后端的 [Channel](../src/backend/nats/channel.zig) 申请在途额度。绑定前的 DATA 和原始 FIN 保存在 [Request](../src/backend/nats/request.zig) 的 FIFO 中。
 2. [发布线程](../src/backend/nats/client.zig) 通过 [broker.zig](../src/backend/nats/broker.zig) 将 OPEN 送入队列组。选中的 [Go 副本](../validation/sdk/backend/nats/stream.go) 在需要续写或响应时先发布专属地址，再进入 [ServeExchange](../validation/sdk/backend/handler.go)。网关收到绑定后按顺序清空 FIFO。
 3. 回调将消息交给跨线程队列，`xev.Async` 唤醒 Worker。[Link.pump](../src/backend/nats/factory.zig) 校验连接代际与路由令牌，交给相应路由。普通响应按请求句柄关联，主动推送由 [Pushes](../src/backend/nats/push.zig) 单独跟踪。`responses.drain` 消费事件，`releaseRecv` 归还消息和接收额度。
 4. 响应 EOF 与上传结束可以先后到达。两个方向都完成后才能回收请求。STOP 仅终止上传。单向请求通过本地空 FIN 结束，无法由此确认业务已执行。
@@ -193,8 +207,7 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 
 [Replica.readyForWrite](../src/backend/replica.zig) 在发起写入前检查该连接的 QUIC 唤醒时间。长时间暂停后，第一条客户端请求可能早于后端的定时器回调。此时先驱动到期事件，再读取连接状态。新请求分配流之前可以选择另一条已就绪的链路。原有流始终绑定自己的副本和代次，网关不会自动重发已递交的业务数据。
 
-每个 Worker 的 `BackendPool` 按 TLS 身份、ALPN、超时和拥塞算法复用 `AsyncClient`，每组拥有独立 picoquic context/socket。所有组共用一份有界接收槽位 arena。每个 DirectTransport 仍拥有自己的 endpoint 连接状态与队列，
-不会共享 RouteId 语义。
+每个 Worker 的 `BackendPool` 按完整的出站 `quic.Config` 复用 `AsyncClient`。连接池与 SIGHUP 校验都通过 [foundation.config.eql](../src/foundation/config.zig) 按内容比较参数。每组拥有独立的 picoquic 上下文和 UDP 套接字。各组共享一份有界接收槽位池。每条 Direct 路由仍有独立的副本连接状态和接收队列。
 
 `BackendPool` 按 QUIC 连接索引转给 `Replica`，回调数据先放入该副本的有界队列。Worker 阻塞等待 libxev 完成一次 I/O 处理，退出协议栈回调后立刻调用 [responses.drainReady](../src/worker/responses.zig)。Direct 池无占用槽位和待处理故障，且 NATS 没有待消费路由时，直接跳过路由遍历。遍历开始时固定路由数，每次按值取得当前条目。处理事件时按需注册的路由从下一轮开始可见。
 
@@ -210,7 +223,7 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 
 每个借来的 `TransportRecv` 在离开分支时归还一次。副本故障先交付已入队的数据，再按 `failureSelector` 处理该副本、该连接代次的剩余交换。其他副本不受影响。
 
-请求和响应分别结束。后端提前返回 FIN 后，客户端仍可继续上传。只有两个方向都结束，或明确取消、连接关闭、超时、故障时，回程项才可回收。批量清理通过 `inflight.Tables.takeRoutes` 和 `takeAuths` 先摘除再处理回调，配额统一由表维护。
+请求和响应分别结束。后端提前返回 FIN 后，客户端仍可继续上传。只有两个方向都结束，或明确取消、连接关闭、超时、故障时，回程项才可回收。[Tables.sweep](../src/worker/inflight.zig) 逆序遍历两个紧凑数组。每次用末项填补移除位置，归还 realm 配额，再把条目交给回调。游标不跨回调持有表内指针。近期没有截止时间时跳过过期扫描。到期后只扫描当前有效条目，清理后再重算最早截止时间。
 
 ## 7. 后端主动推送与控制
 
@@ -222,23 +235,27 @@ route，`PendingAuth` 记录客户端会话与响应策略。
 4. `.gateway` 只允许后端白名单控制：kick、join_group、leave_group；
 5. `.service` 在下行无语义，拒绝。
 
-`delivery/control.zig` 解码 `kick_off` 的连接令牌列表。首个 Worker 负责必要的转交，收到交接的 Worker 仅处理本地令牌，避免再次把整批令牌转发出去。
+[连接控制](../src/worker/delivery/control.zig) 只在本节点执行。入口按令牌中的节点和 Worker 去重，其他本地 Worker 收到交接后只处理自己的令牌。异节点令牌不经 Peer 转发。请求回报时，`kick_off` 将未受理令牌列入回报。两种组成员变更只统计未命中数。
 
-一次性推送直接扇出完整帧；流式推送在 OPEN 时冻结目标会话集合，给每个本地目标调用
-`TransportSession.open`，后续 DATA 沿保存的客户端 stream id 写入。WSS 与 Raw QUIC 在此
-之后完全共用同一条业务路径。
+[PushBuffers](../src/worker/frame_buffers.zig) 按 Worker 保存最多 256 条残帧，两个后端使用相同流号也不会拼到一起。表满时仍可处理完整帧或续接已有残帧。后端 RESET、分帧失败、缺少应用 EOF 的 FIN 或连接故障都会清理相应的残帧和推送会话。
+
+[egress](../src/worker/egress.zig) 在同批出现应用 EOF 时停止解析。若传输 FIN 尚未到达，先为流预留等待记录，再投递尾帧。每 Worker 另有 256 个等待位置。满载时仅拒绝需要新位置的流，EOF 与 FIN 一同到达的流仍可完成。已投递的前缀和 OPEN 回报无法撤回。等待记录、后端残帧和未完成推送的静默回收期限为 60 秒。客户端发来 STOP 时从冻结集合移除对应接收者，其他接收者继续。
+
+[RouteSet.targets](../src/worker/delivery/routes.zig) 计算需要转交的 Worker 和节点，`send` 返回实际受理的位置。两张节点位图由 [Egress](../src/worker/push_state.zig) 按 `cluster.max_nodes` 预分配，同步投递时分别用来去重和记录受理结果。下一次投递可以复用它们，跨回调状态只保存在推送会话中。用户回报会计入其他 Worker 和候选节点的受理结果。群回报按发起 Worker 的本地投递结果生成。两类回报都不能证明终端已读。
+
+- 一次性推送由 [fanout](../src/worker/delivery/fanout.zig) 查询本地连接，可靠推送保留原帧。组数据报跳过列表前缀并按接收连接改写 channel。
+- [流式推送](../src/worker/delivery/streaming.zig) 在 OPEN 冻结本地连接令牌、客户端流号、已受理的 Worker 和节点流。达到节点数上限时停止开新流。接收者漏掉 DATA 后会退出后续投递。跨 Worker 队列恢复后，发起方下次续写或中止时只给漏帧的 Worker 发送作废信号。如果直到发送结束都无法入队，接收方在会话静默 60 秒后回收并重置未完成的流。
 
 ## 8. 跨 Worker 与跨节点的两类线路
 
-两类交接不能合并：
+[io/handoff.zig](../src/io/handoff.zig) 中的两类队列共用环形存储实现，各有独立的容量和唤醒源。`send` 将实际载荷复制进预分配槽位。每条队列额外保留一个槽位，单个消费者可以在锁外读出 `pop` 返回的切片，直到该队列再次出队或销毁。异步留存前须复制。
 
 - **原始 QUIC 包归属纠偏**：发生在解密前。CID 指向同机其他 Worker 时进
-  `LocalPacketRouter`；指向其他节点时走 HMAC/replay-protected forward UDP tunnel。
-  picoquic/TLS 状态始终留在 CID owner。
+  `LocalPacketRouter`，本机交接保留客户端或 Peer 监听器标识。客户端包指向其他节点时走 forward UDP tunnel。Peer 监听器不使用客户端回程隧道。picoquic 和 TLS 状态始终留在 CID 所属 Worker。
 - **已解密应用消息投递**：发生在 egress。节点内走 `MessageRouter`，节点间走
-  QUIC+mTLS peer link。目标 Worker 只做本地索引投递，不再次选址，避免环路。
+  QUIC+mTLS Peer 链路。节点间只允许用户和组投递，接收节点可再做一次本机交接。收到交接的 Worker 只查自己的索引。
 
-[PeerLinks](../src/worker/peer_link.zig) 拥有独立的出站 `AsyncClient`。单帧、流式 OPEN/DATA 和 RESET 写入后直接驱动该客户端。新连接的双向流 ID 从 0 重新开始。连接代次用于拒绝旧流句柄的续写与取消。
+[PeerLinks](../src/worker/peer_link.zig) 拥有独立的出站 `AsyncClient`。单帧、流式 OPEN/DATA 和 RESET 写入后直接驱动该客户端。新连接的双向流 ID 从 0 重新开始。初始双向流额度直接使用协商的流数量，只有分配下一个流号时才加 4。已断开且退出新旧成员视图的节点在重试时释放槽位，活跃链路不会被挤出。链路表统一分配连接代次。旧流的续写和取消只查表，不占新槽位。
 
 WSS TCP 连接一旦被 reuseport accept 到某个 Worker 就不能迁移。认证后得到 dest_id 也
 不能反推它的实际 Worker，所以本节点 `.peer` 投递必须查询所有 Worker 的线程私有索引；
@@ -260,9 +277,19 @@ Worker 的 `maintenanceCallback` 负责 WSS 握手超时和延迟销毁、后端
 membership 快照刷新、rehome 和指标日志。它标记本轮需要检查 inflight 过期，待 Worker 消费完
 已到达的响应后再由 `responses.expire` 执行。
 
-停机由信号处理器置原子标志，Worker timer 在所属线程推进：第一个 Worker 让 Coordinator
-广播 left 并进入 draining，所有接入器停止接新连接，存量连接在 deadline 前自然结束；
-连接清空或超时后才 `event_loop.stop()`。这保证状态总在其所有者线程内销毁。
+[Maintenance](../src/worker/maintenance.zig) 的准入到期、在线租约和迁移检查共用 [clientBatch](../src/worker/connection.zig)，各自保存游标。按访问过的槽位计费，包括空槽与节点连接。迁移每轮最多 16 个槽位。准入和在线租约各按容量与实际维护间隔分配预算，目标是在 15 秒续租周期内各遍历三次。以 10,000 个槽位为例，10 毫秒和 250 毫秒维护间隔分别对应每轮 20 和 500 个槽位。事件循环延迟会影响实际完成时间。
+
+### 10.1 运行指标
+
+- [Worker](../src/worker/worker.zig) 在首次维护时采样，以后每分钟最多一次。`[METRICS]` 中 `push_sessions` 是当前会话数，`push_refused` 累计记录推送会话表已满的次数。
+- `packets_enqueued`、`packets_dropped` 与 `messages_enqueued`、`messages_dropped` 分别统计原始包和应用消息交接，按目标 Worker 累计。拒绝计数包含队满、载荷过长和应用消息配额拒绝。重复尝试会分别计数。
+- `datagrams_in` 统计入口数据报，`datagrams_dropped` 还包括扇出时的发送失败。一次输入可能有多个接收者，这两个数不能直接计算网络丢包率。
+- 开启节点链路后，`[PEER_METRICS]` 记录对等链路的写入与拒绝次数。`[NATS_METRICS]` 的连接和队列指标见 [NATS 后端](nats_transport.md)。
+- [SWIM 线程](../src/control/membership/runner.zig) 每分钟独立输出 `[SWIM_METRICS]`，包括活跃对端、健康倍率、解码与认证失败、地址不符和同步分片等信息。
+
+### 10.2 有序停机
+
+停机信号只设置原子标志。Worker 的维护回调调用 `Coordinator.pollDrain`，由首个调用向 SWIM 线程请求一次 `left` 广播，其余调用轮询同一个结果。等待期间继续处理 I/O。发送结束后拒绝新连接，发送失败或 2 秒超时会记录一次警告并进入本地排空。各 Worker 在节点切换到 `draining` 后才开始计算存量连接的排空期限，连接清空或达到期限后由所属线程停止事件循环。
 
 ## 11. 沿代码做回归
 

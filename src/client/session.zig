@@ -69,7 +69,7 @@ pub const Session = struct {
     }
 
     pub fn checkWrite(self: *Session, id: u64) !void {
-        if (id & 3 != 0) return error.InvalidStreamId;
+        if (StreamType.fromStreamId(id) != .client_bidi) return error.InvalidStreamId;
         const s = self.streams.getPtr(id) orelse return error.UnknownStream;
         switch (s.upload) {
             .open => {},
@@ -84,19 +84,25 @@ pub const Session = struct {
         if (s.received) _ = self.remove(id);
     }
 
-    pub fn cancel(self: *Session, id: u64) Action {
-        if (id & 3 != 0) return .none;
+    /// 主动取消先生成传输动作，待整组写入成功后再释放交换。
+    pub fn cancelAction(self: *const Session, id: u64) Action {
+        if (StreamType.fromStreamId(id) != .client_bidi) return .none;
         const s = self.streams.getPtr(id) orelse return .none;
-        defer _ = self.remove(id);
         if (s.received) return .abort_upload;
         return if (s.upload == .open) .abort_both else .abort_read;
+    }
+
+    fn cancel(self: *Session, id: u64) Action {
+        const action = self.cancelAction(id);
+        if (action != .none) _ = self.remove(id);
+        return action;
     }
 
     // STOP never discards a pending reply. A completed upload does not need
     // another user-visible notification.
     pub fn stop(self: *Session, id: u64, code: u64) !void {
         const s = self.streams.getPtr(id) orelse return;
-        if (s.upload == .open and id & 3 == 0) {
+        if (s.upload == .open and StreamType.fromStreamId(id) == .client_bidi) {
             try self.events.push(self.allocator, .{ .kind = .stopped, .id = id, .code = code });
         }
         s.upload = .stopped;
@@ -106,7 +112,7 @@ pub const Session = struct {
     pub fn reset(self: *Session, id: u64, code: u64) !Action {
         const s = self.streams.getPtr(id) orelse return .none;
         defer _ = self.remove(id);
-        if (!s.discard_push and (id & 3 == 0 or s.incoming.incremental))
+        if (!s.discard_push and (StreamType.fromStreamId(id) == .client_bidi or s.incoming.incremental))
             try self.events.push(self.allocator, .{ .kind = .reset, .id = id, .code = code });
         return if (s.upload == .open) .abort_upload else .none;
     }
@@ -118,14 +124,19 @@ pub const Session = struct {
     }
 
     pub fn receive(self: *Session, id: u64, data: []const u8, fin: bool) !Action {
-        if (!StreamType.validBidi(id)) return error.InvalidStreamId;
-        const push = id & 3 == 1;
+        const stream = StreamType.fromStreamId(id) orelse return error.InvalidStreamId;
+        const push = stream == .server_bidi;
         const s = self.streams.getPtr(id) orelse blk: {
             if (!push) {
                 if (id < self.next_id) return .none; // Late bytes after cancellation.
                 return error.UnknownStream;
             }
-            break :blk try self.add(id, .none, self.stream_pushes, .open);
+            // 接入预算耗尽时只拒绝新推送，已接纳请求的上传与响应继续。
+            break :blk self.add(id, .none, self.stream_pushes, .open) catch |err| {
+                if (err != error.TooManyStreams) return err;
+                try self.events.push(self.allocator, .{ .kind = .overflow, .id = id });
+                return if (fin) .finish_push else .abort_both;
+            };
         };
         errdefer _ = self.remove(id);
         if (s.received) return error.UnexpectedFrame;

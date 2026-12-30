@@ -1,4 +1,5 @@
 const std = @import("std");
+const StreamHandle = @import("../../backend/mod.zig").transport.StreamHandle;
 const foundation = @import("../../foundation/mod.zig");
 const protocol = @import("../../protocol/mod.zig");
 const quic = @import("../../quic/mod.zig");
@@ -45,12 +46,12 @@ test "a push to offline targets reports them back on the backend stream" {
         .{ .eof = true, .report = true },
     );
 
-    const backend_stream: u64 = 0x5;
+    const backend_stream: StreamHandle = (@as(StreamHandle, 11) << 64) | 5;
     egress.handlePush(&worker, transport, test_realm, testPushEvent(backend_stream, push));
 
     // 没有任何连接绑定过 11 / 22，因此两个都不可达，回报写在同一条后端流上。
     try std.testing.expectEqual(@as(usize, 1), recorder.appended);
-    try std.testing.expectEqual(@as(?u64, backend_stream), recorder.last_handle);
+    try std.testing.expectEqual(@as(?StreamHandle, backend_stream), recorder.last_handle);
 
     const report = try codec.parseExactFrame(recorder.lastWrite());
     try std.testing.expectEqual(protocol.frame.FrameType.data, report.header.frame_type);
@@ -105,7 +106,7 @@ test "a streaming push settles its report at OPEN and closes the session on eof"
     var body_buf: [128]u8 = undefined;
     const head = try testPushFrame(&frame_buf, &body_buf, &[_]u64{7}, "head", .{ .report = true });
 
-    const backend_stream: u64 = 0xD;
+    const backend_stream: StreamHandle = 0xD;
     egress.handlePush(&worker, transport, test_realm, testStreamEvent(backend_stream, head));
 
     // 目标 7 没有任何连接，所以回报就在 OPEN 这一刻写回后端流。
@@ -215,7 +216,7 @@ test "a kick reports every target it could not reach" {
     var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
-    // 两个 token：一个指向别的节点（跨节点通路尚未建），一个槽位号根本不存在。
+    // 两个 token：控制消息不跨节点，另一个本地槽位号根本不存在。
     const elsewhere = connection.ConnToken{ .node_id = 99, .worker_id = 0, .slot = 0, .generation = 1 };
     const stale = connection.ConnToken{ .node_id = 1, .worker_id = 0, .slot = 4096, .generation = 1 };
 
@@ -229,11 +230,11 @@ test "a kick reports every target it could not reach" {
         .{ .eof = true, .report = true },
     );
 
-    const backend_stream: u64 = 0x21;
+    const backend_stream: StreamHandle = 0x21;
     egress.handlePush(&worker, transport, test_realm, testPushEvent(backend_stream, kick));
 
     try std.testing.expectEqual(@as(usize, 1), recorder.appended);
-    try std.testing.expectEqual(@as(?u64, backend_stream), recorder.last_handle);
+    try std.testing.expectEqual(@as(?StreamHandle, backend_stream), recorder.last_handle);
 
     const report = try codec.parseExactFrame(recorder.lastWrite());
     const missed = try protocol.body.TokenList.decode(report.body);
@@ -323,7 +324,7 @@ test "a kick from another realm is refused and leaves the target admitted" {
     // 关键断言：目标仍然被准入、仍然可被本 realm 寻址。
     try std.testing.expect(ctx.authenticated);
     try std.testing.expectEqual(@as(u64, 42), ctx.dest_id);
-    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.destCount(victim_realm, 42));
+    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.destConnections(victim_realm, 42).count());
 }
 
 // 后端在下行寻址 .service 没有意义，必须被拒而不是当成推送。
@@ -361,24 +362,387 @@ test "a handed-off kick with tokens on several workers stays local" {
 
     const here = connection.ConnToken{ .node_id = 1, .worker_id = 0, .slot = 42, .generation = 1 };
     const other = connection.ConnToken{ .node_id = 1, .worker_id = 1, .slot = 43, .generation = 1 };
+    const remote = connection.ConnToken{ .node_id = 2, .worker_id = 1, .slot = 43, .generation = 1 };
     var frame_buf: [128]u8 = undefined;
     var body_buf: [64]u8 = undefined;
-    const kick = try testControlFrame(&frame_buf, &body_buf, .kick_off, &.{ here.encode(), other.encode() }, .{ .eof = true, .report = true });
+    const kick = try testControlFrame(&frame_buf, &body_buf, .kick_off, &.{ remote.encode(), other.encode(), here.encode() }, .{ .eof = true, .report = true });
 
     // Only the originating backend may perform the cross-worker fanout.
     var recorder = StreamRecorder{};
     const transport = recorder.transport();
     egress.handlePush(&plane, transport, test_realm, testPushEvent(0x25, kick));
     const forwarded = coordinator.messageRouter().pop(1) orelse return error.ExpectedHandoff;
-    try std.testing.expectEqualSlices(u8, kick, forwarded.bytes());
+    try std.testing.expectEqualSlices(u8, kick, forwarded.payload);
     try std.testing.expect(coordinator.messageRouter().pop(1) == null);
     const report = try codec.parseExactFrame(recorder.lastWrite());
     const missed = try protocol.body.TokenList.decode(report.body);
-    try std.testing.expectEqual(@as(u16, 1), missed.count);
-    try std.testing.expectEqual(here.encode(), missed.get(0));
+    try std.testing.expectEqual(@as(u16, 2), missed.count);
+    try std.testing.expectEqual(remote.encode(), missed.get(0));
+    try std.testing.expectEqual(here.encode(), missed.get(1));
 
     // Every recipient sees the entire token list, including non-local tokens.
     egress.deliverHandoff(&plane, test_realm, 0, kick);
     try std.testing.expect(coordinator.messageRouter().pop(1) == null);
     try std.testing.expect(coordinator.messageRouter().pop(0) == null);
+
+    const len = try protocol.body.GroupBinding.encode(&body_buf, 42, &.{ remote.encode(), other.encode(), other.encode() });
+    var encoder = codec.FrameEncoder.init(&frame_buf);
+    for ([_]protocol.frame.ControlType{ .join_group, .leave_group }, 0..) |ctrl, i| {
+        const cmd = try encoder.encodeControlFrame(ctrl, body_buf[0..len]);
+        egress.handlePush(&plane, transport, test_realm, testPushEvent(0x29 + i * 4, cmd));
+        const message = coordinator.messageRouter().pop(1) orelse return error.ExpectedHandoff;
+        try std.testing.expectEqualSlices(u8, cmd, message.payload);
+        egress.deliverHandoff(&plane, test_realm, 0, message.payload);
+        try std.testing.expect(coordinator.messageRouter().pop(1) == null);
+    }
+}
+
+test "identical push handles on different transports reassemble and abort independently" {
+    const t = std.testing;
+    var coordinator = try testCoordinator(t.allocator);
+    defer coordinator.deinit();
+    try coordinator.start();
+    defer coordinator.stop();
+
+    var first = StreamRecorder{};
+    var second = StreamRecorder{};
+    var worker = try testWorker(t.allocator, &coordinator, first.transport());
+    defer worker.deinit();
+
+    var frame_buf: [128]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+    const head = try testPushFrame(&frame_buf, &body_buf, &.{7}, "head", .{ .report = true });
+    const stream = 5;
+    egress.handlePush(&worker, first.transport(), test_realm, testStreamEvent(stream, head[0..1]));
+    egress.handlePush(&worker, second.transport(), test_realm, testStreamEvent(stream, head[0..5]));
+    try t.expectEqual(2, worker.egress.pushes.count());
+
+    egress.handlePush(&worker, first.transport(), test_realm, testStreamEvent(stream, head[1..]));
+    try t.expectEqual(1, first.appended);
+    try t.expectEqual(0, second.appended);
+    try t.expectEqual(1, worker.egress.sessions.liveCount());
+
+    // A framing failure must terminate this session without waiting for the idle timer.
+    const invalid = [_]u8{ 0xff, 0, 0, 0 };
+    egress.handlePush(&worker, first.transport(), test_realm, testStreamEvent(stream, &invalid));
+    try t.expectEqual(0, worker.egress.sessions.liveCount());
+    try t.expectEqual(1, worker.egress.pushes.count());
+
+    egress.handlePush(&worker, second.transport(), test_realm, testStreamEvent(stream, head[5..]));
+    try t.expectEqual(1, second.appended);
+    try t.expectEqual(1, worker.egress.sessions.liveCount());
+    try t.expectEqual(0, worker.egress.pushes.count());
+    egress.handlePush(&worker, second.transport(), test_realm, testPushEvent(stream, &.{}));
+    try t.expectEqual(0, worker.egress.sessions.liveCount());
+}
+
+test "connection failure releases its partial pushes and aborts only its streaming sessions" {
+    const t = std.testing;
+    var f = @import("exchange.zig").Fixture{};
+    try f.init();
+    defer f.deinit();
+    const worker = &f.worker;
+    const transport = f.server.transport();
+    var other = StreamRecorder{};
+    const sibling = other.transport();
+    worker.conn_manager.bindDest(f.session, 7);
+
+    var buf: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const open = try testPushFrame(&buf, &body, &.{7}, "head", .{});
+    const generation: StreamHandle = 1 << 64;
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(generation + 1, open));
+    const client_stream = f.client.stream;
+    try f.client.expect(.write, client_stream, open, false);
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, open));
+    const live_stream = f.client.stream;
+    try f.client.expect(.write, live_stream, open, false);
+    var data_buf: [64]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&data_buf);
+    const tail = try encoder.encodeData(.last(), "tail");
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(generation + 1, tail[0..2]));
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(generation + 5, open[0..3]));
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, tail[0..2]));
+    egress.handlePush(worker, sibling, test_realm, testStreamEvent(generation + 5, open[0..3]));
+    try t.expectEqual(4, worker.egress.pushes.count());
+    try t.expectEqual(2, worker.egress.sessions.liveCount());
+
+    try f.failBackend(.{ .mask = @as(StreamHandle, 0xffff_ffff) << 64, .value = generation });
+    try t.expectEqual(2, worker.egress.pushes.count());
+    try t.expectEqual(1, worker.egress.sessions.liveCount());
+    try f.client.expect(.reset, client_stream, "", false);
+    try t.expect(worker.egress.pushes.get(.{ .transport = sibling.id(), .stream = generation + 5 }) != null);
+    egress.handlePush(worker, transport, test_realm, testPushEvent(1, tail[2..]));
+    try f.client.expect(.write, live_stream, tail, true);
+    try t.expectEqual(0, worker.egress.sessions.liveCount());
+    try t.expectEqual(1, worker.egress.pushes.count());
+}
+
+test "a full push buffer table rejects only new fragments, not complete frames or continuations" {
+    const t = std.testing;
+    var coordinator = try testCoordinator(t.allocator);
+    defer coordinator.deinit();
+    try coordinator.start();
+    defer coordinator.stop();
+
+    var recorder = StreamRecorder{};
+    const transport = recorder.transport();
+    var worker = try testWorker(t.allocator, &coordinator, transport);
+    defer worker.deinit();
+
+    var frame_buf: [128]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+    const push = try testPushFrame(&frame_buf, &body_buf, &.{7}, "msg", .{ .report = true, .eof = true });
+    const limit = @import("../frame_buffers.zig").PushBuffers.max_partial_frames;
+    for (0..limit) |i| {
+        egress.handlePush(&worker, transport, test_realm, testStreamEvent(i * 4 + 1, push[0..3]));
+    }
+    egress.handlePush(&worker, transport, test_realm, testPushEvent(limit * 4 + 1, push));
+    try t.expectEqual(limit, worker.egress.pushes.count());
+    try t.expectEqual(1, recorder.appended);
+    egress.handlePush(&worker, transport, test_realm, testStreamEvent(limit * 4 + 9, push[0..3]));
+    try t.expectEqual(limit, worker.egress.pushes.count());
+    egress.handlePush(&worker, transport, test_realm, testPushEvent(1, push[3..]));
+    try t.expectEqual(limit - 1, worker.egress.pushes.count());
+    try t.expectEqual(2, recorder.appended);
+    egress.handlePush(&worker, transport, test_realm, testStreamEvent(limit * 4 + 5, push[0..3]));
+    try t.expectEqual(limit, worker.egress.pushes.count());
+}
+
+test "a worker missing a DATA frame receives cancellation instead of the final chunk" {
+    const t = std.testing;
+    var coordinator = try fixture.testCoordinatorWithWorkers(t.allocator, 3);
+    defer coordinator.deinit();
+    try coordinator.start();
+    defer coordinator.stop();
+    var recorder = StreamRecorder{};
+    const transport = recorder.transport();
+    var worker = try testWorker(t.allocator, &coordinator, transport);
+    defer worker.deinit();
+    const router = coordinator.messageRouter();
+
+    var bytes: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const head = try testPushFrame(&bytes, &body, &.{7}, "head", .{});
+    egress.handlePush(&worker, transport, test_realm, testStreamEvent(1, head));
+    const id = (router.pop(1) orelse return error.MissingHandoff).session;
+    try t.expect(id != 0);
+    try t.expectEqual(id, router.pop(2).?.session);
+
+    for (0..coordinator.config.message_queue_capacity) |_| {
+        try router.send(1, .{ .payload = "busy", .realm = test_realm });
+    }
+    var encoder = codec.FrameEncoder.init(&bytes);
+    const middle = try encoder.encodeData(.{}, "middle");
+    egress.handlePush(&worker, transport, test_realm, testStreamEvent(1, middle));
+    try t.expectEqualSlices(u8, middle, router.pop(2).?.payload);
+    while (router.pop(1)) |msg| try t.expectEqualStrings("busy", msg.payload);
+
+    const tail = try encoder.encodeData(.{ .eof = true }, "end");
+    egress.handlePush(&worker, transport, test_realm, testPushEvent(1, tail));
+    try t.expectEqualSlices(u8, tail, router.pop(2).?.payload);
+    const cancel = router.pop(1) orelse return error.MissingAbort;
+    try t.expectEqual(id, cancel.session);
+    try t.expectEqual(0, cancel.payload.len);
+    try t.expect(router.pop(1) == null);
+    try t.expectEqual(0, worker.egress.sessions.liveCount());
+}
+
+test "a missed local push chunk resets only the failed recipient and excludes it from EOF" {
+    const exchange = @import("exchange.zig");
+    var f = exchange.Fixture{};
+    try f.init();
+    defer f.deinit();
+    var failed = exchange.Trace{};
+    const other = try f.handler.accept(failed.session(), null);
+    f.worker.conn_manager.bindDest(f.session, 7);
+    f.worker.conn_manager.bindDest(other, 7);
+    const transport = f.server.transport();
+
+    var bytes: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const head = try testPushFrame(&bytes, &body, &.{7}, "head", .{});
+    egress.handlePush(&f.worker, transport, test_realm, testStreamEvent(1, head));
+    try f.client.expect(.write, 1, head, false);
+    try failed.expect(.write, 1, head, false);
+
+    var encoder = codec.FrameEncoder.init(&bytes);
+    const middle = try encoder.encodeData(.{}, "middle");
+    failed.fail_next_write = true;
+    {
+        foundation.err.setHandler(struct {
+            fn capture(ctx: foundation.err.ErrorContext) void {
+                std.debug.assert(ctx.raw_error == error.StreamWriteFailed);
+            }
+        }.capture);
+        defer foundation.err.setHandler(null);
+        egress.handlePush(&f.worker, transport, test_realm, testStreamEvent(1, middle));
+    }
+    try f.client.expect(.write, 1, middle, false);
+    try failed.expect(.reset, 1, "", false);
+
+    const tail = try encoder.encodeData(.{ .eof = true }, "end");
+    egress.handlePush(&f.worker, transport, test_realm, testPushEvent(1, tail));
+    try f.client.expect(.write, 1, tail, true);
+    try failed.quiet();
+}
+
+test "STOP detaches only the matching recipient of a streaming push" {
+    const exchange = @import("exchange.zig");
+    var f = exchange.Fixture{};
+    try f.init();
+    defer f.deinit();
+    var sibling = exchange.Trace{};
+    const other = try f.handler.accept(sibling.session(), null);
+    f.worker.conn_manager.bindDest(f.session, 7);
+    f.worker.conn_manager.bindDest(other, 7);
+    const transport = f.server.transport();
+
+    var bytes: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const head = try testPushFrame(&bytes, &body, &.{7}, "head", .{});
+    egress.handlePush(&f.worker, transport, test_realm, testStreamEvent(1, head));
+    try f.client.expect(.write, 1, head, false);
+    try sibling.expect(.write, 1, head, false);
+    f.handler.control(f.session, 1, .stop);
+    try f.client.expect(.reset, 1, "", false);
+    f.handler.control(f.session, 1, .stop);
+
+    var encoder = codec.FrameEncoder.init(&bytes);
+    const tail = try encoder.encodeData(.last(), "end");
+    egress.handlePush(&f.worker, transport, test_realm, testPushEvent(1, tail));
+    try sibling.expect(.write, 1, tail, true);
+    f.handler.control(other, 1, .stop);
+    try sibling.quiet();
+    try f.client.quiet();
+    try std.testing.expectEqual(0, f.worker.egress.sessions.liveCount());
+}
+
+test "backend EOF suppresses a second OPEN in the same batch and until FIN" {
+    const t = std.testing;
+    var f = @import("exchange.zig").Fixture{};
+    try f.init();
+    defer f.deinit();
+    const worker = &f.worker;
+    const transport = f.server.transport();
+    worker.conn_manager.bindDest(f.session, 7);
+    var buf: [256]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const push = try testPushFrame(buf[0..128], &body, &.{7}, "once", .last());
+    @memcpy(buf[push.len..][0..push.len], push);
+    // The first OPEN straddles callbacks and the second is already complete.
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, push[0..2]));
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, buf[2 .. 2 * push.len]));
+    try f.client.expect(.write, 1, push, true);
+    try t.expectEqual(0, worker.egress.pushes.count());
+    try t.expectEqual(1, worker.egress.waiting_fin.count());
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, push));
+    egress.handlePush(worker, transport, test_realm, testPushEvent(1, push));
+    try f.client.quiet();
+    try t.expectEqual(0, worker.egress.waiting_fin.count());
+
+    // A streaming EOF has the same terminal semantics as a one-shot OPEN.
+    var head_buf: [128]u8 = undefined;
+    const head = try testPushFrame(&head_buf, &body, &.{7}, "head", .{});
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(5, head));
+    try f.client.expect(.write, 5, head, false);
+    var tail_buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&tail_buf);
+    const tail = try encoder.encodeData(.last(), "tail");
+    @memcpy(tail_buf[tail.len..][0..push.len], push);
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(5, tail_buf[0 .. tail.len + push.len]));
+    try f.client.expect(.write, 5, tail, true);
+    egress.handlePush(worker, transport, test_realm, testPushEvent(5, push));
+    try f.client.quiet();
+    try f.server.sent.quiet();
+    try t.expectEqual(0, worker.egress.sessions.liveCount());
+    try t.expectEqual(0, worker.egress.waiting_fin.count());
+}
+
+test "idle backend pushes expire partial OPENs, partial DATA and missing FINs independently" {
+    const t = std.testing;
+    const Clock = struct {
+        threadlocal var now: u64 = 0;
+        fn read() u64 {
+            return now;
+        }
+    };
+    var f = @import("exchange.zig").Fixture{};
+    try f.init();
+    defer f.deinit();
+    const worker = &f.worker;
+    worker.nowUs = Clock.read;
+    const transport = f.server.transport();
+    worker.conn_manager.bindDest(f.session, 7);
+    var buf: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const head = try testPushFrame(&buf, &body, &.{7}, "head", .{});
+    Clock.now = 1;
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, head[0..2]));
+    Clock.now = 2;
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(5, head));
+    try f.client.expect(.write, 1, head, false);
+    var tail_buf: [64]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&tail_buf);
+    const tail = try encoder.encodeData(.last(), "tail");
+    Clock.now = 3;
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(5, tail[0..1]));
+    const done = try testPushFrame(&buf, &body, &.{7}, "done", .last());
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(9, done));
+    try f.client.expect(.write, 5, done, true);
+    try t.expectEqual(2, worker.egress.pushes.count());
+    try t.expectEqual(1, worker.egress.waiting_fin.count());
+
+    const idle = push_session.idle_timeout_us;
+    egress.purgeExpiredSessions(worker, idle);
+    try f.server.sent.quiet();
+    egress.purgeExpiredSessions(worker, idle + 1);
+    try f.server.sent.expect(.invalidate, 1, "", false);
+    try t.expectEqual(1, worker.egress.pushes.count());
+    try f.client.quiet();
+    egress.purgeExpiredSessions(worker, idle + 2);
+    try f.client.expect(.reset, 1, "", false);
+    try f.server.sent.expect(.invalidate, 5, "", false);
+    try t.expectEqual(0, worker.egress.pushes.count());
+    try t.expectEqual(0, worker.egress.sessions.liveCount());
+    egress.purgeExpiredSessions(worker, idle + 3);
+    try f.server.sent.expect(.invalidate, 9, "", false);
+    try t.expectEqual(0, worker.egress.waiting_fin.count());
+    try f.client.quiet();
+}
+
+test "waiting for backend FIN is bounded separately and scoped by connection" {
+    const t = std.testing;
+    var f = @import("exchange.zig").Fixture{};
+    try f.init();
+    defer f.deinit();
+    const worker = &f.worker;
+    const transport = f.server.transport();
+    worker.conn_manager.bindDest(f.session, 7);
+    const generation: StreamHandle = 1 << 64;
+    const limit = @import("../push_state.zig").Egress.max_waiting_fin;
+    var buf: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const push = try testPushFrame(&buf, &body, &.{7}, "once", .last());
+    for (0..limit) |i| {
+        const id = generation + 4 * i + 1;
+        egress.handlePush(worker, transport, test_realm, testStreamEvent(id, push));
+        try f.client.expect(.write, 4 * i + 1, push, true);
+    }
+    try t.expectEqual(limit, worker.egress.waiting_fin.count());
+    try t.expectEqual(0, worker.egress.pushes.count());
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(1, push));
+    try f.server.sent.expect(.invalidate, 1, "", false);
+    try f.client.quiet();
+    egress.handlePush(worker, transport, test_realm, testPushEvent(5, push));
+    try f.client.expect(.write, 4 * limit + 1, push, true);
+
+    egress.abortBackendPush(worker, .{ .transport = transport.id(), .stream = generation + 1 });
+    try t.expectEqual(limit - 1, worker.egress.waiting_fin.count());
+    egress.handlePush(worker, transport, test_realm, testStreamEvent(9, push));
+    try f.client.expect(.write, 4 * limit + 5, push, true);
+    try f.failBackend(.{ .mask = @as(StreamHandle, 0xffff_ffff) << 64, .value = generation });
+    try t.expectEqual(1, worker.egress.waiting_fin.count());
+    egress.handlePush(worker, transport, test_realm, testPushEvent(9, &.{}));
+    try t.expectEqual(0, worker.egress.waiting_fin.count());
 }

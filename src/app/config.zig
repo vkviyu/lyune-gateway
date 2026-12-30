@@ -10,18 +10,20 @@ const backend = @import("../backend/mod.zig");
 const control = @import("../control/mod.zig");
 const foundation = @import("../foundation/mod.zig");
 const quic = @import("../quic/mod.zig");
+const WssConfig = @import("../wss/mod.zig").listener.Config;
+const parseCongestionControl = foundation.config.transport.parseCongestionControl;
 
 /// 组件化的运行期配置：每个子字段直接喂给对应组件的 init。
 pub const RuntimeConfig = struct {
     threads: u16,
-    server_quic: quic.config.QUICConfig,
+    server_quic: quic.Config,
     wss: ?WssConfig,
     /// 集群监听器的 QUIC 配置；null 表示不启用节点间应用层投递链路。
     ///
     /// 与 `server_quic` 分成两份而不是共用一份改端口：它必须开
     /// `require_client_auth`，而面向客户端的那份**绝不能**开——共用一个结构体就意味着
     /// 一个字段控制两个端口的语义，改错一次就是要求所有客户端带证书。
-    peer_quic: ?quic.config.QUICConfig,
+    peer_quic: ?quic.Config,
     /// 后端路由目录：注册表按此建立 ScopedRoute → Transport 实例的一一映射。
     ///
     /// 槽位按 `route_capacity` 一次分配好，启动期只填已声明的路由，剩下的空位
@@ -43,21 +45,6 @@ pub const RuntimeConfig = struct {
     }
 };
 
-pub const WssConfig = struct {
-    bind_address: [4]u8,
-    bind_port: u16,
-    /// 与 Raw QUIC 监听器复用同一张服务端证书，只借用 RuntimeConfig 的副本。
-    cert_file: [:0]const u8,
-    key_file: [:0]const u8,
-    allowed_origins: []const []const u8,
-    allow_missing_origin: bool,
-    max_connections_per_worker: usize,
-    max_queued_bytes: usize,
-    max_queued_records: usize,
-    tls_bio_capacity: usize,
-    handshake_timeout_ms: u64,
-};
-
 const GatewayConfig = foundation.config.GatewayConfig;
 
 fn certPath(allocator: std.mem.Allocator, config_path: []const u8, path: []const u8) ![:0]const u8 {
@@ -69,25 +56,36 @@ fn optionalPath(allocator: std.mem.Allocator, config_path: []const u8, path: ?[]
     return if (path) |p| try certPath(allocator, config_path, p) else null;
 }
 
+const max_direct_connections = (backend.pool.Config{}).max_conns;
+
 fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const u8, raw: GatewayConfig.Backend) !backend.BackendConfig {
     const root = try optionalPath(allocator, path, raw.tls.root_certificate_file);
     const cert = try optionalPath(allocator, path, raw.tls.client_certificate_file);
     const key = try optionalPath(allocator, path, raw.tls.client_private_key_file);
     return switch (raw.transport) {
         .quic => blk: {
-            const endpoints = try allocator.alloc(backend.direct.Endpoint, raw.endpoints.len);
-            for (raw.endpoints, endpoints) |ep, *out| {
-                out.* = .{ .host = try allocator.dupeSentinel(u8, ep.host, 0), .port = ep.port };
+            // 同一路由只为每个 host:port 建一条连接。保留首次出现的轮询顺序。
+            const endpoints = try allocator.alloc(backend.direct.Endpoint, @min(raw.endpoints.len, max_direct_connections));
+            var count: usize = 0;
+            unique: for (raw.endpoints) |ep| {
+                for (endpoints[0..count]) |existing| {
+                    if (existing.matches(ep.host, ep.port)) continue :unique;
+                }
+                if (count == endpoints.len) return error.TooManyBackendConnections;
+                endpoints[count] = .{ .host = try allocator.dupeSentinel(u8, ep.host, 0), .port = ep.port };
+                count += 1;
             }
             break :blk .{ .quic = .{
-                .endpoints = endpoints,
-                .verify_cert = raw.tls.verify_certificate,
-                .root_cert_file = root,
-                .cert_file = cert,
-                .key_file = key,
-                .idle_timeout_ms = raw.idle_timeout_ms,
-                .alpn = try allocator.dupeSentinel(u8, raw.quicAlpn(), 0),
-                .congestion_algorithm = mapCongestionControl(raw.quicCongestionControl()),
+                .endpoints = endpoints[0..count],
+                .client = .{
+                    .verify_cert = raw.tls.verify_certificate,
+                    .root_cert_file = root,
+                    .cert_file = cert,
+                    .key_file = key,
+                    .idle_timeout_ms = raw.idle_timeout_ms,
+                    .alpn = try allocator.dupeSentinel(u8, raw.quicAlpn(), 0),
+                    .congestion_algorithm = try parseCongestionControl(raw.quicCongestionControl()),
+                },
             } };
         },
         .nats => blk: {
@@ -130,7 +128,6 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
     var profiles: std.StringHashMapUnmanaged(backend.BackendConfig) = .empty;
     defer profiles.deinit(arena);
     for (config.realms) |realm| {
-        const policy = try realm.policy();
         for (realm.routes) |route| {
             const scope = backend.ScopedRoute.init(realm.id, route.group, route.route_key);
             if (routes.find(scope) != null) continue;
@@ -143,12 +140,22 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
             routes.slots[count] = .{ .route = scope, .config = profile.value_ptr.* };
             count += 1;
         }
+        if (realm.default) continue;
+        const policy = try realm.policy();
         for (realm.server_names) |name| {
             if (realms.match(name) != null) continue;
             if (names == realms.slots.len) return error.TableFull;
             realms.slots[names] = .{ .sni = try arena.dupe(u8, name), .realm = realm.id, .policy = policy };
             names += 1;
         }
+    }
+    // 每个 Worker 都可能安装全部路由。同名配置在不同路由上仍独占连接。
+    var remaining = max_direct_connections;
+    for (routes.slots[0..count]) |entry| {
+        if (entry.config != .quic) continue;
+        const needed = entry.config.quic.endpoints.len;
+        if (needed > remaining) return error.TooManyBackendConnections;
+        remaining -= needed;
     }
     routes.len.store(count, .release);
     realms.len.store(names, .release);
@@ -164,12 +171,12 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
     const cert_file = try certPath(allocator, path, config.listeners.tls.certificate_file);
     const key_file = try certPath(allocator, path, config.listeners.tls.private_key_file);
     const server_alpn = try allocator.dupeSentinel(u8, listener.alpn, 0);
+    const congestion = try parseCongestionControl(listener.congestion_control);
     const first = config.realms[0];
-    var realms = foundation.realm.Table{
-        .slots = try allocator.alloc(foundation.realm.Table.Entry, config.runtime.realm_capacity),
-        .fallback = if (first.default) first.id else null,
-        .default_policy = if (first.default) try first.policy() else .{},
-    };
+    var realms: foundation.realm.Table = if (first.default)
+        .{ .default_policy = try first.policy() }
+    else
+        .{ .slots = try allocator.alloc(foundation.realm.Table.Entry, config.runtime.realm_capacity) };
     var routes = backend.RouteCatalog{ .slots = try allocator.alloc(backend.RouteEntry, config.runtime.route_capacity) };
     _ = try appendRouting(allocator, config, path, &realms, &routes);
     const cluster_seeds = try allocator.alloc(control.membership.runner.Seed, config.cluster.seeds.len);
@@ -182,13 +189,6 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
     const advertise_address = std.Io.net.IpAddress.parseIp4(config.cluster.advertise_host, config.cluster.advertise_port) catch return error.InvalidAdvertiseAddress;
     const forward_address = std.Io.net.IpAddress.parseIp4(config.cluster.advertise_host, config.cluster.forward_port) catch return error.InvalidForwardAddress;
 
-    // 集群监听器：证书三件套齐备才建。ALPN 复用客户端那份（同一套帧协议），
-    // 但 `require_client_auth` 与 `verify_cert` 两个方向都必须开——这正是
-    // "在这个端口握手成功 = 对端是网关节点"这条等价关系的全部依据（§8.5）。
-    const peer_cert = if (config.cluster.clusterLinkEnabled()) try certPath(allocator, path, config.cluster.peer_cert_file) else null;
-    const peer_key = if (config.cluster.clusterLinkEnabled()) try certPath(allocator, path, config.cluster.peer_key_file) else null;
-    const peer_ca = if (config.cluster.clusterLinkEnabled()) try certPath(allocator, path, config.cluster.peer_ca_file) else null;
-
     return .{
         .threads = config.runtime.workers,
         .wss = if (config.listeners.wss) |wss| .{
@@ -198,46 +198,36 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
             .key_file = key_file,
             .allowed_origins = wss.allowed_origins,
             .allow_missing_origin = wss.allow_missing_origin,
-            .max_connections_per_worker = wss.max_connections_per_worker,
+            .max_connections = wss.max_connections_per_worker,
             .max_queued_bytes = wss.max_queued_bytes,
             .max_queued_records = wss.max_queued_records,
             .tls_bio_capacity = wss.tls_bio_capacity,
             .handshake_timeout_ms = wss.handshake_timeout_ms,
         } else null,
         .server_quic = .{
-            .base = .{
-                .max_connections = listener.max_connections,
-                .idle_timeout_ms = listener.idle_timeout_ms,
-                .max_datagram_frame_size = listener.max_datagram_frame_size,
-                .alpn = server_alpn,
-                .congestion_algorithm = mapCongestionControl(listener.congestion_control),
-            },
-            .cert_file = cert_file,
-            .key_file = key_file,
             .bind_address = bind_address.ip4.bytes,
             .bind_port = listener.port,
+            .cert_file = cert_file,
+            .key_file = key_file,
+            .max_connections = listener.max_connections,
+            .idle_timeout_ms = listener.idle_timeout_ms,
+            .max_datagram_frame_size = listener.max_datagram_frame_size,
+            .alpn = server_alpn,
+            .congestion_algorithm = congestion,
         },
+        // Peer 端口有独立的证书、私有 CA 和绑定地址，只接受双向认证的可靠流。
         .peer_quic = if (config.cluster.clusterLinkEnabled()) .{
-            .base = .{
-                .max_connections = listener.max_connections,
-                .idle_timeout_ms = listener.idle_timeout_ms,
-                // 集群链路刻意**不开**不可靠通路：跨节点那一跳走可靠 `.multicast` 帧，
-                // 由收方节点在本地再落成 datagram（理由见 egress 的 fanOutUnreliable）。
-                // 留着它只会多一条谁都不该走、也没人测过的路径。
-                .max_datagram_frame_size = 0,
-                // ALPN 借用客户端那份：节点间说的是同一套帧协议，不需要第二个标识。
-                .alpn = server_alpn,
-                .congestion_algorithm = mapCongestionControl(listener.congestion_control),
-                .root_cert_file = peer_ca,
-                .verify_cert = true,
-            },
-            .cert_file = peer_cert,
-            .key_file = peer_key,
-            // 集群链路只在通告地址那张网卡上服务，不跟着客户端端口绑 0.0.0.0：
-            // 它不该对公网可见。
             .bind_address = advertise_address.ip4.bytes,
             .bind_port = config.cluster.peer_port,
+            .cert_file = try certPath(allocator, path, config.cluster.peer_cert_file),
+            .key_file = try certPath(allocator, path, config.cluster.peer_key_file),
+            .root_cert_file = try certPath(allocator, path, config.cluster.peer_ca_file),
+            .verify_cert = true,
             .require_client_auth = true,
+            .max_connections = listener.max_connections,
+            .idle_timeout_ms = listener.idle_timeout_ms,
+            .alpn = server_alpn,
+            .congestion_algorithm = congestion,
         } else null,
         .arena = arena,
         .source = config,
@@ -265,13 +255,95 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
     };
 }
 
-fn mapCongestionControl(value: []const u8) quic.config.Config.CongestionAlgorithm {
-    return switch (foundation.config.parseCongestionControl(value) catch unreachable) {
-        .bbr => .bbr,
-        .cubic => .cubic,
-        .reno => .reno,
-        .fast => .fast,
+test "a Direct profile compiles the full client settings separately from its endpoints" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const profile = try compileBackend(arena.allocator(), "/etc/lyune/main.json", "accounts", .{
+        .transport = .quic,
+        .endpoints = &.{.{ .host = "localhost", .port = 9443 }},
+        .tls = .{ .root_certificate_file = "ca.pem", .client_certificate_file = "gw.pem", .client_private_key_file = "/keys/gw.key" },
+        .alpn = "custom",
+        .idle_timeout_ms = 45000,
+        .congestion_control = "newreno",
+    });
+    const client = profile.quic.client;
+    try t.expectEqualStrings("localhost", profile.quic.endpoints[0].host);
+    try t.expectEqual(@as(u16, 9443), profile.quic.endpoints[0].port);
+    try t.expectEqualStrings("/etc/lyune/ca.pem", client.root_cert_file.?);
+    try t.expectEqualStrings("/etc/lyune/gw.pem", client.cert_file.?);
+    try t.expectEqualStrings("/keys/gw.key", client.key_file.?);
+    try t.expect(client.verify_cert and !client.require_client_auth);
+    try t.expectEqualStrings("custom", client.alpn);
+    try t.expectEqual(@as(u64, 45000), client.idle_timeout_ms);
+    try t.expectEqual(.reno, client.congestion_algorithm);
+}
+
+test "startup and reload count distinct Direct endpoints per route before publication" {
+    const t = std.testing;
+    const half = max_direct_connections / 2;
+    var endpoints: [half + 1]foundation.config.transport.Endpoint = undefined;
+    for (endpoints[0..half], 0..) |*ep, i| ep.* = .{ .host = "one", .port = @intCast(i + 1) };
+    endpoints[1] = .{ .host = "other", .port = 1 };
+    endpoints[half] = endpoints[0];
+
+    var config = GatewayConfig{
+        .listeners = .{ .quic = .{}, .tls = .{ .certificate_file = "c", .private_key_file = "k" } },
+        .backends = .{ .map = .empty },
+        .realms = &.{.{
+            .id = 1,
+            .auth = .disabled,
+            .server_names = &.{"one"},
+            .routes = &.{
+                .{ .group = 1, .route_key = 0, .backend = "svc" },
+                .{ .group = 1, .route_key = 1, .backend = "svc" },
+                .{ .group = 1, .route_key = 2, .backend = "relay" },
+            },
+        }},
     };
+    defer config.backends.map.deinit(t.allocator);
+    try config.backends.map.put(t.allocator, "svc", .{
+        .transport = .quic,
+        .endpoints = &endpoints,
+        .tls = .{ .verify_certificate = false },
+    });
+    try config.backends.map.put(t.allocator, "extra", .{
+        .transport = .quic,
+        .endpoints = endpoints[0..1],
+        .tls = .{ .verify_certificate = false },
+    });
+    try config.backends.map.put(t.allocator, "relay", .{
+        .transport = .nats,
+        .endpoints = &.{.{ .host = "localhost", .port = 4222 }},
+        .tls = .{ .enabled = false },
+        .nats = .{ .subject_prefix = "chat" },
+    });
+    try config.validate();
+    var runtime = try prepare(t.allocator, config, "gateway.json");
+    defer runtime.deinit();
+    const compiled = runtime.routes.entries()[0].config.quic.endpoints;
+    try t.expectEqual(half, compiled.len);
+    try t.expect(compiled[0].matches("one", 1));
+    try t.expect(compiled[1].matches("other", 1));
+    try t.expectEqual(compiled.ptr, runtime.routes.entries()[1].config.quic.endpoints.ptr);
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const no_change = try appendRouting(arena.allocator(), config, "gateway.json", &runtime.realms, &runtime.routes);
+    try t.expectEqual(0, no_change.routes_added);
+    var next = config;
+    next.realms = &.{ config.realms[0], .{
+        .id = 2,
+        .auth = .disabled,
+        .server_names = &.{"two"},
+        .routes = &.{.{ .group = 1, .route_key = 0, .backend = "extra" }},
+    } };
+    try next.validate();
+    try t.expectError(error.TooManyBackendConnections, prepare(t.allocator, next, "gateway.json"));
+    try t.expectError(error.TooManyBackendConnections, appendRouting(arena.allocator(), next, "gateway.json", &runtime.realms, &runtime.routes));
+    try t.expectEqual(3, runtime.routes.entries().len);
+    try t.expect(runtime.realms.match("two") == null);
+    try t.expectEqual(compiled.ptr, runtime.routes.entries()[0].config.quic.endpoints.ptr);
 }
 
 test "NATS backend compilation owns all URLs, subjects and credential paths" {

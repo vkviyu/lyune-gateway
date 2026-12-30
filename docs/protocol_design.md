@@ -89,10 +89,7 @@ Raw QUIC 路径在接收缓冲上就地解析，解出的帧是借用而非拷�
 - **一条客户端传输连接对应一条 `TransportSession`**。Raw binding 在 QUIC 连接上复用
   真实 stream；WSS binding 在一条 TLS/TCP/WebSocket 连接上复用 logical stream。
 - 可靠应用协议只使用双向流，默认通告的单向流额度为 0。
-- 单帧上限 **64 KB**（`body_len` 为 u16）。超过的内容由发送方切成多帧。
-
-64 KB 这个数字是有意选的：它让重组缓冲可以做成定容池（16 MB 的旧上限无法预留），
-是走向"启动期一次分配、运行期零分配"的前置条件。
+- 单帧 body 最多 **65,535 字节**（`body_len` 为 u16）。加上帧头后，OPEN 最多 65,543 字节，DATA 最多 65,539 字节。发送方负责分帧，接收方可按此上限预留重组缓冲。
 
 ---
 
@@ -237,15 +234,13 @@ dest_kind:
 `count (u16) + dest_id[count] (每个 8 字节)`。网关按 `dest_id` 投递：落在本节点的直接
 写回，落在其他节点的走跨节点投递（问题来源见 §8.4，解法分层见 §8.5）。
 
-支持批量是为了让后端的扇出成本保持 O(1)：一个 500 人群，后端发一帧带 500 个
-`dest_id`，而不是发 500 帧。单帧上限 64 KB 决定了每帧最多约 8000 个目标
-（`(65536 - 8 - 2 - 负载长度) / 8`），更大的群分多帧发。
+一次性推送可在同一个 OPEN 内指定多个目标。目标数上限为 `floor((65535 - 2 - 应用负载字节数) / 8)`，
+应用负载为空时最多 8,191 个。超出时按目标分批发送。流式推送的 OPEN 另限 8 个目标。
 
 **`.multicast`** —— 目标是一个或多个组播组，成员表在网关，扇出由网关完成。
 body 前缀**与 `.peer` 完全同形**：`count (u16) + group_id[count] (每个 8 字节)`。
 
-同形不是巧合而是有意收敛：两条路径的编解码、截断校验、投递回报因此完全一致，
-"一帧发给多个组"也免费得到支持。原设计写的"8 字节组标识"只是它 `count = 1` 的特例。
+两种目标列表共用编解码、截断校验和回报格式，受理范围见 §5.5。
 
 成员关系由**后端**通过下行控制交换 `join_group` / `leave_group` 维护（§7.2），
 网关自己没有任何判据——谁能进哪个协作文档、哪局游戏、哪个直播间是业务判断。
@@ -296,7 +291,7 @@ body 前缀**与 `.peer` 完全同形**：`count (u16) + group_id[count] (每个
 
 | 这一跳                   | 会话身份                                       |
 | ------------------------ | ---------------------------------------------- |
-| 后端 → 网关              | 后端那条 QUIC 流（`inflight.StreamKey`，已有） |
+| 后端 → 网关              | `inflight.StreamKey`（传输实例与流句柄） |
 | 网关 → 同机另一个 Worker | 交接信封的 `AppMessage.session`（不进帧）      |
 | 网关 → 另一个节点        | 对等链路上一条专属 QUIC 流                     |
 | 网关 → 客户端            | 该连接上一条专属推送流                         |
@@ -305,9 +300,7 @@ body 前缀**与 `.peer` 完全同形**：`count (u16) + group_id[count] (每个
 
 - **同机跨 Worker 用信封而不是帧**，与 `realm` 完全同一个理由（§12.3）：会话号是网关内部
   的记账，让目标 Worker 从帧里读它就等于把内部状态暴露成协议字段，而后端可以伪造它。
-- **跨节点用一条专属流**，因为对等链路本来就是 QUIC：一条流天然就是一个会话，接收节点
-  看到的形态与后端直连时完全一样（OPEN 然后 DATA），`openPeerNodeExchange` 不需要认识
-  "会话"这个概念。会话身份属于传输层信封，不应挤进已经定型的应用帧头。
+- **跨节点用一条专属流**。[接收端](../src/worker/ingress/dispatch.zig)直接扇出单帧投递。流式投递在 OPEN 时由 `openPeerSession` 将该连接的 QUIC 流号映射到本地会话号，后续 DATA 据此续写。线上无需增加会话字段。
 - **客户端侧一条专属推送流**，因为客户端要能重组：同一会话的分片必须按序到达同一条流，
   这和 `.service` 的响应形态一致，客户端不需要为推送再学一套规则。
 - **每 Worker 一张很小的会话表**（会话号 → 冻结下来的目标集合），而**不是**每连接一张。
@@ -327,6 +320,10 @@ body 前缀**与 `.peer` 完全同形**：`count (u16) + group_id[count] (每个
 静默超时、目标列表不合法——三种情形都作废下游的每一条流。同机其他 Worker 收不到
 RESET（它们持有自己的会话），所以给它们发一条**空载荷**的交接消息当作废信号；应用帧
 最短也有 4 字节帧头，所以 0 字节这个取值不会与真实帧混淆。
+
+**单个接收者中途失败只影响它自己的流。** 本地写失败会重置该流，失效的节点流不再续写。
+某个 Worker 漏掉 DATA 后，后续交接只给它发空载荷作废信号。若直到发送结束都没有
+成功交接，接收 Worker 会在会话静默满 60 秒后回收并重置未完成的推送。其他接收者继续收取后续帧。
 
 **目标数有两道上限。** 第一道是一帧 OPEN 里的目标数（`max_list_targets`，个位数）：
 列表是后端编的，它**能控制**，所以超限直接拒掉整个会话——截断成前 N 个会让后端以为全都
@@ -400,36 +397,22 @@ IM 要的消息必达必须靠**客户端 ACK + 后端重试**，那是业务层
 
 #### 投递回报
 
-后端可用回报判断哪些目标连一条路由都没有被受理。既然 `.peer` / `.multicast` 是后端
-在自己开的双向流上发出的，网关就在**同一条流上回写投递回报**：不可达的
-`dest_id` 列表（`count (u16) + dest_id[count]`）。
-
-回报是**按需**的，由 OPEN 的 `flags.report` 位请求。游戏状态广播这类不关心
-投递结果的场景不置位，省掉回程带宽。
-
-本 Worker 直接命中时，“不可达”的判据是该 `dest_id` 一条活连接都没有（见 §5.6）。
-一旦跨 Worker/节点，它就只能表达“有没有下游位置受理路由”，不能证明终端在线或写入
-成功。因此持久消息必须像当前 Reactor 一样**先落库再推送**，不能把这份回报当成唯一的
-离线存储触发器；多端实际送达与已读仍属于业务层游标。
+后端在 OPEN 上设置 `flags.report` 时，网关在同一交换的回程方向发送一帧带 EOF 的 DATA。
+body 是未受理的目标列表，格式为 `count (u16) + id[count]`。每项为 64 位的 `dest_id` 或 `group_id`。
+流式推送在 OPEN 时结算目标，后续 DATA 的写入结果不会改变这份回报。
 
 #### 跨位置之后回报的准确含义
 
-`dest_id → [connection]` 索引是每 Worker 一份的，所以目标可能根本不在收到推送的那个
-位置上。此时回报的含义收窄为**“本位置/下游队列是否受理”，而不是“是否已投递”**：
+`.peer` 按用户判断受理情况。以下任一条件成立，该用户就不会出现在未受理列表中。
 
-- 发起 Worker 的本地索引命中 → 已发生实际写入尝试；
-- 同机其他 Worker 的有界队列受理，或目标 home 节点链路受理 → 只表示路由已交接；
-- 所有本地写入与交接都失败 → 回报不可达。
+- 发起 Worker 成功向该用户的至少一条本地连接写入 OPEN。
+- 本节点其他 Worker 的交接队列成功接收消息。
+- 亲和模式下，该用户当前或迁移期旧 home 节点的链路受理消息。广播模式的远端广播结果无法归属到某个用户，不计入该用户的回报。
 
-为跨位置这一跳单独加 ack 并不能让端到端可靠——客户端那一跳照样会丢，只是把不可靠
-往后推一格。真正要"消息必达"仍然必须靠后端离线存储 + 客户端拉取。
+`.multicast` 只统计发起 Worker 的本地投递。未能向该组任何本地成员写入 OPEN 或投递数据报时，回报包含该组 ID。
+其他 Worker 和节点的受理结果不计入。即使本地存在成员，写入失败也可能产生同样的回报，因此不能据此判断组为空。
 
-**这条也是选路策略影响可观测性的地方**：亲和把跨节点候选缩成一个 home 节点，
-广播则交给全部节点；两者都没有终端 ack。节点内为了兼容 WSS/TCP 实际所有权也会检查
-全部 Worker，所以回报从来不能替代业务持久化、消息 id 与客户端游标补偿。
-
-`.multicast` 的回报天生只能表达"本位置一个成员都没有"——组成员分布在各位置，
-而这正是它省下 O(成员数) 的代价。
+受理只说明消息已写入传输层或交给下游队列。需要可靠送达的业务应先持久化消息，再发起推送，并通过消息 ID、客户端确认和游标补拉处理遗漏。
 
 ### 5.6 dest_id 的多重性
 
@@ -626,9 +609,9 @@ CID 不能事后重贴，token 可以。
 线格式是大端 u128（16 字节）：byte 0–7 `incarnation:u64`、8–9 `node_id:u16`、
 10 `worker_id:u8`、11–13 `slot:u24`、14–15 `generation:u16`。后端必须按不透明
 16 字节 BLOB 保存，不能转成 JSON number 或 64 位整数。
-`generation` 防止同一进程内槽位复用产生 ABA；随机 `incarnation` 防止 Gateway 重启后
-node/worker/slot/generation 从初值重新出现。两者缺一，迟到的 kick 或旧 presence 都可能
-误命中新进程中的另一条连接。
+本地 `SessionHandle.generation` 使用 64 位。令牌末尾保留低 16 位，高位与该 Worker 的随机基值异或后写入 `incarnation`。因此某个槽位复用 65,536 次后旧令牌仍然失效，其他槽位的现有令牌也保持有效。后端应比较整个令牌，不能借 `incarnation` 判断两个令牌是否属于同一进程。
+
+控制操作的范围是收到指令的网关节点。后端应把令牌与对应节点的回程一起保存，通过该回程下发操作。同节点的目标可以分布在多个 Worker，入口对每个目标 Worker 只交接一次。异节点令牌按未受理处理。`kick_off` 请求回报时会返回未受理的令牌，组成员变更在网关记录未命中数。跨 Worker 受理只代表成功入队。节点间 Peer 链路只传递 `response_mode=none` 的 `.peer` 和 `.multicast` 投递。
 
 两条必须一起成立的约束：
 
@@ -798,7 +781,7 @@ Raw QUIC 写入该连接的 stream 发送路径，WSS 写入该会话的有界 r
 `src/io/forward.zig` 之后必须更正：
 
 - 隧道搬运的是**原始 UDP 数据报（QUIC 密文）**，接收侧解出 payload 后直接喂给
-  picoquic（`Tunnel.runThread` → `LocalPacketRouter.forwardTunnel`）。它没有任何
+  picoquic（`Tunnel.runThread` → `LocalPacketRouter.send`）。它没有任何
   表达"请把这段应用数据投递给你节点上的 `dest_id` X"的能力。
 - 帧头里的 `kind` 只有 `1 = request` / `2 = response` 两个取值，是**方向**而不是
   消息类型。u8 有余量，新增取值在线格式上可行，HMAC、防重放、`node_id → address`
@@ -891,12 +874,10 @@ Worker 出去，"在哪里"这个问题压根不会被问出来。`.peer` 推送
 - 带解析后的位置 → 策略被烤进线格式，换策略要同时改两端，滚动升级期间还得两种格式
   并存。
 
-实现上更进一步：**转投的就是原帧本身**（`.peer` / `.multicast` / `.gateway` 的那一帧，
-外加一个随消息传递的 `realm`）。接收侧走的是同一套 `dest_kind` 分派，只是**只做本地
-投递、绝不再转投**——这就是防环的全部机制，不需要跳数或"已路由"标记。
+节点内交接携带原帧和独立的 `realm`，允许 `.peer`、`.multicast` 和 §7.2 的连接控制帧。
+目标 Worker 从交接消息取得 `realm`，只处理自己持有的连接。
 
-`realm` **必须随消息传递，不能让目标 Worker 从帧里读**：realm 是网关按 SNI 定的
-（§12.3），帧是后端给的。从帧里读就等于把隔离边界交给了消息内容。
+节点间只发送 `.peer` 和 `.multicast`。发送端填写 OPEN 的 realm 提示，接收节点可以再向本节点内的 Worker 交接一次，不能继续跨节点转发。
 
 槽位为什么不复用包队列的 2048 字节：那个数字是给 UDP 数据报定的（QUIC 包典型不超过
 1500）。把应用消息绑上去会让协议层的 64 KB body 上限**只在跨 Worker 时**静默降级成
@@ -981,7 +962,7 @@ QUIC 已经做好的事（分片 id、乱序、超时回收、丢一片全帧作
 - 完全无状态，不动任何现有不变量，两跳一起解决，客户端零改动。
 - 成本在**查询侧**：每次跨节点推送 O(节点数) 次网络发送 + O(节点数 × Worker 数) 次查表。
 - 代价不只是带宽：**投递回报退化**。发起方无从知道有没有别的位置命中，`unreachable`
-  只能表达"本位置没有"，后端会为在线用户白转一次离线存储（§5.5）。
+  只反映发起 Worker 的本地写入和同机队列受理情况。组播只统计发起 Worker 的本地结果（§5.5）。
 
 它不是"将来要扔掉的临时方案"——它就是第一层加上最简策略。`.multicast` **永远**用它
 （组成员的落点由各自的 `dest_id` 决定，与 `group_id` 无关，见 §8）。
@@ -1012,8 +993,7 @@ home 节点。要让这个答案变成真的，只有一条路：把连接重连
 一步，这条连接也已经既不可被寻址、也发不了数据帧。反过来"就在本地先服务着"会让
 后续按 hash 定向的推送漏掉它，而漏掉的表现是消息静默丢失。
 
-拿不到 home 地址（membership 里没有它、或本节点用的是临时端口）时**不重定向**，
-退化成就地服务并记一条 warn：宁可牺牲一次亲和，也不能把一个错地址交给客户端。
+[重定向地址](../src/worker/placement.zig) 取 home 节点的成员地址和当前接入类型的固定监听端口。Raw QUIC 使用 QUIC 端口并携带 placement hint。WSS 使用 WSS 端口，hint 留空。集群内各节点的同类监听器应使用相同端口。成员不可用、没有对应监听器或端口为 0 时保留本地服务。
 
 之后任意节点收到“投给 X”时先纯计算命中节点；目标节点内每个 Worker 再查自己的
 线程私有索引。节点内这一步不能继续把 HRW 当目录：WSS/TCP 的 reuseport 在认证前已经
@@ -1053,27 +1033,20 @@ O(目标数 × max_nodes)，所以 Worker 在自己的周期定时器里抄一�
 **三道防线，各解决不同的一半，缺一不可**（全部已实现）：
 
 1. **HRW 限制漂移范围** —— 加第 N 个节点只搬约 1/N 的键（`% node_count` 会搬走几乎全部）。
-2. **成员变更后 30 秒内双查** —— `placement.previousHomeNode` 记住变更前那份视图，
-   `egress.markHome` 往新旧两个 home **节点**各发一份，`acceptedHome` 结算时也看两个；
+2. **成员变更后 30 秒内双查**。`placement.View.candidates` 用同一个选址键分别查询当前视图和旧视图。
+   归属变化时，`RouteSet.targets` 同时选择两个节点，`acceptedPeer` 结算时也检查两个候选位置。
    到达任一候选节点后都由该节点全部 Worker 查本地索引。
    它解决的是**视图不一致**：窗口内新旧两份的并集必定包含真正的位置。窗口只需覆盖
    SWIM 收敛（gossip 是 O(log N) 轮，秒级），取 30 秒是留余量——窗口偏长只是漂移的那
    一小部分键多发一份，窗口偏短是消息静默丢失，两边不对称。
    **不会造成重复投递**：一条连接只存在于一个 Worker 上，另一个位置查不到索引就什么也不做，
    与广播策略下"查不到是正常情形"是同一件事。
-3. **窗口关闭后把漂移的连接赶回新 home** —— `worker.rehomeDrifted` 扫本 Worker 的连接，
-   `isHomeNode` 为假的就走 `auth.redirectToHome`（复用认证时那条 `redirect` +
-   `AppError.redirected` 通路）。它解决的是**不变量被破坏**：连接是长寿的（IM 客户端挂
-   几小时很正常），而它的 home 会因为**别人**扩容而漂走。只有第 2 道的话窗口一过这条
-   连接就**永久**收不到推送，而且没有任何报错提示。每轮限额 `rehome_per_tick = 16`——
-   注意它限的是**检查条数**而不是重定向条数（`peer_node`、未绑定 `dest_id`、已在 home
-   这三种跳过同样消耗额度），所以它保证的是"每轮最多推进 16 个槽位"，扫完一张一万连接
-   的表需要 625 轮。实际重定向速率总是 ≤16/轮，扩容因此是涓流而不是重连风暴。
+3. **窗口关闭后重定向漂移的连接**。`Maintenance.rehomeDrifted` 每轮最多访问 16 个槽位，空槽也计入预算，
+   并记住下次扫描的起点。`auth.redirectToHome` 通过 `View.redirectTarget` 取得新位置，
+   地址可用时发送 `redirect` 并以 `AppError.redirected` 关闭。未绑定身份、仍在归属节点上或来自 peer 的连接也占扫描额度。
 
-窗口内 `isHomeNode` 放宽到“新旧任一节点命中”。此刻本节点的视图可能比别人新也可能
-比别人旧，按一份不稳定的视图去重定向会让客户端在两个节点之间来回弹；窗口内两个节点
-都算合法，窗口一过再由第 3 道统一赶回去。`isHome` 仍可计算 Raw QUIC 首选 Worker，
-但它不是 `.peer` 本地投递的正确性判据。
+认证和巡检共用 `redirectTarget`。只要当前节点还在新旧候选位置中，就允许连接保留在本地，
+降低成员视图尚未收敛时的重复重连。Worker 编号只用于放置提示，实际投递仍需查询每个 Worker 的本地索引。
 
 #### 这条路线的完整形态
 
@@ -1299,7 +1272,7 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
       egress 的 `deliverFromPeer`（本地投递 + 一次节点内转投，总跳数限死 2）。
     - 发送侧：`worker/peer_link.zig` 的 `PeerLinks`——自己持有一个 QUIC 客户端 + 一张
       定容链路表，`patchRealm` 把 realm 打进 OPEN 头保留的两字节（拷到 scratch 再改，
-      不就地改原帧），指数退避由 Worker 的维护定时器推进，接进 `RouteSet.flush`。
+      不就地改原帧），指数退避由 Worker 的维护定时器推进，接进 `RouteSet.send`。
     - 链路不可用时 `send` 返回 false，目标随后被回报为不可达，**不静默丢弃**也**不排队**
       ——排队意味着后端以为消息在路上，而它可能永远发不出去。
   - **选路策略（已实现）**：`foundation/placement.zig` 的 HRW，`broadcast` / `affinity`
@@ -1318,8 +1291,7 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
 `src/io/handoff.zig`（应用消息队列）、`src/control/coordinator.zig`（节点快照）。
 
 `.peer` 与 `.multicast` 的一次性推送与流式推送都已实现（`src/worker/push_session.zig`
-是会话表，形态见 §5.3）。`kick_off` / `join_group` / `leave_group` 的完整链路已贯通；
-应用消息的跨节点投递复用上面 2b 的 peer link 与目标节点内交接。
+是会话表，形态见 §5.3）。两类推送支持 Peer 链路和目标节点内交接。`kick_off`、`join_group` 和 `leave_group` 按 §7.2 在接收节点内执行。
 
 **第三步：不可靠通路** —— **已实现**
 
@@ -1349,7 +1321,7 @@ picoquic 侧用到的是 `picoquic_queue_datagram_frame` 加 `picoquic_callback_
 - 网关 ↔ 后端 mTLS 的配置能力已实现；生产/多 realm 启动强制与端到端部署验证仍是阻塞项（§10.1）
 - ~~realm 注册的动态运维接口（§12.5）~~ **已实现**：SIGHUP 重读配置文件，只接受新增的
   realm 与路由（`app/reload.zig`）；新 realm 的 transport 由第一个用到它的 Worker 惰性创建
-  （`backend.Router.find`）
+  （`backend.Router.getOrInstall`）
 
 ---
 
@@ -1404,7 +1376,7 @@ realm 会**独立**分配标识，而网关的键原先是全局的，最坏后�
 - **认证服务路由**由各 realm 的 `handles: ["auth"]` 声明。握手时选择本域策略，委托时以
   `(realm, group, route_key)` 查表。两个 realm 可以使用不同的认证键、不同的后端证书以及不同的准入模式。
 - **`(realm, group_id)`**：组播成员索引的键（`ConnectionManager.groups`）。它与
-  `dest_index` 共用同一份 `HeadTable` 实现，因此隔离规则也完全一致。三处一起才够：
+  `dest_index` 共用同一份 `ChainIndex` 实现，因此隔离规则也完全一致。三处一起才够：
   索引键带 realm、`joinGroup` 不接受 realm 参数（从连接上下文取）、以及后端 →
   网关的成员变更**校验发起方 realm 与目标连接 realm 相等**。少了第三条，realm A 的
   后端拿一个猜中的 `conn_token` 就能把 realm B 的连接塞进自己的组，从而收走那个组的
@@ -1416,55 +1388,30 @@ realm 会**独立**分配标识，而网关的键原先是全局的，最坏后�
 realm 写进 `ConnectionContext` 后不可变，`bindDest` / `joinGroup` 都不接受 realm 参数
 ——它们从连接上下文自己取，免得给调用方一个"把标识绑进别的 realm"的机会。
 
-#### 顺带修掉的一个更早的串话
+#### 后端流身份的作用域
 
-做上面这件事时发现：后端流句柄（`sendStream` 的返回值）**只在单个 transport 实例内部唯一**
-——direct 实现用 `conn_id << 48 | stream_id` 合成，而 `conn_id` 是每个实例各自从 0 开始编号
-的。而在途表与推送重组缓冲是全 Worker 共享的、只按句柄建键。因此**只要配置了两条路由**，
-两个实例就会发出同一个句柄，后一次登记顶掉前一次，A 的响应被写进 B 的客户端流。
+[StreamHandle](../src/backend/transport.zig) 是传输实例内部使用的 96 位句柄。[Direct](../src/backend/replica.zig) 从高到低分别保存 16 位副本连接号、16 位连接代次和完整的 64 位 QUIC 流号。[NATS](../src/backend/nats/transport.zig) 使用低 64 位。
 
-这不是多 realm 才有的问题，单 realm 多路由就会触发；多 realm 下它会绕过上面所有的键修正。
-修法是把实例身份并进键里：`StreamKey = (transport 实例, 句柄)`（`worker/inflight.zig`，
-身份取 `BackendTransport.id()` 即实现指针）。`BackendStream` 直接存整个 `StreamKey`，
-这样"transport 中途消失"那条分支也还能删掉在途条目。
+同一 Worker 上的两条路由可能分配相同的句柄。业务回程、认证等待和推送重组都使用 [StreamKey](../src/worker/inflight.zig)，同时比较 `BackendTransport.id()` 与句柄。清理故障时先匹配传输实例，再按该实例给出的范围选择受影响的流。
 
-### 12.3 realm 只能来自 SNI
+### 12.3 客户端连接如何确定 realm
 
-**必须在 TLS 层确定，不能取自帧内容。** 三条理由：
+客户端在 TLS 握手中指定目标域名。Raw QUIC 在 [ready 回调](../src/worker/bindings.zig) 读取 SNI，WSS 在升级时核对 Host 和 SNI。两个入口都通过 [acceptClientSession](../src/worker/data_plane.zig) 查询已发布的域名表。连接注册后，所有应用帧沿用同一个 realm、认证策略和控制路由。
 
-1. **由证书链背书**，不是客户端自称。
-2. **在任何应用数据之前就可知**——握手阶段就有，而选路与配额判断需要它。
-3. 若让客户端在帧里带 `app_id`：伪造它拿不到别人的消息（绑定仍然只来自那个 realm 的认证
-   服务），但足以驱使网关去连接任意 realm 的认证服务——一条免费的放大 DoS 通路。
+SNI 只参与选择配置。连接可以请求任意已登记域名。选择某个域名不代表已取得该域中的用户身份，用户身份由对应 realm 的认证服务授予。开启认证的服务仍需校验提交的凭据。连接到不同 realm 的相同 `dest_id` 分别寻址。
 
-形态：每个 realm 一个域名（`realm-a.gw.example.com`），网关在握手时读 SNI 定 realm，
-写进 `ConnectionContext`，此后所有寻址与配额都带上它。
+- **默认域**要求唯一一项 `id: 0, default: true`，直接使用该域的策略。域名表允许缺少 SNI，WSS 还须满足自己的[握手要求](wss_transport.md#2-握手边界)。
+- **命名域**按 `server_names` 做 ASCII 大小写无关的全名匹配。缺少或未登记 SNI 时拒绝连接。多个域名可以绑定同一配置 ID。配置加载时拒绝重复域名和重复 ID。
+- 两种入口使用 `listeners.tls` 配置的同一组证书和私钥。新增域名时，需同时确认客户端能够用这个名字校验证书。SIGHUP 只能追加名称和路由，替换证书需要重启。
 
-**已核实的两条 picoquic 事实：**
-
-- `picoquic_tls_get_sni(cnx)`（`libs/picoquic/picoquic/picoquic.h:469`）可用，`@cImport`
-  已自动暴露，不需要加绑定。**可用时机是握手完成后**（`.ready` 回调里），也就是连接注册
-  进管理器的那一刻——realm 因此只能在连接就绪时确定，不能更早。
-- **不存在按 SNI 选证书的钩子**：证书挂在 `picoquic_quic_t` 上，picoquic 没有 SNI
-  callback。因此多个 realm 域名要么共用一张带多个 SAN 的证书，要么每个 realm 起一个独立
-  QUIC 实例。这是运维约束，不影响协议。
-
-**SNI → RealmId 的映射不能用哈希。** 哈希会在一条安全边界上引入碰撞可能，而碰撞就是静默
-的跨 realm 泄露。用配置显式分配的 id，碰撞概率为零，代价只是多一段配置。未登记的 SNI
-在多 realm 部署下**失败关闭**（拒连），否则一个拼错的域名会静默落进别人的命名空间。
-
-单域接收任意 SNI 时，显式声明唯一的 `id: 0, default: true`。多域部署以各 realm 的
-`server_names` 匹配握手 SNI，匹配忽略 ASCII 大小写。重复名称在加载时拒绝，未匹配或缺失
-SNI 的连接在接入时拒绝。各域的 `routes` 引用顶层 `backends` 的名称。完整示例见[网关配置](configuration.md)。
+节点间投递有独立的 mTLS 监听器，按 §8.5 处理帧头中的 realm 提示。客户端连接不能使用该入口的帧规则切换 realm。各域的 `routes` 引用顶层 `backends` 的名称，完整示例见[网关配置](configuration.md)。
 
 ### 12.4 配额必须按 realm
 
-这些上限本来全是**每 Worker 全局值**，一个吵闹的 realm 能把它们吃干、饿死其他所有人：
+以下资源由同一 Worker 上的多个 realm 共享。网关分别记录各域使用量，在高水位时限制单个域继续占用。
 
 - `max_connections`（会话槽位池）
 - `inflight.max_requests`（回程映射与认证等待表）
-- `ingress.max_exchanges_per_connection`
-- `egress.max_push_streams`
 - `connection.max_groups_per_connection` 对应的**组播成员边池**
   （`max_connections × max_groups_per_connection`）
 - `cluster.message_queue_capacity`（每 Worker 的应用消息交接队列）
@@ -1497,27 +1444,30 @@ realm 编号可以稀疏配置；`runtime.realm_capacity` 约束 SNI 登记条�
 
 **五类资源全部已接，共六份配额**，各自的记账点与拒绝语义：
 
-- **会话槽位池**：`ConnectionManager.add` / `remove`。超额返回 `RealmQuotaExceeded` 而不是
+- **会话槽位池**：`ConnectionManager.addSession` / `removeSession`。超额返回 `RealmQuotaExceeded` 而不是
   `TooManyConnections`——池里还有空位时，运维必须能区分"整机满了"（要扩容）和"你这家
   超额了"（调权重或让它收敛）。
-- **组播成员边池**：`joinGroup` / `releaseGroupEdge`，同样返回 `RealmQuotaExceeded`。
+- **组播成员边池**：`GroupIndex.join` / `release`，同样返回 `RealmQuotaExceeded`。
 - **在途请求表**（`inflight.max_requests`，回程映射与认证等待表各一份配额）：
-  `reserveRoute` / `reserveAuth` 返回 `Admit{ok, table_full, realm_over_share}`。realm 随条目
+  `Tables.admission` 分别检查 `.route` 和 `.auth`，返回 `Admit{ok, table_full, realm_over_share}`。realm 随条目
   存在 `Route` / `PendingAuth` 里，因为**三条回收路径里有两条**（连接关闭、过期兜底）跑的
   时候连接可能已经从管理器摘掉了，反查拿不到 realm。两张表各自只有**一个删除出口**
-  （`dropRoute` / `dropAuth`），配额递减贴在那里，三条回收路径都经由它。
+  （`takeRoute` / `takeAuth`），配额递减贴在那里，三条回收路径都经由它。
 - **后端共享接收槽位池**：`SlotArena.take` / `release`。realm 钉在 `SlotList` 上（一条后端
   连接归一个 `DirectTransport`，而 transport 的键含 realm，所以一条队列绝不混 realm），
   并在取格时抄进 `Slot`——归还只有一个入口且手里只有下标，realm 必须能从槽位自己读出来。
   超额时整段拒绝（与容量不足同一条路径），因为截断一条可靠流是静默数据损坏。
-- **应用消息交接队列**：`RingQueue.push` / `pop`，超额返回 `RealmOverShare`（与 `QueueFull`
-  分开：前者查接入方，后者查目标 Worker 的消费侧）。这条队列记的是**当前积压**而不是
-  累计量，两处记账都在队列的锁内完成——`push` 在生产者线程、`pop` 在消费者线程，
-  放到锁外就是数据竞争。包队列（`ForwardPacket`）**没有**这个维度：它搬的是未解密的 UDP
-  数据报，而 realm 由 TLS SNI 决定，那时还读不到，所以按 T 有无 `realm` 字段做 comptime 分支。
+- **应用消息交接队列**在锁内通过 `MessageRouter.send` 和 `pop` 记录当前积压。超过域份额返回 `RealmOverShare`，队列已满返回 `QueueFull`。原始 UDP 交接发生在解密前，`LocalPacketRouter` 只检查容量。
 
-不需要接的两项：`max_exchanges_per_connection` 与 `max_push_streams` 本来就是**每连接**
-的上限，而连接数已经被配额约束，所以一个 realm 的影响面已经被间接限住了。
+还要区分三个独立的容量限制。
+
+| 容量 | 作用域 | 占用时机 |
+| --- | --- | --- |
+| `max_inbound_exchanges_per_connection`，64 | 每条客户端连接 | 接纳 OPEN 后记录输入方向的状态 |
+| `ClientBuffers.max_partial_frames`，128 | 每条客户端连接 | 跨回调保存残帧，含未完整的 OPEN |
+| `PushBuffers.max_partial_frames`，256 | 每个 Worker 的所有后端 | 只保存主动推送的残帧，满时仍可处理完整帧和接续已有残帧 |
+
+后端推送残帧表按传输实例与流号索引，没有独立的 realm 配额。它和流式推送会话表分别计数。
 
 三个池各有一个 realm 特有的放大效应，这也是它们必须单独接的理由：
 
@@ -1577,11 +1527,11 @@ realm 级配额只是把"持有者"从连接换成 realm。
 
 #### 两张表的并发形态
 
-`foundation/realm.zig` 的 SNI 表与 `backend/catalog.zig` 的路由目录用同一套办法：
-**定容 slab + 原子长度**。启动期按 `runtime.realm_capacity` / `runtime.route_capacity` 一次分配，运行期只填
-后面的空位；已登记部分只读、永不移动、永不释放，所以正在扫表的读者不可能踩到搬迁或悬垂。
-写者先填好槽位再用 release 序发布长度，读者用 acquire 序读长度——读到的长度所覆盖的内容
-必定已经写完。**因此不需要锁、不需要 RCU、也不需要回收宽限期。**
+[SNI 表](../src/foundation/realm.zig)和[路由目录](../src/backend/catalog.zig)都使用定容数组和原子长度。
+命名域按 `runtime.realm_capacity` 预留域名槽，一个别名占一个槽。默认域直接保存策略，无需分配域名表。
+两种部署均按 `runtime.route_capacity` 预留路由槽，已发布的条目保持只读。
+[启动和重载](../src/app/config.zig)共用 `appendRouting`。写者先填空槽，再用 release 发布长度。
+读者用 acquire 读取长度，得到的切片只包含已经准备好的条目。
 
 代价是不支持删除，而删除也不该支持：一条还有在途交换的路由、一个还有连接的 realm，
 都没有安全的移除时机。
@@ -1602,11 +1552,13 @@ realm 级配额只是把"持有者"从连接换成 realm。
 那条事件循环上的句柄（DNS 解析、重试定时器）与那个 Worker 私有的共享池引用。
 
 分工因此是：**信号线程只往共享目录里追加声明，实例由第一个真正用到它的 Worker 在自己线程上
-惰性创建**（`backend.Router.find`，只在交换起点调用——中途查不到是异常，就地新建
+惰性创建**（`backend.Router.getOrInstall`，只在交换起点调用——中途查不到是异常，就地新建
 只会把半条字节流发给一个全新的后端连接）。顺带的好处是没有那个 realm 流量的 Worker 不会
 为它白付一个 socket 与若干后端连接。
 
-启动期声明的路由照旧预建，行为与从前一致（第一次请求不必等 DNS 与握手）。
+启动时各 Worker 预建已声明的路由并异步建连。启动、重连和首次使用新增路由时，都可能出现路由已存在、后端仍不可发送的窗口。
+Direct 需要至少一个副本就绪。NATS 需要连接就绪且该路由的旧流已清理。
+这段时间内网关不会暂存或自动重放客户端请求。细节见[后端就绪契约](architecture.md#52-每个-worker-的路由索引)。
 
 ---
 
@@ -1615,7 +1567,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
 **已核实（结论已并入相应章节）**
 
 - **可用**：`picoquic_tls_get_sni(cnx)`，握手完成后可读，`@cImport` 已暴露（§12.3）。
-- **不可用**：按 SNI 选证书——证书挂在 `picoquic_quic_t` 上，没有 SNI callback（§12.3）。
+- **当前配置**：一个客户端监听器使用一组证书和私钥。按 SNI 匹配 realm 不会切换证书（§12.3）。
 - **不可用**：应用层读/校验 QUIC token——完全由 picoquic 内部生成与校验，且绑定 IP
   （§8.5"为什么不用 NEW_TOKEN"）。策略 B 因此改走 initial DCID 那条路。
 
@@ -1651,7 +1603,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
   "对端是网关节点"，不需要证明"对端是节点 7"（见 §8.5）。要拿 CN/SAN 得自己写
   picotls 回调，约 100–200 行，目前没有需求。
 - ~~**扩缩容期间的双查**~~ **已实现**（§8.5）。三道防线：HRW 限制漂移范围、成员变更后
-  30 秒内**双查**（`placement.previousHomeNode` / `egress.markHome`，新旧两个 home 各发
+  30 秒内**双查**（`placement.View.candidates` / `RouteSet.targets`，新旧两个 home 各发
   一份）、窗口关闭后**把漂移的连接赶回新 home**（`worker.rehomeDrifted`，每轮限额
   `rehome_per_tick = 16`，以免扩容变成重连风暴）。三道各解决不同的一半：双查解决视图不
   一致，重归位解决"连接长寿而 home 会漂走"——只有双查的话窗口一过那条连接就永久收不到
@@ -1669,9 +1621,8 @@ realm 级配额只是把"持有者"从连接换成 realm。
 - **`.gateway` 的流式交换**：线格式已允许，缺消费方（§5.1）。
 - **`redirect` 路径的一致性测试**：策略配成广播时网关永不发它，那条路径就永远没被跑过
   （§8.5 判据末尾）。
-- **排空期没有定向重定向**。`worker.pollShutdown` 的行为是：广播 `left` → 停止接新连接 →
-  等 `drain_timeout_us` → 到点直接停，日志写 "stopping with N connection(s) left"。也就是
-  自然断的走掉，没走掉的被硬丢，客户端自己重连到 DNS/LB 给的任意节点。
+- **排空期没有定向重定向**。各 Worker 轮询 `Coordinator.pollDrain`，在 `left` 首轮发送完成、失败或 2 秒超时后停止新连接准入。
+  连接清空或达到 `min(idle_timeout_ms, 60000)` 毫秒后，Worker 停止事件循环。仍在线的客户端自行通过 DNS 或负载均衡器重连。详见[排空流程](cluster_design.md#71-drain-流程)。
 
   丢连接本身不是问题（客户端本来就要能重连），问题是这批连接的 home 在 `left` 之后已经
   变了，盲重连大概率还要再吃一次 `redirect`——两次往返；而且一批连接同时无引导地重连，
@@ -1679,7 +1630,7 @@ realm 级配额只是把"持有者"从连接换成 realm。
 
   **补它不能直接复用 `auth.redirectToHome`**（这一点最初被低估了，记在这里免得下次再踩）：
   那个函数在 `home.node_id == self.placement.self.node_id` 时直接返回 false，而排空的那
-  一刻**本地 `placement.nodes` 快照里还有自己**——`beginDrain` 只是把 `left` 广播出去，
+  一刻**本地 `placement.nodes` 快照里可能还有自己**。`pollDrain` 不等待全网确认，
   本地视图要等下一轮 SWIM 收敛再经 `refreshPlacement` 抄进来。于是 HRW 会给约 1/N 的连接
   算出 home == self，这些连接会被拒绝重定向、照旧被丢。所以需要的是一个**能排除自己**的
   目标选择，而 `redirectToHome` 表达不了它。另外广播策略下根本没有 home 概念，还需要一条
@@ -1700,9 +1651,9 @@ realm 级配额只是把"持有者"从连接换成 realm。
   代价低几个数量级。`src/io/handoff.zig` 的文件注释里也已经写明这个立场。
 
 - ~~**realm 注册的动态运维接口**~~ **已实现**（形态与理由见 §12.7）。
-- **单域部署不能动态加 realm**，这是刻意的：显式选择默认域意味着 `fallback` 是
-  `default_realm`，此刻登记第一个 realm 会把它翻成"未登记就拒连"，于是所有现有客户端的
-  下一次连接都被拒。这是部署形态的改变，只能重启（`Error.SingleRealmDeployment`）。
+- **默认域与命名域之间的切换需要重启**。默认域会接纳任意 SNI。切到命名域会改变下一次连接的准入条件。
+  [配置校验](../src/foundation/config.zig) 拒绝默认域与其他域共存的文件。将默认域 0 就地改成同编号的命名域时，
+  [热加载](../src/app/reload.zig) 返回 `RealmChanged`，保留当前策略。只有一个命名域时也可以继续追加其他命名域。
 
 **仍未决**
 

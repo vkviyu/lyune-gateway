@@ -16,7 +16,7 @@ const net = foundation.net;
 pub const Config = struct {
     node_id: membership.NodeId,
     address: net.Address,
-    max_nodes: u16 = 1024,
+    max_nodes: u16 = foundation.config.default_max_nodes,
     seed: u64,
     secret: []const u8 = &.{},
     previous_secret: []const u8 = &.{},
@@ -32,14 +32,16 @@ pub const Seed = struct {
 
 /// 独占 SWIM 写侧的 UDP 协议线程；其他线程只能通过原子命令和只读 Table 与其交互。
 pub const Runner = struct {
+    const Leave = enum(u8) { pending, sent, failed };
+
     allocator: std.mem.Allocator,
     config: Config,
     swim: swim_mod.Swim,
     transport: transport_mod.UdpTransport,
     thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
-    leave_requested: std.atomic.Value(bool) = .init(false),
-    leave_completed: std.atomic.Value(bool) = .init(false),
+    leave_deadline_ms: std.atomic.Value(u64) = .init(0),
+    leave_result: std.atomic.Value(Leave) = .init(.pending),
     io: std.Io,
     start_ms: i64,
 
@@ -98,23 +100,22 @@ pub const Runner = struct {
         }
     }
 
-    /// 请求协议线程广播 left，并等待首轮发送完成。
-    ///
-    /// Swim 保持严格单写者模型：调用线程只写原子命令位，绝不直接修改状态机。
-    /// 等待上限为 2 秒；超时返回 LeaveTimedOut，调用方不得据此假定 left 已发出。
-    pub fn leave(self: *Runner) !void {
-        if (self.thread == null) {
-            try self.swim.leave();
-            self.flushOutgoing();
-            return;
+    /// 多个 Worker 可以同时轮询。首个调用发布唯一的命令和共同截止时间，
+    /// 后续调用只读进度，不阻塞事件循环，也不会重置已完成的广播。
+    pub fn pollLeave(self: *Runner) !bool {
+        return self.pollLeaveAt(self.nowMs());
+    }
+
+    fn pollLeaveAt(self: *Runner, now: u64) !bool {
+        var deadline = self.leave_deadline_ms.load(.acquire);
+        if (deadline == 0) {
+            deadline = self.leave_deadline_ms.cmpxchgStrong(0, now +| 2000, .acq_rel, .acquire) orelse return false;
         }
-        self.leave_completed.store(false, .release);
-        self.leave_requested.store(true, .release);
-        for (0..2000) |_| {
-            if (self.leave_completed.load(.acquire)) return;
-            try std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(1), .awake);
-        }
-        return error.LeaveTimedOut;
+        return switch (self.leave_result.load(.acquire)) {
+            .pending => if (now >= deadline) error.LeaveTimedOut else false,
+            .sent => true,
+            .failed => error.LeaveFailed,
+        };
     }
 
     /// 返回 runner 实际绑定并通告的 gossip 地址。
@@ -129,19 +130,29 @@ pub const Runner = struct {
 
     fn runThread(self: *Runner) void {
         var buffer: [codec.max_message_size + codec.auth_tag_size]u8 = undefined;
+        const metrics_interval_ms = std.time.ms_per_min;
+        var next_metrics_ms: u64 = metrics_interval_ms;
         while (!self.stopping.load(.acquire)) {
-            if (self.leave_requested.swap(false, .acq_rel)) {
-                self.swim.leave() catch {};
-                self.flushOutgoing();
-                self.leave_completed.store(true, .release);
+            if (self.leave_deadline_ms.load(.acquire) != 0 and self.leave_result.load(.monotonic) == .pending) {
+                var sent = true;
+                self.swim.leave() catch {
+                    sent = false;
+                };
+                if (!self.flushOutgoing()) sent = false;
+                self.leave_result.store(if (sent) .sent else .failed, .release);
             }
             while (self.transport.recv(&buffer) catch null) |packet| {
                 const now = self.nowMs();
                 self.swim.handleMessage(now, packet.from, buffer[0..packet.len]) catch {};
                 self.failOnIdentityConflict();
             }
-            self.swim.tick(self.nowMs()) catch {};
-            self.flushOutgoing();
+            const now = self.nowMs();
+            self.swim.tick(now) catch {};
+            _ = self.flushOutgoing();
+            if (now >= next_metrics_ms) {
+                self.logMetrics();
+                next_metrics_ms = now + metrics_interval_ms;
+            }
             std.Io.sleep(
                 self.io,
                 std.Io.Duration.fromMilliseconds(1),
@@ -150,11 +161,25 @@ pub const Runner = struct {
         }
     }
 
-    fn flushOutgoing(self: *Runner) void {
+    /// 在唯一写线程采样，无需给每次协议事件增加原子操作。
+    fn logMetrics(self: *const Runner) void {
+        const stats = self.swim.stats;
+        std.log.info(
+            "[SWIM_METRICS] node={} active_peers={} health_multiplier={} decode_failures={} auth_failures={}" ++
+                " address_mismatches={} refutations={} buddy_notifications={} sync_chunks_received={}",
+            .{ self.config.node_id, self.swim.table.active_count, self.swim.health_multiplier, stats.decode_failures, stats.auth_failures, stats.address_mismatches, stats.refutations, stats.buddy_notifications, stats.sync_chunks_received },
+        );
+    }
+
+    fn flushOutgoing(self: *Runner) bool {
+        var sent = true;
         for (self.swim.pendingOutgoing()) |outgoing| {
-            self.transport.send(outgoing.to, outgoing.bytes()) catch {};
+            self.transport.send(outgoing.to, outgoing.bytes()) catch {
+                sent = false;
+            };
         }
         self.swim.clearOutgoing();
+        return sent;
     }
 
     /// 静态 node_id 冲突会破坏 CID 路由唯一性，继续服务比立即失败更危险。
@@ -186,7 +211,8 @@ test "runner initializes with seeds and can stop" {
     runner.stop();
 }
 
-test "two authenticated UDP runners join and propagate left" {
+test "authenticated UDP runners join and propagate leave above the default node limit" {
+    const remote_id = 1500;
     const secret = "0123456789abcdef";
     const params: Params = .{
         .protocol_period_ms = 50,
@@ -195,6 +221,7 @@ test "two authenticated UDP runners join and propagate left" {
     };
     var first = try Runner.init(std.testing.allocator, std.testing.io, .{
         .node_id = 1,
+        .max_nodes = 2048,
         .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
         .seed = 1,
         .secret = secret,
@@ -205,7 +232,8 @@ test "two authenticated UDP runners join and propagate left" {
 
     const seeds = [_]Seed{.{ .node_id = 1, .address = first.localAddress() }};
     var second = try Runner.init(std.testing.allocator, std.testing.io, .{
-        .node_id = 2,
+        .node_id = remote_id,
+        .max_nodes = 2048,
         .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
         .seed = 2,
         .secret = secret,
@@ -216,18 +244,34 @@ test "two authenticated UDP runners join and propagate left" {
     try second.start();
 
     for (0..2000) |_| {
-        if (first.view().lookup(2) != null and second.view().lookup(1) != null) break;
+        if (first.view().lookup(remote_id) != null and second.view().lookup(1) != null) break;
         try std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake);
     }
-    try std.testing.expectEqual(membership.NodeStatus.alive, first.view().lookup(2).?.status);
+    try std.testing.expectEqual(membership.NodeStatus.alive, first.view().lookup(remote_id).?.status);
     try std.testing.expectEqual(membership.NodeStatus.alive, second.view().lookup(1).?.status);
 
-    try second.leave();
+    while (!try second.pollLeave()) try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    try std.testing.expect(try second.pollLeave());
     for (0..2000) |_| {
-        if (first.view().lookup(2)) |member| {
+        if (first.view().lookup(remote_id)) |member| {
             if (member.status == .left) break;
         }
         try std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake);
     }
-    try std.testing.expectEqual(membership.NodeStatus.left, first.view().lookup(2).?.status);
+    try std.testing.expectEqual(membership.NodeStatus.left, first.view().lookup(remote_id).?.status);
+}
+
+test "leave polls share one deadline and preserve the writer result" {
+    const t = std.testing;
+    var runner = try Runner.init(t.allocator, t.io, .{
+        .node_id = 1,
+        .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
+        .seed = 1,
+    });
+    defer runner.deinit();
+    try t.expect(!try runner.pollLeaveAt(10));
+    try t.expect(!try runner.pollLeaveAt(2009));
+    try t.expectError(error.LeaveTimedOut, runner.pollLeaveAt(2010));
+    runner.leave_result.store(.failed, .release);
+    try t.expectError(error.LeaveFailed, runner.pollLeaveAt(2011));
 }

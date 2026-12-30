@@ -24,13 +24,11 @@ const err_handler = foundation.err;
 const net = foundation.net;
 const io = @import("../io/mod.zig");
 const cluster_cid = io.cid;
-const migration = io.handoff;
+const handoff = io.handoff;
 const forward = io.forward;
 const quic = @import("../quic/mod.zig");
 const endpoint = quic.endpoint;
 const QUICConnection = quic.connection.Connection;
-const QUICCallbackEvent = quic.c.CallbackEvent;
-const QUICConfig = quic.config.QUICConfig;
 const return_path = @import("return_path.zig");
 
 const packet_pump = @import("packet_pump.zig");
@@ -40,54 +38,52 @@ const packet_pump = @import("packet_pump.zig");
 pub const ServerDriver = struct {
     const Self = @This();
 
-    allocator: std.mem.Allocator,
-    endpoint: endpoint.Endpoint,
+    endpoint: *endpoint.Endpoint,
     io_loop: io.loop.IoLoop,
-    node_id: u16,
-    worker_id: u8,
-    packet_router: *migration.LocalPacketRouter,
-    forward_sender: ?forward.Sender,
+    packet_router: *handoff.LocalPacketRouter,
+    listener: Listener,
     /// L4 回程状态；仅在部署模式要求响应回流经原入口时创建，见 return_path.zig。
     return_tracker: ?return_path.Tracker = null,
 
     pump: packet_pump.Pump = .{},
 
-    // 用户回调接口
-    user_context: ?*anyopaque = null,
-    on_connection: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection) void = null,
-    on_stream_data: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, sid: u64, data: []const u8, fin: bool) void = null,
-    on_stream_control: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, sid: u64, event: QUICCallbackEvent) void = null,
-    on_datagram: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, data: []const u8) void = null,
-    on_connection_close: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, event: QUICCallbackEvent) void = null,
+    /// Only the public listener uses the client return-path tunnel.
+    pub const Listener = union(handoff.ListenerKind) {
+        client: ?forward.Sender,
+        peer,
 
-    /// Driver、Endpoint 与 IoLoop 初始化错误的统一错误集。
-    pub const Error = error{
-        InitFailed,
-        LoopInitFailed,
-    } || return_path.Tracker.Error || endpoint.Endpoint.Error || io.loop.IoLoop.Error;
+        fn sender(self: *const Listener) ?forward.Sender {
+            return switch (self.*) {
+                .client => |value| value,
+                .peer => null,
+            };
+        }
+    };
 
-    /// 初始化驱动器并接管 socket_fd；packet_router/forward_sender 只借用，不由 Driver 释放。
+    pub const Error = return_path.Tracker.Error || endpoint.Endpoint.Error || io.loop.IoLoop.Error;
+
+    /// 初始化驱动器并接管 socket_fd；packet_router 和客户端隧道只借用，不由 Driver 释放。
     pub fn init(
         allocator: std.mem.Allocator,
-        config: QUICConfig,
+        config: quic.Config,
         node_id: u16,
         thread_id: u8,
         loop: *xev.Loop,
         socket_fd: ?std.posix.socket_t,
-        packet_router: *migration.LocalPacketRouter,
-        forward_sender: ?forward.Sender,
+        packet_router: *handoff.LocalPacketRouter,
+        listener: Listener,
     ) Error!Self {
         // IoLoop takes ownership of socket_fd immediately, including failure paths.
         var io_loop = try io.loop.IoLoop.init(allocator, config.bind_address, config.bind_port, loop, socket_fd);
         errdefer io_loop.deinit();
 
-        var ed = try endpoint.Endpoint.initWithNode(allocator, config, thread_id, null, node_id);
-        errdefer ed.deinit();
+        const ed = try endpoint.Endpoint.create(allocator, config, .{ .node_id = node_id, .worker_id = thread_id });
+        errdefer ed.destroy();
 
         // 只有需要 L4 回程的部署模式才分配这份状态；anycast 模式下 owner 直接回客户端。
         var return_tracker: ?return_path.Tracker = null;
         errdefer if (return_tracker) |*tracker| tracker.deinit();
-        if (forward_sender) |sender| {
+        if (listener.sender()) |sender| {
             if (sender.return_path_enabled) {
                 return_tracker = try return_path.Tracker.init(
                     allocator,
@@ -98,13 +94,10 @@ pub const ServerDriver = struct {
         }
 
         return .{
-            .allocator = allocator,
             .endpoint = ed,
             .io_loop = io_loop,
-            .node_id = node_id,
-            .worker_id = thread_id,
             .packet_router = packet_router,
-            .forward_sender = forward_sender,
+            .listener = listener,
             .return_tracker = return_tracker,
         };
     }
@@ -113,63 +106,13 @@ pub const ServerDriver = struct {
     pub fn deinit(self: *Self) void {
         if (self.return_tracker) |*tracker| tracker.deinit();
         self.io_loop.deinit();
-        self.endpoint.deinit();
+        self.endpoint.destroy();
     }
 
-    /// 注册上层业务回调。
-    ///
-    /// user_ctx 只借用，必须活过 Driver；三个回调均可为 null（例如只关心连接建立）。
-    /// 需要在 start() 之前调用，否则握手完成的连接不会通知到上层。
-    pub fn setCallbacks(
-        self: *Self,
-        user_ctx: ?*anyopaque,
-        on_conn: ?*const fn (?*anyopaque, *QUICConnection) void,
-        on_data: ?*const fn (?*anyopaque, *QUICConnection, u64, []const u8, bool) void,
-        on_close: ?*const fn (?*anyopaque, *QUICConnection, QUICCallbackEvent) void,
-    ) void {
-        self.user_context = user_ctx;
-        self.on_connection = on_conn;
-        self.on_stream_data = on_data;
-        self.on_connection_close = on_close;
-    }
-
-    /// 注册 datagram 回调（不可靠通路，设计文档 §6）。
-    ///
-    /// 单独一个 setter 而不是塞进 `setCallbacks`：只有面向客户端的监听器需要它。
-    /// 集群监听器不需要——跨节点那一跳走的是对等链路上的可靠 `.multicast` 帧
-    /// （理由见 egress 的不可靠扇出一节），所以给它注册一个用不上的回调只会让
-    /// "谁会收到 datagram"这个问题多一个要排除的答案。
-    pub fn setDatagramCallback(
-        self: *Self,
-        on_datagram: ?*const fn (?*anyopaque, *QUICConnection, []const u8) void,
-    ) void {
-        self.on_datagram = on_datagram;
-    }
-
-    /// 注册 RESET_STREAM / STOP_SENDING 回调。与 datagram 一样单独设置，保持既有
-    /// 数据回调签名只描述字节与 FIN，不把不同生命周期事件塞进伪造的空数据片段。
-    pub fn setStreamControlCallback(
-        self: *Self,
-        on_stream_control: ?*const fn (?*anyopaque, *QUICConnection, u64, QUICCallbackEvent) void,
-    ) void {
-        self.on_stream_control = on_stream_control;
-    }
-
-    /// 启动驱动器 (非阻塞)
-    /// 必须由外部调用 event_loop.run() 来实际运转
-    pub fn start(self: *Self) void {
-        // 1. 注册 IO 回调 (Driver 内部闭环)
+    /// 驱动和业务上下文就位后才注册 I/O，回调直接由 Endpoint 分派。
+    pub fn start(self: *Self, callbacks: quic.endpoint.Callbacks) void {
+        self.endpoint.callbacks = callbacks;
         self.io_loop.setCallbacks(self, handleUdpRecv, drive, 1);
-
-        // 2. 注册 Endpoint 回调 (Driver 内部闭环)
-        self.endpoint.setUserData(self);
-        self.endpoint.onConnection(emitConnection);
-        self.endpoint.onStreamData(emitStreamData);
-        self.endpoint.onStreamControl(emitStreamControl);
-        self.endpoint.onDatagram(emitDatagram);
-        self.endpoint.onConnectionClose(emitConnectionClose);
-
-        // 3. 启动 IO 监听 (向 loop 注册 fd)
         self.io_loop.start();
 
         std.log.info("ServerDriver active on port {}", .{self.io_loop.getLocalAddr().getPort()});
@@ -230,11 +173,11 @@ pub const ServerDriver = struct {
     /// 这正是 Worker 级放置提示的机制：客户端自选的 initial DCID 只影响"落在哪个
     /// Worker"，改不了"落在哪个节点"，也拿不到任何授权——提示不是凭据。
     fn routeInbound(self: *Self, data: []const u8, from: net.Address, ts: u64) bool {
-        if (!isShortHeader(data)) return false;
         const owner = packetOwner(data) orelse return false;
 
-        if (owner.node_id != self.node_id) {
-            const sender = self.forward_sender orelse return true;
+        const local = self.endpoint.owner;
+        if (owner.node_id != local.node_id) {
+            const sender = self.listener.sender() orelse return true;
             // 必须先登记授权再转发：owner 的响应回到本节点时要凭它放行。
             if (sender.return_path_enabled) {
                 const tracker = if (self.return_tracker) |*value| value else return true;
@@ -243,14 +186,19 @@ pub const ServerDriver = struct {
                     return true;
                 };
             }
-            sender.sendRequest(owner.node_id, owner.worker_id, self.worker_id, data, from) catch |err| {
+            sender.sendRequest(owner.node_id, owner.worker_id, local.worker_id, data, from) catch |err| {
                 err_handler.reportError(.transport, "Cross-node packet forwarding failed", err);
             };
             return true;
         }
 
-        if (owner.worker_id != self.worker_id) {
-            self.packet_router.forward(owner.worker_id, data, from, ts) catch |err| {
+        if (owner.worker_id != local.worker_id) {
+            self.packet_router.send(owner.worker_id, .{
+                .listener = std.meta.activeTag(self.listener),
+                .payload = data,
+                .addr_from = from,
+                .received_time = ts,
+            }) catch |err| {
                 err_handler.reportError(.transport, "Cross-Worker packet handoff failed", err);
             };
             return true;
@@ -263,10 +211,11 @@ pub const ServerDriver = struct {
     ///
     /// 来源有两种：同机其他 Worker 误收后转投（无 tunnel 元数据），
     /// 或其他节点经 forward 隧道送来的 request/response（带 tunnel 元数据）。
-    pub fn handleHandoffPacket(self: *Self, packet: *const migration.ForwardPacket) void {
+    pub fn handleHandoffPacket(self: *Self, packet: *const handoff.ForwardPacket) void {
+        std.debug.assert(packet.listener == std.meta.activeTag(self.listener));
         const metadata = packet.tunnel orelse {
             if (self.return_tracker) |*tracker| tracker.forgetRoute(packet.addr_from);
-            self.processForwardedPacket(packet.bytes(), packet.addr_from, packet.received_time);
+            self.processForwardedPacket(packet.payload, packet.addr_from, packet.received_time);
             return;
         };
         switch (metadata.kind) {
@@ -283,17 +232,17 @@ pub const ServerDriver = struct {
                         return;
                     };
                 }
-                self.processForwardedPacket(packet.bytes(), packet.addr_from, 0);
+                self.processForwardedPacket(packet.payload, packet.addr_from, 0);
             },
             .response => self.handleReturnResponse(packet, metadata),
         }
     }
 
     /// 入口 Worker 只发送与此前请求转发记录匹配的回程响应，避免隧道成为 UDP 反射器。
-    fn handleReturnResponse(self: *Self, packet: *const migration.ForwardPacket, metadata: migration.TunnelMetadata) void {
+    fn handleReturnResponse(self: *Self, packet: *const handoff.ForwardPacket, metadata: handoff.TunnelMetadata) void {
         const tracker = if (self.return_tracker) |*value| value else return;
         if (!tracker.isGranted(packet.addr_from, metadata, quic.c.currentTime())) return;
-        self.io_loop.send(packet.bytes(), packet.addr_from) catch |err| {
+        self.io_loop.send(packet.payload, packet.addr_from) catch |err| {
             err_handler.reportError(.transport, "L4 return UDP send failed", err);
         };
     }
@@ -305,20 +254,10 @@ pub const ServerDriver = struct {
         self.processQuicEvents();
     }
 
-    /// QUIC 头部第一个字节的最高位是 header form：1 = 长包头，0 = 短包头。
-    ///
-    /// 只有短包头（1-RTT）包必定携带服务端签发的 CID，因此只有它的 CID 能被
-    /// 当作权威的归属信息，理由见 routeInbound。
-    fn isShortHeader(data: []const u8) bool {
-        if (data.len == 0) return false;
-        return (data[0] & 0x80) == 0;
-    }
-
-    /// 从 UDP 包里解析 CID v1 并还原 node/Worker 归属；无法识别时返回 null。
+    /// 只从短包头读取网关固定长度的 CID。长包头交给当前节点的 picoquic 处理。
     fn packetOwner(data: []const u8) ?cluster_cid.Fields {
-        var dcid = std.mem.zeroes(quic.c.ConnectionId);
-        if (!quic.c.parseDcid(data, &dcid)) return null;
-        return cluster_cid.parse(dcid.id[0..dcid.id_len]);
+        if (data.len < 1 + cluster_cid.length or data[0] & 0x80 != 0) return null;
+        return cluster_cid.parse(data[1..][0..cluster_cid.length]);
     }
 
     /// Called once after a UDP burst and on protocol deadlines.
@@ -329,64 +268,12 @@ pub const ServerDriver = struct {
     fn processQuicEvents(self: *Self) void {
         const path: ?packet_pump.ReturnPath = if (self.return_tracker) |*tracker| .{
             .tracker = tracker,
-            .sender = self.forward_sender.?,
-            .worker_id = self.worker_id,
+            .sender = self.listener.sender().?,
+            .worker_id = self.endpoint.owner.worker_id,
         } else null;
-        self.pump.drive(&self.endpoint, &self.io_loop, path);
+        self.pump.drive(self.endpoint, &self.io_loop, path);
     }
 
-    // ========================================================================
-    // Endpoint 回调 -> 上层用户回调
-    //
-    // 这三个函数只做类型还原与转交，不含任何决策；名字与 on_* 字段一一对应。
-    //
-    // 共同约束：conn 指向 endpoint.zig 回调栈上的临时包装（Connection.fromRaw），
-    // 只在本次调用期内有效。上层要长期持有连接必须存 conn.inner 这个 C 句柄
-    // ——它才是全局唯一且稳定的（worker/connection.zig 的 ConnectionManager 即以它为键）。
-    // ========================================================================
-
-    /// 握手完成。只对应 picoquic 的 .ready 事件，.almost_ready 已被 endpoint.zig 过滤，
-    /// 因此进到上层时连接一定可以立即收发。
-    fn emitConnection(ctx: ?*anyopaque, conn: *QUICConnection) void {
-        const self = castSelf(ctx.?);
-        if (self.on_connection) |cb| cb(self.user_context, conn);
-    }
-
-    /// 流数据到达。同时覆盖 .stream_data 与 .stream_fin 两个事件，用 fin 区分；
-    /// fin 为 true 时 data 可能为空（对端只关流不带数据）。
-    ///
-    /// data 借用 picoquic 内部缓冲，回调返回即失效，上层要留存必须自己复制。
-    fn emitStreamData(ctx: ?*anyopaque, conn: *QUICConnection, sid: u64, data: []const u8, fin: bool) void {
-        const self = castSelf(ctx.?);
-        if (self.on_stream_data) |cb| cb(self.user_context, conn, sid, data, fin);
-    }
-
-    fn emitStreamControl(ctx: ?*anyopaque, conn: *QUICConnection, sid: u64, event: QUICCallbackEvent) void {
-        const self = castSelf(ctx.?);
-        if (self.on_stream_control) |cb| cb(self.user_context, conn, sid, event);
-    }
-
-    /// 收到一个 QUIC DATAGRAM（不可靠通路，设计文档 §6）。
-    ///
-    /// 没有 stream_id、没有 fin：datagram 不属于任何流，一个包就是一个完整单元，
-    /// 因此也不需要残帧重组。data 同样借用 picoquic 内部缓冲，回调返回即失效。
-    fn emitDatagram(ctx: ?*anyopaque, conn: *QUICConnection, data: []const u8) void {
-        const self = castSelf(ctx.?);
-        if (self.on_datagram) |cb| cb(self.user_context, conn, data);
-    }
-
-    /// 连接终止。.close / .application_close / .stateless_reset 三种事件共用此路径，
-    /// 由 event 区分原因。
-    ///
-    /// picoquic 在本回调返回后就会释放 cnx 对象，上层必须在这里清掉所有指向该连接的
-    /// 引用（在途请求映射、连接表等），否则后续回程路径会拿到野指针。
-    fn emitConnectionClose(ctx: ?*anyopaque, conn: *QUICConnection, event: QUICCallbackEvent) void {
-        const self = castSelf(ctx.?);
-        if (self.on_connection_close) |cb| cb(self.user_context, conn, event);
-    }
-
-    /// 把 Endpoint/IoLoop 回传的类型擦除上下文还原为 Driver 自身。
-    /// ctx 恒为 start() 注册的 self，因此不做空判断。
     inline fn castSelf(ctx: *anyopaque) *Self {
         return @as(*Self, @ptrCast(@alignCast(ctx)));
     }
@@ -397,6 +284,10 @@ test "packet owner parses CID v1 node and Worker" {
     var packet: [1 + cluster_cid.length]u8 = undefined;
     packet[0] = 0x40;
     @memcpy(packet[1..], &encoded);
+    for (0..packet.len) |size| try std.testing.expect(ServerDriver.packetOwner(packet[0..size]) == null);
+    packet[0] = 0xc0;
+    try std.testing.expect(ServerDriver.packetOwner(&packet) == null);
+    packet[0] = 0x40;
     const owner = ServerDriver.packetOwner(&packet).?;
     try std.testing.expectEqual(@as(u16, 513), owner.node_id);
     try std.testing.expectEqual(@as(u8, 7), owner.worker_id);
@@ -413,13 +304,13 @@ test "packet owner parses CID v1 node and Worker" {
 // 授权必须精确到 node + worker。
 test "l4_lb mode wires response grants and owner routes" {
     const Recorder = struct {
-        kind: ?migration.TunnelKind = null,
+        kind: ?handoff.TunnelKind = null,
         target_node_id: u16 = 0,
         calls: usize = 0,
 
         fn send(
             ptr: *anyopaque,
-            kind: migration.TunnelKind,
+            kind: handoff.TunnelKind,
             target_node_id: u16,
             target_worker_id: u8,
             source_worker_id: u8,
@@ -439,29 +330,28 @@ test "l4_lb mode wires response grants and owner routes" {
 
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
-    var router = try migration.LocalPacketRouter.init(std.testing.io, std.testing.allocator, 1, 4);
+    var router = try handoff.LocalPacketRouter.init(std.testing.io, std.testing.allocator, 1, 4);
     defer router.deinit();
 
     var recorder: Recorder = .{};
-    var config: QUICConfig = .{
+    const config: quic.Config = .{
         .cert_file = "server.crt",
         .key_file = "server.key",
         .bind_address = .{ 127, 0, 0, 1 },
-        .bind_port = 0,
+        .verify_cert = false,
     };
-    config.base.verify_cert = false;
 
-    var driver = try ServerDriver.init(std.testing.allocator, config, 1, 0, &loop, null, &router, .{
+    var driver = try ServerDriver.init(std.testing.allocator, config, 1, 0, &loop, null, &router, .{ .client = .{
         .ptr = &recorder,
         .return_path_enabled = true,
         .return_path_capacity = 8,
         .return_path_timeout_us = 60 * std.time.us_per_s,
         .sendFn = Recorder.send,
-    });
+    } });
     defer driver.deinit();
     // 必须 start：本测试会走到 processForwardedPacket，而定时器 completion 只在
     // start 时初始化，否则读取其状态是未定义行为。
-    driver.start();
+    driver.start(.{});
 
     const client = net.initIp4(.{ 203, 0, 113, 5 }, 40000);
     const now = quic.c.currentTime();
@@ -474,7 +364,7 @@ test "l4_lb mode wires response grants and owner routes" {
 
     try std.testing.expect(driver.routeInbound(&foreign, client, now));
     try std.testing.expectEqual(@as(usize, 1), recorder.calls);
-    try std.testing.expectEqual(migration.TunnelKind.request, recorder.kind.?);
+    try std.testing.expectEqual(handoff.TunnelKind.request, recorder.kind.?);
     try std.testing.expectEqual(@as(u16, 2), recorder.target_node_id);
 
     // 授权必须精确到 node + worker：只有 CID 指向的那个 Worker 能回包。
@@ -485,11 +375,11 @@ test "l4_lb mode wires response grants and owner routes" {
 
     // owner 侧：收到 request 隧道包后必须记住响应要回到哪个入口。
     try std.testing.expect(tracker.lookupRoute(client, now) == null);
-    const inbound = try migration.ForwardPacket.initTunnel(&foreign, client, .{
-        .kind = .request,
-        .source_node_id = 7,
-        .source_worker_id = 1,
-    });
+    const inbound: handoff.ForwardPacket = .{
+        .payload = &foreign,
+        .addr_from = client,
+        .tunnel = .{ .kind = .request, .source_node_id = 7, .source_worker_id = 1 },
+    };
     driver.handleHandoffPacket(&inbound);
     const route = tracker.lookupRoute(client, quic.c.currentTime()).?;
     try std.testing.expectEqual(@as(u16, 7), route.node_id);
@@ -523,7 +413,7 @@ fn runLoopbackHandshake(placement_hint: ?[cluster_cid.length]u8) !bool {
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
 
-    var router = try migration.LocalPacketRouter.init(std.testing.io, std.testing.allocator, 1, 4);
+    var router = try handoff.LocalPacketRouter.init(std.testing.io, std.testing.allocator, 1, 4);
     defer router.deinit();
 
     const Probe = struct {
@@ -544,13 +434,12 @@ fn runLoopbackHandshake(placement_hint: ?[cluster_cid.length]u8) !bool {
     };
     var probe: Probe = .{};
 
-    var server_config: QUICConfig = .{
+    const server_config: quic.Config = .{
         .cert_file = "server.crt",
         .key_file = "server.key",
         .bind_address = .{ 127, 0, 0, 1 },
-        .bind_port = 0,
+        .verify_cert = false,
     };
-    server_config.base.verify_cert = false;
 
     var driver = try ServerDriver.init(
         std.testing.allocator,
@@ -560,25 +449,22 @@ fn runLoopbackHandshake(placement_hint: ?[cluster_cid.length]u8) !bool {
         &loop,
         null,
         &router,
-        null,
+        .{ .client = null },
     );
     defer driver.deinit();
-    driver.setCallbacks(&probe, Probe.onServerConnection, null, null);
-    driver.start();
+    driver.start(.{ .context = &probe, .on_ready = Probe.onServerConnection });
 
     const server_port = driver.io_loop.getLocalAddr().getPort();
     try std.testing.expect(server_port != 0);
 
-    var client_config: QUICConfig = .{
+    const client_config: quic.Config = .{
         .bind_address = .{ 127, 0, 0, 1 },
-        .bind_port = 0,
+        .verify_cert = false,
     };
-    client_config.base.verify_cert = false;
 
     var client = try AsyncClient.init(std.testing.allocator, client_config, &loop);
     defer client.deinit();
-    client.setCallbacks(&probe, Probe.onClientConnection, null, null);
-    client.start();
+    client.start(.{ .context = &probe, .on_ready = Probe.onClientConnection });
 
     _ = try client.connectAddress(net.initIp4(.{ 127, 0, 0, 1 }, server_port), "localhost", placement_hint);
 
@@ -612,4 +498,36 @@ test "server and client complete a real QUIC handshake" {
 test "a client-chosen 12-byte CID v1 as initial DCID still completes the handshake" {
     const hint = cluster_cid.encode(7, 3, .{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF });
     try std.testing.expect(try runLoopbackHandshake(hint));
+}
+
+test "a local handoff identifies the listener even for identical packet and owner" {
+    const t = std.testing;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var router = try handoff.LocalPacketRouter.init(t.io, t.allocator, 2, 4);
+    defer router.deinit();
+    const config = quic.Config{
+        .cert_file = "server.crt",
+        .key_file = "server.key",
+        .bind_address = .{ 127, 0, 0, 1 },
+        .verify_cert = false,
+    };
+    var public = try ServerDriver.init(t.allocator, config, 1, 0, &loop, null, &router, .{ .client = null });
+    defer public.deinit();
+    var peer = try ServerDriver.init(t.allocator, config, 1, 0, &loop, null, &router, .peer);
+    defer peer.deinit();
+
+    const from = net.initIp4(.{ 127, 0, 0, 1 }, 46011);
+    var wire: [1 + cluster_cid.length]u8 = undefined;
+    wire[0] = 0x40;
+    @memcpy(wire[1..], &cluster_cid.encode(1, 1, .{ 1, 2, 3, 4, 5, 6 }));
+    try t.expect(public.routeInbound(&wire, from, 100));
+    try t.expect(peer.routeInbound(&wire, from, 100));
+    for ([_]handoff.ListenerKind{ .client, .peer }) |expected| {
+        const packet = router.pop(1) orelse return error.MissingPacket;
+        try t.expectEqual(expected, packet.listener);
+        try t.expectEqualSlices(u8, &wire, packet.payload);
+        try t.expect(packet.tunnel == null);
+    }
+    try t.expect(router.pop(1) == null);
 }

@@ -1,6 +1,9 @@
 //! RFC 6455 帧边界、掩码、分片重组与控制帧。HTTP 握手见 upgrade.zig。
 const std = @import("std");
 
+pub const max_server_header_size = @import("../protocol/mod.zig").wss.max_server_header_size;
+pub const max_client_header_size = max_server_header_size + 4; // mask key
+
 pub const Opcode = enum(u4) {
     continuation = 0x0,
     binary = 0x2,
@@ -77,7 +80,7 @@ pub fn parseClientFrame(input: []u8, max_payload: usize) FrameError!ParsedFrame 
 }
 
 /// 服务端 frame 不使用 masking。返回写入 `out` 的头部切片，payload 由调用者随后发送。
-pub fn encodeServerHeader(out: *[10]u8, opcode: Opcode, fin: bool, payload_len: usize) ![]const u8 {
+pub fn encodeServerHeader(out: *[max_server_header_size]u8, opcode: Opcode, fin: bool, payload_len: usize) ![]const u8 {
     if (@intFromEnum(opcode) >= 0x8 and (!fin or payload_len > 125)) return error.InvalidControlPayload;
     out[0] = (if (fin) @as(u8, 0x80) else 0) | @intFromEnum(opcode);
     if (payload_len <= 125) {
@@ -181,7 +184,7 @@ test "message assembler permits control frames between binary fragments" {
 }
 
 test "server frame headers are unmasked and use canonical lengths" {
-    var header: [10]u8 = undefined;
+    var header: [max_server_header_size]u8 = undefined;
     const small = try encodeServerHeader(&header, .binary, true, 12);
     try std.testing.expectEqualSlices(u8, &.{ 0x82, 12 }, small);
     const medium = try encodeServerHeader(&header, .binary, true, 126);

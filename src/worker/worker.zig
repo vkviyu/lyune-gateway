@@ -9,7 +9,6 @@ const reactor = @import("../reactor/mod.zig");
 const ServerDriver = reactor.server.ServerDriver;
 const backend = @import("../backend/mod.zig");
 const quic = @import("../quic/mod.zig");
-const QUICConfig = quic.config.QUICConfig;
 const client_session = @import("../session/mod.zig");
 const peer_link = @import("peer_link.zig");
 const egress = @import("egress.zig");
@@ -29,7 +28,7 @@ const metrics_interval_us = 60 * std.time.us_per_s;
 /// ——它是从哪个 socket 进来的。
 pub const PeerListener = struct {
     /// 集群监听器的 QUIC 配置；必须已开 `require_client_auth` 与 `verify_cert`。
-    config: QUICConfig,
+    config: quic.Config,
     /// 本 Worker 独占的集群 reuseport socket；null 表示由 IoLoop 自建（单 Worker）。
     socket_fd: ?std.posix.socket_t = null,
 };
@@ -41,7 +40,7 @@ pub const GatewayWorker = struct {
     event_loop: *xev.Loop,
 
     plane: DataPlane,
-    maintenance: Maintenance = .{},
+    maintenance: Maintenance,
     handoff_async: xev.Async,
     handoff_completion: xev.Completion = undefined,
     message_async: xev.Async,
@@ -55,10 +54,6 @@ pub const GatewayWorker = struct {
     maintenance_due: bool = false,
     maintenance_timer: xev.Timer,
     maintenance_timer_completion: xev.Completion = undefined,
-    maintenance_interval_ms: u64,
-    /// 事件循环是否仍应继续；停机时由本 Worker 线程清零。
-    /// 用原子类型是为了让 pub 的 stop() 在被跨线程调用时也定义良好。
-    running: std.atomic.Value(bool) = .init(false),
     /// drain 截止时刻（微秒）；0 表示尚未进入 drain。
     drain_deadline_us: u64 = 0,
     /// drain 等待上限（微秒）。
@@ -70,7 +65,8 @@ pub const GatewayWorker = struct {
     last_metrics_at_us: u64 = 0,
 
     pub const Options = struct {
-        config: QUICConfig,
+        config: quic.Config,
+        wss_port: ?u16 = null,
         worker_id: u8,
         realms: *const foundation.realm.Table,
         backend_poll_interval_ms: u64,
@@ -105,7 +101,7 @@ pub const GatewayWorker = struct {
             event_loop,
             options.socket_fd,
             coordinator.packetRouter(),
-            coordinator.forwardSender(),
+            .{ .client = coordinator.forwardSender() },
         );
         errdefer server_driver.deinit();
 
@@ -122,7 +118,7 @@ pub const GatewayWorker = struct {
                 event_loop,
                 listener.socket_fd,
                 coordinator.packetRouter(),
-                coordinator.forwardSender(),
+                .peer,
             );
         }
         errdefer if (peer_driver) |*driver| driver.deinit();
@@ -159,28 +155,22 @@ pub const GatewayWorker = struct {
             .peer_driver = peer_driver,
             .peer_links = peer_links,
             .maintenance_timer = maintenance_timer,
-            .maintenance_interval_ms = options.backend_poll_interval_ms,
-            .drain_timeout_us = @min(config.base.idle_timeout_ms *| std.time.us_per_ms, max_drain_timeout_us),
+            .maintenance = Maintenance.init(config.max_connections, options.backend_poll_interval_ms),
+            .drain_timeout_us = @min(config.idle_timeout_ms *| std.time.us_per_ms, max_drain_timeout_us),
             .plane = try DataPlane.init(allocator, .{
                 .now_us = quic.c.currentTime,
                 .coordinator = coordinator,
                 .worker_id = thread_id,
                 .realms = options.realms,
-                .client_port = config.bind_port,
-                .max_connections = config.base.max_connections,
-                .max_datagram_frame_size = config.base.max_datagram_frame_size,
+                .redirect_ports = .{ .raw_quic = config.bind_port, .wss = options.wss_port },
+                .max_connections = config.max_connections,
+                .max_datagram_frame_size = config.max_datagram_frame_size,
             }, backend.TransportRegistry.init(allocator)),
         };
     }
 
-    /// 释放资源。释放顺序是有约束的，不能随意调换：
-    ///
-    /// 1. 先摘掉交接队列的 notifier——别的 Worker 线程持有它，摘掉之后才能保证
-    ///    没有人再碰本对象的 handoff_async。
-    /// 2. server_driver 必须早于 event_loop：它的 completion 都挂在这条 loop 上。
+    /// run 返回前已解除所有跨线程通知。先销毁驱动，再释放承载 completion 的 loop。
     pub fn deinit(self: *Self) void {
-        self.plane.coordinator.packetRouter().setNotifier(self.plane.worker_id, null) catch {};
-        self.plane.coordinator.messageRouter().setNotifier(self.plane.worker_id, null) catch {};
         self.plane.deinit();
         self.maintenance_timer.deinit();
         self.message_async.deinit();
@@ -195,26 +185,17 @@ pub const GatewayWorker = struct {
     /// 启动工作循环，阻塞直到事件循环被停掉（见 pollShutdown）。
     ///
     /// 启动顺序有约束：
-    /// - running 必须最先置位，两个定时/唤醒回调都靠它决定 rearm 还是 disarm。
     /// - notifier 与 handoff_async.wait 必须早于 workerStarted：一旦对外宣告本
     ///   Worker 在跑，别的线程随时可能往交接队列 push 并调 notify。
-    /// - setCallbacks 必须早于 server_driver.start()，否则握手完成的连接无处上报。
     pub fn run(self: *Self) !void {
-        self.running.store(true, .release);
-        defer self.running.store(false, .release);
-
-        try self.plane.coordinator.packetRouter().setNotifier(self.plane.worker_id, .{
-            .ptr = self,
-            .notifyFn = notifyPacketHandoff,
-        });
-        defer self.plane.coordinator.packetRouter().setNotifier(self.plane.worker_id, null) catch {};
+        const packets = self.plane.coordinator.packetRouter();
+        const messages = self.plane.coordinator.messageRouter();
+        const id = self.plane.worker_id;
+        try packets.setNotifier(id, &self.handoff_async);
+        defer packets.setNotifier(id, null) catch unreachable;
         self.handoff_async.wait(self.event_loop, &self.handoff_completion, Self, self, handoffCallback);
-
-        try self.plane.coordinator.messageRouter().setNotifier(self.plane.worker_id, .{
-            .ptr = self,
-            .notifyFn = notifyMessageHandoff,
-        });
-        defer self.plane.coordinator.messageRouter().setNotifier(self.plane.worker_id, null) catch {};
+        try messages.setNotifier(id, &self.message_async);
+        defer messages.setNotifier(id, null) catch unreachable;
         self.message_async.wait(self.event_loop, &self.message_completion, Self, self, messageCallback);
 
         try self.plane.coordinator.workerStarted(self.plane.worker_id);
@@ -223,22 +204,27 @@ pub const GatewayWorker = struct {
         // The runtime has reached its final address. No callback captures a
         // pointer to a temporary worker returned by init.
         if (self.peer_links) |*links| self.plane.peer_links = links;
-        self.server_driver.setCallbacks(&self.plane, bindings.handleNewConnection, bindings.handleStreamData, bindings.handleConnectionClose);
-        self.server_driver.setStreamControlCallback(bindings.handleStreamControl);
-        self.server_driver.setDatagramCallback(bindings.handleDatagram);
-        if (self.peer_driver) |*driver| {
-            driver.setCallbacks(&self.plane, bindings.handlePeerConnection, bindings.handleStreamData, bindings.handleConnectionClose);
-            driver.setStreamControlCallback(bindings.handleStreamControl);
-        }
-
-        self.server_driver.start();
+        self.server_driver.start(.{
+            .context = &self.plane,
+            .on_ready = bindings.handleNewConnection,
+            .on_stream_data = bindings.handleStreamData,
+            .on_stream_control = bindings.handleStreamControl,
+            .on_datagram = bindings.handleDatagram,
+            .on_close = bindings.handleConnectionClose,
+        });
         if (self.session_acceptor) |acceptor| try acceptor.start();
         if (self.peer_driver) |*driver| {
-            driver.start();
+            driver.start(.{
+                .context = &self.plane,
+                .on_ready = bindings.handlePeerConnection,
+                .on_stream_data = bindings.handleStreamData,
+                .on_stream_control = bindings.handleStreamControl,
+                .on_close = bindings.handleConnectionClose,
+            });
             std.log.info("[CLUSTER] peer listener started on worker {}", .{self.plane.worker_id});
         }
         self.plane.backends.start();
-        self.scheduleMaintenance(self.maintenance_interval_ms);
+        self.scheduleMaintenance(self.maintenance.interval_ms);
 
         std.log.info("GatewayWorker loop running...", .{});
 
@@ -246,7 +232,7 @@ pub const GatewayWorker = struct {
         // picoquic callbacks. Multiple responses share one client-side flush.
         while (!self.event_loop.stopped()) {
             try self.event_loop.run(.once);
-            if (!self.running.load(.acquire)) break;
+            if (self.event_loop.stopped()) break;
             responses.drainReady(&self.plane);
             // Consume replies before expiring exchanges from the same turn.
             if (self.maintenance_due) {
@@ -256,18 +242,6 @@ pub const GatewayWorker = struct {
             // Also covers peer deliveries, cross-worker handoffs and rehome.
             self.server_driver.flushApplicationWrites();
         }
-    }
-
-    /// 停止收发：清掉 running 并把 socket 从事件循环注销。
-    ///
-    /// 注意它不退出事件循环——真正的 loop.stop() 在 pollShutdown 里，因为要等
-    /// 存量连接 drain 完。running 用原子类型正是为了让本函数在被其他线程调用时
-    /// 也定义良好（当前生产路径只由本 Worker 线程调用）。
-    pub fn stop(self: *Self) void {
-        self.running.store(false, .release);
-        if (self.session_acceptor) |acceptor| acceptor.stopAccepting();
-        self.server_driver.stop();
-        if (self.peer_driver) |*driver| driver.stop();
     }
 
     /// Catalog and factories remain alive until the Worker stops.
@@ -297,10 +271,8 @@ pub const GatewayWorker = struct {
         if (!self.plane.coordinator.shutdownRequested()) return;
 
         if (self.drain_deadline_us == 0) {
-            // beginDrain 会广播 left 并把节点置为 draining。多 Worker 并发调用时
-            // 只有第一个成功，其余返回 InvalidState，这里忽略即可。
-            self.plane.coordinator.beginDrain() catch {};
-            self.drain_deadline_us = quic.c.currentTime() + self.drain_timeout_us;
+            if (!self.plane.coordinator.pollDrain()) return;
+            self.drain_deadline_us = quic.c.currentTime() +| self.drain_timeout_us;
             std.log.info("[SHUTDOWN] worker {} draining, up to {}ms", .{
                 self.plane.worker_id,
                 self.drain_timeout_us / std.time.us_per_ms,
@@ -312,7 +284,10 @@ pub const GatewayWorker = struct {
         if (remaining > 0 and quic.c.currentTime() < self.drain_deadline_us) return;
 
         std.log.info("[SHUTDOWN] worker {} stopping with {} connection(s) left", .{ self.plane.worker_id, remaining });
-        self.stop();
+        // 只有所属线程操作监听器和事件循环。其他线程只向 Coordinator 请求停机。
+        if (self.session_acceptor) |acceptor| acceptor.stopAccepting();
+        self.server_driver.stop();
+        if (self.peer_driver) |*driver| driver.stop();
         self.event_loop.stop();
     }
 
@@ -329,15 +304,14 @@ pub const GatewayWorker = struct {
         completion: *xev.Completion,
         result: xev.Timer.RunError!void,
     ) xev.CallbackAction {
-        _ = loop;
         _ = completion;
         _ = result catch {};
 
         const self = ud orelse return .disarm;
-        if (!self.running.load(.acquire)) return .disarm;
+        if (loop.stopped()) return .disarm;
 
         self.pollShutdown();
-        if (!self.running.load(.acquire)) return .disarm;
+        if (loop.stopped()) return .disarm;
 
         const now = quic.c.currentTime();
         if (self.session_acceptor) |acceptor| acceptor.poll(now);
@@ -347,16 +321,16 @@ pub const GatewayWorker = struct {
         self.maintenance_due = true;
         // 推进退避中的对等链路。少了它，一条进入退避的链路只能等下一次跨节点投递
         // 来唤醒——而那次投递必然先失败一回，等于每个退避周期至少损失一帧。
-        if (self.peer_links) |*links| links.poll(now);
+        if (self.peer_links) |*links| links.poll(now, self.plane.placement.view);
         // 兜底回收静默太久的流式推送会话（后端既不发 eof 也不关流的情形）。
         egress.purgeExpiredSessions(&self.plane, now);
 
-        self.scheduleMaintenance(self.maintenance_interval_ms);
+        self.scheduleMaintenance(self.maintenance.interval_ms);
         return .disarm;
     }
 
     /// 每分钟一条稳定、低基数的资源快照，供 soak 与现场诊断判断状态是否在请求结束后
-    /// 回到基线。直连指标只读线程本地计数，中继队列在低频采样时取快照。
+    /// 回到基线。交接队列按接收 Worker 计数，只有采样时才读取快照。
     fn logMetrics(self: *Self, now: u64) void {
         if (self.last_metrics_at_us != 0 and now -| self.last_metrics_at_us < metrics_interval_us) return;
         self.last_metrics_at_us = now;
@@ -364,10 +338,17 @@ pub const GatewayWorker = struct {
         const clients = self.plane.conn_manager.stats();
         const pool_stats = self.plane.backends.poolStats();
         const udp = self.server_driver.io_loop.pending.stats();
+        const packets = self.plane.coordinator.packetRouter().stats(self.plane.worker_id);
+        const messages = self.plane.coordinator.messageRouter().stats(self.plane.worker_id);
+        const pushes = &self.plane.egress.sessions;
         std.log.info(
-            "[METRICS] worker={} clients={} exchanges={} frame_spills={} inflight_routes={} inflight_auth={} backend_connections={} recv_slots={}/{} pending_backend_failures={} client_udp_pending={} client_udp_peak={} client_udp_rejected={}",
+            "[METRICS] worker={} clients={} exchanges={} frame_spills={} inflight_routes={} inflight_auth={}" ++
+                " backend_connections={} recv_slots={}/{} pending_backend_failures={}" ++
+                " client_udp_pending={} client_udp_peak={} client_udp_rejected={}" ++
+                " datagrams_in={} datagrams_dropped={} push_sessions={} push_refused={}" ++
+                " packets_enqueued={} packets_dropped={} messages_enqueued={} messages_dropped={}",
             .{
-                self.plane.conn_manager.workerId(),
+                self.plane.worker_id,
                 clients.connections,
                 clients.exchanges,
                 clients.frame_spills,
@@ -380,25 +361,28 @@ pub const GatewayWorker = struct {
                 udp.pending,
                 udp.peak,
                 udp.rejected,
+                self.plane.datagrams_in,
+                self.plane.datagrams_dropped,
+                pushes.liveCount(),
+                pushes.refused,
+                packets.enqueued,
+                packets.dropped,
+                messages.enqueued,
+                messages.dropped,
             },
+        );
+        if (self.peer_links) |*links| std.log.info(
+            "[PEER_METRICS] worker={} sent={} refused={}",
+            .{ self.plane.worker_id, links.sent, links.refused },
         );
         const relay = self.plane.backends.relayStats();
         if (relay.links > 0) std.log.info(
             "[NATS_METRICS] worker={} ready={}/{} streams={} waiting={} incoming={} outgoing={} rejected={} no_responders={} reconnects={}",
-            .{ self.plane.conn_manager.workerId(), relay.ready, relay.links, relay.active, relay.waiting, relay.incoming, relay.outgoing, relay.rejected, relay.no_responders, relay.reconnects },
+            .{ self.plane.worker_id, relay.ready, relay.links, relay.active, relay.waiting, relay.incoming, relay.outgoing, relay.rejected, relay.no_responders, relay.reconnects },
         );
     }
 
-    /// 交接队列的唤醒回调：其他 Worker push 包后调用，通过 xev.Async 唤醒本 Worker 事件循环。
-    /// 注意此函数会被别的线程调用，只能做线程安全的 async.notify。
-    fn notifyPacketHandoff(ptr: *anyopaque) void {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        self.handoff_async.notify() catch |err| {
-            err_handler.reportError(.transport, "Failed to wake packet owner Worker", err);
-        };
-    }
-
-    /// 被唤醒后在本 Worker 线程内执行：把交接队列里属于自己的包全部取走并处理。
+    /// 生产者仅负责唤醒，队列由本 Worker 在事件循环中排空。
     fn handoffCallback(
         ud: ?*Self,
         loop: *xev.Loop,
@@ -408,25 +392,20 @@ pub const GatewayWorker = struct {
         const self = ud orelse return .disarm;
         _ = result catch |err| {
             err_handler.reportError(.transport, "Packet handoff notification failed", err);
-            return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
+            return foundation.readiness.repeat(loop, completion, !loop.stopped());
         };
 
         // 一次唤醒可能对应多个积压包，循环排空；notify 可能被合并，所以不能只处理一个。
         while (self.plane.coordinator.packetRouter().pop(self.plane.worker_id)) |packet| {
-            self.server_driver.handleHandoffPacket(&packet);
+            switch (packet.listener) {
+                .client => self.server_driver.handleHandoffPacket(&packet),
+                .peer => if (self.peer_driver) |*peer| peer.handleHandoffPacket(&packet),
+            }
         }
-        return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
+        return foundation.readiness.repeat(loop, completion, !loop.stopped());
     }
 
-    /// 应用消息交接队列的唤醒回调；会被别的 Worker 线程调用，只做线程安全的 notify。
-    fn notifyMessageHandoff(ptr: *anyopaque) void {
-        const self: *Self = @ptrCast(@alignCast(ptr));
-        self.message_async.notify() catch |err| {
-            err_handler.reportError(.transport, "Failed to wake app message target Worker", err);
-        };
-    }
-
-    /// 被唤醒后在本 Worker 线程内执行：把别的 Worker 交过来的应用消息全部投递掉。
+    /// 应用消息和原始包使用独立的唤醒源，互不消费对方的通知。
     fn messageCallback(
         ud: ?*Self,
         loop: *xev.Loop,
@@ -436,13 +415,13 @@ pub const GatewayWorker = struct {
         const self = ud orelse return .disarm;
         _ = result catch |err| {
             err_handler.reportError(.transport, "App message notification failed", err);
-            return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
+            return foundation.readiness.repeat(loop, completion, !loop.stopped());
         };
 
         while (self.plane.coordinator.messageRouter().pop(self.plane.worker_id)) |message| {
-            egress.deliverHandoff(&self.plane, message.realm, message.session, message.bytes());
+            egress.deliverHandoff(&self.plane, message.realm, message.session, message.payload);
         }
-        return foundation.readiness.repeat(loop, completion, self.running.load(.acquire));
+        return foundation.readiness.repeat(loop, completion, !loop.stopped());
     }
 
     /// init 失败路径专用：关掉尚未交给 ServerDriver 的 socket。

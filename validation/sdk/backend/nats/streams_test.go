@@ -3,6 +3,7 @@
 package natsbackend_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -62,6 +63,33 @@ func upload(ctx context.Context, c *client.Client, id string) error {
 }
 
 func halves(t *testing.T, c *client.Client, s *service) {
+	t.Run("truncated request", func(t *testing.T) {
+		for _, kind := range []string{"OPEN", "DATA"} {
+			stream, err := c.Conn().OpenStreamSync(t.Context())
+			check(t, err)
+			check(t, stream.SetDeadline(time.Now().Add(3*time.Second)))
+			var wire bytes.Buffer
+			mode := protocol.ResponseRequired
+			if kind == "DATA" {
+				mode = protocol.ResponseNone
+			}
+			open, err := protocol.NewOpen(protocol.DestService, 2, 0, mode, 0, []byte("head"))
+			check(t, err)
+			check(t, protocol.WriteFrame(&wire, open))
+			if kind == "DATA" {
+				tail, err := protocol.NewData(protocol.FlagEOF, []byte("tail"))
+				check(t, err)
+				check(t, protocol.WriteFrame(&wire, tail))
+			}
+			_, err = stream.Write(wire.Bytes()[:wire.Len()-1])
+			check(t, err)
+			check(t, stream.Close())
+			if _, err = protocol.ReadFrame(stream); !client.RemoteStreamError(err) {
+				t.Fatalf("truncated %s should reset its response, got %v", kind, err)
+			}
+			request(t, c, 0, "still-live", "7:still-live")
+		}
+	})
 	for _, scenario := range []string{"early", "stop", "one-way", "partial"} {
 		t.Run(scenario, func(t *testing.T) {
 			stream, err := c.Conn().OpenStreamSync(t.Context())

@@ -87,7 +87,7 @@ test "a peer node may deliver but may not request" {
     try std.testing.expectEqual(@as(usize, 0), recorder.opened);
 
     // `.gateway` 同样越权：kick / 组成员变更的权威在后端，不在别的网关节点。
-    const command = try encoder.encodeKickOff("nope");
+    const command = try encoder.encodeControlFrame(.kick_off, "nope");
     try std.testing.expectEqual(
         dispatch.FrameOutcome.close_connection,
         dispatch.dispatchFrame(&worker, &ctx, 12, try codec.parseExactFrame(command)),
@@ -113,7 +113,7 @@ test "a peer delivery is scoped by the realm in its frame header" {
     // realm 不匹配时就查不到链，根本走不到 streamWrite。
     const victim_ctx = try worker.conn_manager.addSession(quic.session.init(@ptrFromInt(0x2000)), 7);
     worker.conn_manager.bindDest(victim_ctx.session_handle, 42);
-    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.destCount(7, 42));
+    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.destConnections(7, 42).count());
 
     var ctx = testPeerContext(allocator, 0x1000);
     defer ctx.deinit();
@@ -130,8 +130,8 @@ test "a peer delivery is scoped by the realm in its frame header" {
     );
 
     // realm 7 那条连接毫发无损：realm 8 的链上一个成员都没有。
-    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.destCount(8, 42));
-    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.destCount(7, 42));
+    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.destConnections(8, 42).count());
+    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.destConnections(7, 42).count());
 }
 
 // 跨节点一跳 + 节点内一跳，总跳数被结构性地限死在 2。
@@ -148,8 +148,7 @@ test "a peer delivery may take one intra-node hop but never leaves the node agai
 
     // 挑一个 home 在 Worker 1 的 dest_id，并让选址视图里有第二个节点——
     // 若 local_only 没生效，这一帧就会被同时发给那个节点。
-    var elsewhere: u64 = 1;
-    while (worker.placement.view.isHome(test_realm, elsewhere)) : (elsewhere += 1) {}
+    const elsewhere = try fixture.destinationForWorker(worker.placement.view, 1);
     worker.placement.current[0] = 1;
     worker.placement.current[1] = 2;
     worker.placement.view.nodes = worker.placement.current[0..2];
@@ -160,7 +159,9 @@ test "a peer delivery may take one intra-node hop but never leaves the node agai
     var frame_buf: [256]u8 = undefined;
     var body_buf: [128]u8 = undefined;
     const delivery = try testPeerLinkFrame(&frame_buf, &body_buf, test_realm, &[_]u64{elsewhere}, "hello", protocol.frame.Flags.last());
-    _ = dispatch.dispatchFrame(&worker, &ctx, 4, try codec.parseExactFrame(delivery));
+    const parsed = try codec.parseExactFrame(delivery);
+    try std.testing.expectEqual(dispatch.FrameOutcome.continue_stream, dispatch.dispatchFrame(&worker, &ctx, 4, parsed));
+    try std.testing.expectEqual(dispatch.FrameOutcome.stop_stream, dispatch.dispatchFrame(&worker, &ctx, 4, parsed));
 
     // 节点内那一跳发生了。
     const handed = coordinator.messageRouter().pop(1);
@@ -168,9 +169,31 @@ test "a peer delivery may take one intra-node hop but never leaves the node agai
     try std.testing.expectEqual(test_realm, handed.?.realm);
 
     // 而它再被消费时不会又转投一次——`deliverHandoff` 只做本地投递。
-    egress.deliverHandoff(&worker, handed.?.realm, handed.?.session, handed.?.bytes());
+    egress.deliverHandoff(&worker, handed.?.realm, handed.?.session, handed.?.payload);
     try std.testing.expect(coordinator.messageRouter().pop(0) == null);
     try std.testing.expect(coordinator.messageRouter().pop(1) == null);
+}
+
+test "a completed peer delivery ignores another OPEN but returns stream credit on a separate FIN" {
+    const exchange = @import("exchange.zig");
+    var f = exchange.Fixture{};
+    try f.init();
+    defer f.deinit();
+    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    ctx.peer_node = true;
+    var sink = exchange.Trace{};
+    const receiver = try f.handler.accept(sink.session(), null);
+    f.worker.conn_manager.bindDest(receiver, 42);
+
+    var frame_buf: [128]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+    const delivery = try testPeerLinkFrame(&frame_buf, &body_buf, test_realm, &.{42}, "hello", .last());
+    f.handler.streamData(f.session, 4, delivery, false);
+    try sink.expect(.write, 1, delivery, true);
+    try f.client.quiet();
+    f.handler.streamData(f.session, 4, delivery, true);
+    try sink.quiet();
+    try f.client.expect(.write, 4, &.{}, true);
 }
 
 // 对等节点也能开流式会话：那条链路流就是会话身份（设计文档 §5.3）。
@@ -191,8 +214,7 @@ test "a peer node streaming session carries its id in the envelope, not the fram
     defer worker.deinit();
 
     // 挑一个 home 在另一个 Worker 上的 dest_id，这样节点内那一跳一定发生。
-    var elsewhere: u64 = 1;
-    while (worker.placement.view.isHome(test_realm, elsewhere)) : (elsewhere += 1) {}
+    const elsewhere = try fixture.destinationForWorker(worker.placement.view, 1);
 
     var ctx = testPeerContext(allocator, 0x1100);
     defer ctx.deinit();
@@ -207,7 +229,7 @@ test "a peer node streaming session carries its id in the envelope, not the fram
     );
 
     try std.testing.expectEqual(@as(usize, 1), worker.egress.sessions.liveCount());
-    const session_id = ctx.inboundExchange(4).?.push_session;
+    const session_id = ctx.inboundExchange(4).?.input.peer;
     try std.testing.expect(session_id != 0);
 
     const first = coordinator.messageRouter().pop(1).?;
@@ -225,9 +247,140 @@ test "a peer node streaming session carries its id in the envelope, not the fram
     const second = coordinator.messageRouter().pop(1).?;
     try std.testing.expectEqual(session_id, second.session);
 
-    // eof 收掉会话；条目留着当"这条流用过了"的凭据，会话号清零，免得收尾路径
-    // 再去作废一个已经正常结束的会话。
+    // EOF 后只能等待传输 FIN，不再持有已结束的推送会话。
     try std.testing.expectEqual(@as(usize, 0), worker.egress.sessions.liveCount());
-    try std.testing.expectEqual(@as(u64, 0), ctx.inboundExchange(4).?.push_session);
-    try std.testing.expect(ctx.inboundExchange(4).?.input_complete);
+    try std.testing.expect(ctx.inboundExchange(4).?.input == .complete);
+}
+
+test "large node IDs route after the peer handshake and recycle bidirectional stream credit" {
+    const t = std.testing;
+    const ca = t.environ.getPosix("LYUNE_PEER_TEST_CA") orelse return error.SkipZigTest;
+    const xev = @import("xev");
+    const foundation = @import("../../foundation/mod.zig");
+    const Coordinator = @import("../../control/mod.zig").Coordinator;
+    const Server = @import("../../reactor/mod.zig").server.ServerDriver;
+    const PeerLinks = @import("../peer_link.zig").PeerLinks;
+    const RouteSet = @import("../delivery/routes.zig").RouteSet;
+    const remote = foundation.placement.Location{ .node_id = 1500, .worker_id = 0 };
+    const local = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 0);
+    const bindings = @import("../bindings.zig");
+    var destination = try testCoordinator(t.allocator);
+    defer destination.deinit();
+    try destination.start();
+    defer destination.stop();
+    var receiver = try testWorker(t.allocator, &destination, null);
+    defer receiver.deinit();
+    var sink = @import("exchange.zig").Trace{};
+    const target = try receiver.conn_manager.addSession(sink.session(), 0x1234);
+    receiver.conn_manager.bindDest(target.session_handle, 42);
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var coordinator = try Coordinator.init(t.io, t.allocator, .{
+        .cluster_enabled = true,
+        .node_id = 1,
+        .max_nodes = 2048,
+        .worker_count = 1,
+        .handoff_queue_capacity = 4,
+        .secret = "0123456789abcdef",
+        .advertise_address = local,
+        .forward_address = local,
+    });
+    defer coordinator.deinit();
+    const config = quic.Config{
+        .cert_file = t.environ.getPosix("LYUNE_PEER_TEST_CERT") orelse return error.MissingPeerTestCertificate,
+        .key_file = t.environ.getPosix("LYUNE_PEER_TEST_KEY") orelse return error.MissingPeerTestKey,
+        .root_cert_file = ca,
+        .bind_address = .{ 127, 0, 0, 1 },
+        .require_client_auth = true,
+        .initial_max_streams_bidi = 8,
+    };
+    var server = try Server.init(t.allocator, config, remote.node_id, 0, &loop, null, &coordinator.packet_router, .peer);
+    defer server.deinit();
+    server.start(.{
+        .context = &receiver,
+        .on_ready = bindings.handlePeerConnection,
+        .on_stream_data = bindings.handleStreamData,
+        .on_stream_control = bindings.handleStreamControl,
+        .on_close = bindings.handleConnectionClose,
+    });
+    const addr = server.io_loop.getLocalAddr();
+    try coordinator.membership_runner.?.swim.addPeer(remote.node_id, addr);
+    var links = try PeerLinks.init(t.allocator, &loop, &coordinator, config, .{ .peer_port = addr.getPort() });
+    defer links.deinit();
+    var worker = try testWorker(t.allocator, &coordinator, null);
+    defer worker.deinit();
+    worker.peer_links = &links;
+    worker.placement.update(coordinator.nodeSnapshot(worker.placement.scratch), 1);
+
+    const view = worker.placement.view;
+    const routes = RouteSet.all(view, &worker.egress.target_nodes);
+    try t.expect(routes.contains(view, remote));
+    var frame: [128]u8 = undefined;
+    var body: [64]u8 = undefined;
+    const open = try testPeerLinkFrame(&frame, &body, 0, &.{42}, "push", .last());
+    const cold = routes.send(&worker, 0x1234, open, null);
+    try t.expectEqual(0, cold.count());
+
+    // A cold send starts the connection, without queueing that message for replay.
+    var accepted = false;
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (!accepted) {
+            const sent = routes.send(&worker, 0x1234, open, null);
+            accepted = sent.contains(view, remote);
+        }
+        if (sink.calls != 0) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expect(accepted and sink.fin);
+    try t.expectEqual(1, links.sent);
+    const incoming = try codec.parseExactFrame(sink.bytes[0..sink.len]);
+    try t.expectEqual(0x1234, incoming.header.realmHint().?);
+    try t.expectEqualSlices(u8, (try codec.parseExactFrame(open)).body, incoming.body);
+
+    // A warm peer link can accept a write, but controls must never use it.
+    {
+        var recorder = StreamRecorder{};
+        const token = connection.ConnToken{ .node_id = remote.node_id, .worker_id = 0, .slot = 42, .generation = 1 };
+        var cmd_buf: [128]u8 = undefined;
+        var payload: [64]u8 = undefined;
+        const kick = try fixture.testControlFrame(&cmd_buf, &payload, .kick_off, &.{token.encode()}, .{ .eof = true, .report = true });
+        egress.handlePush(&worker, recorder.transport(), 0x1234, fixture.testPushEvent(1, kick));
+        const report = try codec.parseExactFrame(recorder.lastWrite());
+        const missed = try protocol.body.TokenList.decode(report.body);
+        try t.expectEqual(1, missed.count);
+        try t.expectEqual(token.encode(), missed.get(0));
+        const len = try protocol.body.GroupBinding.encode(&payload, 42, &.{token.encode()});
+        var control = codec.FrameEncoder.init(&cmd_buf);
+        for ([_]protocol.frame.ControlType{ .join_group, .leave_group }, 0..) |ctrl, i| {
+            const cmd = try control.encodeControlFrame(ctrl, payload[0..len]);
+            egress.handlePush(&worker, recorder.transport(), 0x1234, fixture.testPushEvent(5 + i * 4, cmd));
+        }
+        try t.expectEqual(1, links.sent);
+    }
+
+    // A single delivery cannot prove credit is returned. Use the production
+    // receiver and cross multiple windows with both single and streaming OPENs.
+    const cnx = links.links[0].cnx orelse return error.MissingPeerConnection;
+    const params = quic.c.c.picoquic_get_transport_parameters(cnx, 0);
+    try t.expectEqual(config.initial_max_streams_bidi, params.*.initial_max_stream_id_bidir);
+    var head_buf: [128]u8 = undefined;
+    const head = try testPeerLinkFrame(&head_buf, &body, 0, &.{42}, "head", .{});
+    var tail_buf: [32]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&tail_buf);
+    const tail = try encoder.encodeData(.last(), "tail");
+    const rounds = 24;
+    for (0..rounds) |_| {
+        try t.expect(links.send(remote.node_id, 0x1234, open));
+        const session = links.beginSession(remote.node_id, 0x1234, head) orelse return error.PeerUnavailable;
+        try t.expect(links.sendOn(session, tail, true));
+    }
+    for (0..2000) |_| {
+        try loop.run(.no_wait);
+        if (sink.calls == 1 + rounds * 3) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expectEqual(1 + rounds * 3, sink.calls);
+    try t.expectEqual(0, receiver.egress.sessions.liveCount());
+    try t.expectEqual(cnx, links.links[0].cnx.?);
 }

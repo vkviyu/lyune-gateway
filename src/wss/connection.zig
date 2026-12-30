@@ -15,7 +15,7 @@ const upgrade = @import("upgrade.zig");
 const Streams = @import("streams.zig").Streams;
 
 const encrypted_buffer_size: usize = 16 * 1024;
-const max_client_frame_size = envelope.max_record_size + 14;
+const max_client_frame_size = envelope.max_record_size + websocket.max_client_header_size;
 const plain_buffer_size = @max(upgrade.max_http_head_size, max_client_frame_size);
 const close_protocol_error: u16 = 1002;
 

@@ -63,16 +63,6 @@ pub fn parse(connection_id: []const u8) ?Fields {
     };
 }
 
-/// 从合法的 v1 CID 中读取节点归属；格式不匹配时返回 null。
-pub fn nodeId(connection_id: []const u8) ?u16 {
-    return if (parse(connection_id)) |fields| fields.node_id else null;
-}
-
-/// 从合法的 v1 CID 中读取 Worker 归属；格式不匹配时返回 null。
-pub fn workerId(connection_id: []const u8) ?u8 {
-    return if (parse(connection_id)) |fields| fields.worker_id else null;
-}
-
 test "v1 CID roundtrip" {
     const encoded = encode(513, 37, .{ 1, 2, 3, 4, 5, 6 });
     const fields = parse(&encoded).?;

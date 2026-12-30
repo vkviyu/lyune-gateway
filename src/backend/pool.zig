@@ -1,5 +1,5 @@
 //! 每个 Worker 共享一组出站 QUIC 客户端、一张回调索引和一个接收池。
-//! 相同 TLS 身份、拥塞算法和空闲超时的连接共用 AsyncClient。
+//! 出站端点配置完全相同的连接共用 AsyncClient，目标地址与副本代次由各路由管理。
 //! 副本归具体路由所有，后端推送的 realm 始终来自该路由。
 const std = @import("std");
 const xev = @import("xev");
@@ -7,7 +7,6 @@ const xev = @import("xev");
 const foundation = @import("../foundation/mod.zig");
 const quic = @import("../quic/mod.zig");
 const QUICConnection = quic.connection.Connection;
-const QUICConfig = quic.config.QUICConfig;
 const reactor = @import("../reactor/mod.zig");
 const AsyncClient = reactor.client.AsyncClient;
 
@@ -115,51 +114,9 @@ pub const BackendPool = struct {
     /// 快速路径跳过 transport 遍历，失败通知以及对应的在途请求就会悬挂到超时。
     pending_failures: usize,
 
-    /// 决定"能否共用同一个 client"的那几个 TLS 参数。
-    ///
-    /// 客户端证书也在其中，而且它是这张表**最不能漏**的一项：漏掉它意味着两条配了不同
-    /// 客户端证书的路由会静默共用第一个 client，第二条路由配的证书被悄悄忽略——那正是
-    /// 一次网关向后端出示错误身份的降级，而且没有任何报错。
-    const ClientGroup = struct { identity: ClientIdentity, client: AsyncClient };
-
-    const ClientIdentity = struct {
-        alpn: [:0]const u8,
-        verify_cert: bool,
-        root_cert_file: ?[:0]const u8,
-        cert_file: ?[:0]const u8,
-        key_file: ?[:0]const u8,
-        idle_timeout_ms: u64,
-        congestion: quic.config.Config.CongestionAlgorithm,
-
-        fn eql(a: ClientIdentity, b: ClientIdentity) bool {
-            if (a.congestion != b.congestion or a.verify_cert != b.verify_cert) return false;
-            if (a.idle_timeout_ms != b.idle_timeout_ms) return false;
-            if (!std.mem.eql(u8, a.alpn, b.alpn)) return false;
-            if (!samePath(a.root_cert_file, b.root_cert_file)) return false;
-            if (!samePath(a.cert_file, b.cert_file)) return false;
-            if (!samePath(a.key_file, b.key_file)) return false;
-            return true;
-        }
-
-        fn samePath(a: ?[:0]const u8, b: ?[:0]const u8) bool {
-            if (a == null and b == null) return true;
-            const left = a orelse return false;
-            const right = b orelse return false;
-            return std.mem.eql(u8, left, right);
-        }
-
-        fn of(config: QUICConfig) ClientIdentity {
-            return .{
-                .alpn = config.base.alpn,
-                .verify_cert = config.base.verify_cert,
-                .congestion = config.base.congestion_algorithm,
-                .root_cert_file = config.base.root_cert_file,
-                .cert_file = config.cert_file,
-                .key_file = config.key_file,
-                .idle_timeout_ms = config.base.idle_timeout_ms,
-            };
-        }
-    };
+    /// Reuse the exact configuration passed to AsyncClient. A second list of
+    /// identity fields can silently omit a new credential or transport option.
+    const ClientGroup = struct { config: quic.Config, client: AsyncClient };
 
     pub fn init(allocator: std.mem.Allocator, event_loop: *xev.Loop, config: Config) !BackendPool {
         var index = try CnxIndex.init(allocator, @max(config.max_conns, 1));
@@ -194,20 +151,23 @@ pub const BackendPool = struct {
     }
 
     /// 回调和 xev completion 会保存客户端地址，单独分配以允许列表扩容。
-    pub fn acquireClient(self: *BackendPool, config: QUICConfig) !*AsyncClient {
-        const identity = ClientIdentity.of(config);
+    pub fn acquireClient(self: *BackendPool, config: quic.Config) !*AsyncClient {
         for (self.clients.items) |group| {
-            if (group.identity.eql(identity)) return &group.client;
+            if (foundation.config.eql(group.config, config)) return &group.client;
         }
         try self.clients.ensureUnusedCapacity(self.allocator, 1);
         const group = try self.allocator.create(ClientGroup);
         errdefer self.allocator.destroy(group);
-        group.* = .{ .identity = identity, .client = try AsyncClient.init(self.allocator, config, self.event_loop) };
+        group.* = .{ .config = config, .client = try AsyncClient.init(self.allocator, config, self.event_loop) };
         const client = &group.client;
         self.clients.appendAssumeCapacity(group);
-        client.setCallbacks(self, dispatchConnected, dispatchStreamData, dispatchClose);
-        client.setStreamControlCallback(dispatchStreamControl);
-        client.start();
+        client.start(.{
+            .context = self,
+            .on_ready = dispatchConnected,
+            .on_stream_data = dispatchStreamData,
+            .on_stream_control = dispatchStreamControl,
+            .on_close = dispatchClose,
+        });
         return client;
     }
 
@@ -306,6 +266,39 @@ pub const BackendPool = struct {
 // ============================================================================
 // 测试
 // ============================================================================
+
+test "pool shares equal settings across arenas and isolates identity and transport limits" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var pool = try BackendPool.init(t.allocator, &loop, .{ .max_conns = 4, .recv_slots = 4 });
+    defer pool.deinit();
+
+    const original: quic.Config = .{
+        .bind_address = .{ 127, 0, 0, 1 },
+        .root_cert_file = "server.crt",
+        .cert_file = "server.crt",
+        .key_file = "server.key",
+    };
+    const first = try pool.acquireClient(original);
+    var copy = original;
+    copy.alpn = try arena.allocator().dupeSentinel(u8, original.alpn, 0);
+    copy.cert_file = try arena.allocator().dupeSentinel(u8, original.cert_file.?, 0);
+    try t.expectEqual(first, try pool.acquireClient(copy));
+
+    var anonymous = copy;
+    anonymous.cert_file = null;
+    anonymous.key_file = null;
+    try t.expect(first != try pool.acquireClient(anonymous));
+
+    var limited = copy;
+    limited.initial_max_streams_bidi = 16;
+    try t.expect(first != try pool.acquireClient(limited));
+    try t.expectEqual(@as(usize, 3), pool.clients.items.len);
+    try t.expectEqual(first, try pool.acquireClient(original));
+}
 
 test "the cnx index survives insert, lookup and removal" {
     var index = try CnxIndex.init(std.testing.allocator, 8);

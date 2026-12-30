@@ -271,3 +271,95 @@ test "the client control helper selects the response contract" {
     const close = try codec.parseExactFrame((try envelope.decode(c.peek().?.data)).payload);
     try std.testing.expect(close.header.response_mode == .none);
 }
+
+test "invalid stream IDs cannot address the active upload or create a push" {
+    const t = std.testing;
+    const limit = @import("../session/mod.zig").StreamType.limit;
+    var client = Client.initWss(t.allocator);
+    defer client.deinit();
+    const id = try client.session.begin(.required, false, false);
+    for ([_]u64{ 2, 3, limit, limit + 1 }) |invalid| {
+        try t.expectError(error.InvalidStreamId, client.writeStream(invalid, "wrong", true));
+        try t.expectError(error.InvalidStreamId, client.session.receive(invalid, "", true));
+        try t.expectEqual(1, client.session.streams.count());
+    }
+    try client.session.checkWrite(id);
+}
+
+test "WSS cancel with zero or one free slot preserves the request for retry" {
+    const t = std.testing;
+    var c = Client.initWss(t.allocator);
+    defer c.deinit();
+    const id = try c.openStream(.{}, .required, "start", false);
+    const borrowed = c.peek().?.data;
+    const q = &c.session.events;
+    while (q.count < events.Queue.capacity) try q.push(t.allocator, .{ .id = 7, .kind = .accepted });
+    try t.expectError(error.EventQueueFull, c.cancel(id));
+    try t.expectEqual(borrowed.ptr, c.peek().?.data.ptr);
+    c.pop();
+    try t.expectError(error.EventQueueFull, c.cancel(id));
+    try t.expectEqual(events.Queue.capacity - 1, q.count);
+    try t.expectEqual(0, q.bytes);
+    try c.session.checkWrite(id);
+    c.pop();
+    try c.cancel(id);
+    try t.expectEqual(0, c.session.streams.count());
+    try t.expectEqual(events.Queue.capacity, q.count);
+    while (q.count > 2) c.pop();
+    for ([_]envelope.RecordType{ .reset, .stop }) |kind| {
+        const record = try envelope.decode(c.peek().?.data);
+        try t.expectEqual(kind, record.record_type);
+        try t.expectEqual(id, record.stream_id);
+        c.pop();
+    }
+    try t.expectEqual(0, q.bytes);
+}
+
+test "allocation failure on the second control rolls back the first" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var c = Client.initWss(failing.allocator());
+    defer c.deinit();
+    const id = try c.openStream(.{}, .required, "start", false);
+    const bytes = c.session.events.bytes;
+    failing.fail_index = failing.alloc_index + 1;
+    try t.expectError(error.OutOfMemory, c.cancel(id));
+    try t.expectEqual(1, c.session.events.count);
+    try t.expectEqual(bytes, c.session.events.bytes);
+    try c.session.checkWrite(id);
+    failing.fail_index = std.math.maxInt(usize);
+    try c.cancel(id);
+    try t.expectEqual(3, c.session.events.count);
+}
+
+test "push over the stream limit does not interrupt requests or reopen on late DATA" {
+    const t = std.testing;
+    var c = Client.initWss(t.allocator);
+    defer c.deinit();
+    const limit = @import("session.zig").max_streams;
+    for (0..limit) |_| {
+        _ = try c.request(.service, .{}, .none, "pending");
+        c.pop();
+    }
+    try t.expectError(error.TooManyStreams, c.request(.service, .{}, .none, "more"));
+    try feed(&c, .{ .record_type = .stream, .stream_id = 1, .payload = "a" });
+    try t.expectEqual(events.Kind.overflow, c.peek().?.kind);
+    try t.expectEqual(1, c.peek().?.id);
+    c.pop();
+    for ([_]envelope.RecordType{ .reset, .stop }) |kind| {
+        try t.expectEqual(kind, (try envelope.decode(c.peek().?.data)).record_type);
+        c.pop();
+    }
+    try t.expectEqual(limit, c.session.streams.count());
+    try feed(&c, .{ .record_type = .stream, .stream_id = 0, .fin = true });
+    try t.expectEqual(events.Kind.accepted, c.peek().?.kind);
+    c.pop();
+    try feed(&c, .{ .record_type = .stream, .stream_id = 1, .payload = "tail", .fin = true });
+    try t.expect(c.peek() == null);
+    var scratch: [80]u8 = undefined;
+    var enc = codec.FrameEncoder.init(&scratch);
+    const push = try enc.encodeOpen(.peer, .{}, .none, .last(), "\x00\x00next");
+    try feed(&c, .{ .record_type = .stream, .stream_id = 5, .payload = push, .fin = true });
+    try t.expectEqualStrings("next", c.peek().?.data);
+    try t.expect(try c.poll());
+}

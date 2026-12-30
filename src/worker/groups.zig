@@ -3,16 +3,16 @@
 const std = @import("std");
 const foundation = @import("../foundation/mod.zig");
 const RealmId = foundation.realm.RealmId;
-const HeadTable = @import("index.zig").HeadTable;
 
 pub const max_groups_per_connection: u8 = 8;
 
 pub const GroupIndex = struct {
     edges: []Edge,
-    table: HeadTable,
+    table: GroupChains,
     free_head: ?u32,
     quota: foundation.quota.Quota,
 
+    const GroupChains = @import("index.zig").ChainIndex(Edge, .next_in_group);
     const Edge = struct {
         realm: RealmId = 0,
         group_id: u64 = 0,
@@ -31,7 +31,7 @@ pub const GroupIndex = struct {
         for (edges, 0..) |*edge, i| {
             edge.* = .{ .next_free = if (i + 1 < capacity) @intCast(i + 1) else null };
         }
-        var table = try HeadTable.init(allocator, capacity);
+        var table = try GroupChains.init(allocator, capacity);
         errdefer table.deinit(allocator);
         return .{
             .edges = edges,
@@ -66,12 +66,7 @@ pub const GroupIndex = struct {
         self.quota.acquire(realm);
         edge.* = .{ .realm = realm, .group_id = group_id, .slot = slot, .next_of_slot = head.* };
         head.* = id;
-        if (self.table.find(realm, group_id)) |entry| {
-            edge.next_in_group = entry.head;
-            entry.head = id;
-        } else {
-            self.table.insert(realm, group_id, id);
-        }
+        self.table.prepend(realm, group_id, self.edges, id);
     }
 
     /// A live slot belongs to exactly one realm. Its head is reset on reuse.
@@ -109,27 +104,14 @@ pub const GroupIndex = struct {
     /// The caller has already unlinked the slot side.
     fn release(self: *GroupIndex, id: u32) void {
         const edge = &self.edges[id];
-        const entry = self.table.find(edge.realm, edge.group_id).?;
-        if (entry.head == id) {
-            if (edge.next_in_group) |next| {
-                entry.head = next;
-            } else {
-                self.table.remove(edge.realm, edge.group_id);
-            }
-        } else {
-            var previous = &self.edges[entry.head];
-            while (previous.next_in_group != id) {
-                previous = &self.edges[previous.next_in_group.?];
-            }
-            previous.next_in_group = edge.next_in_group;
-        }
+        self.table.unlink(edge.realm, edge.group_id, self.edges, id);
         self.quota.release(edge.realm);
         edge.* = .{ .next_free = self.free_head };
         self.free_head = id;
     }
 
     pub fn first(self: *GroupIndex, realm: RealmId, group_id: u64) ?u32 {
-        return (self.table.find(realm, group_id) orelse return null).head;
+        return self.table.first(realm, group_id);
     }
 
     pub fn nextSlot(self: *const GroupIndex, cursor: *?u32) ?u32 {

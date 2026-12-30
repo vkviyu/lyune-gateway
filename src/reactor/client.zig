@@ -9,7 +9,6 @@ const foundation = @import("../foundation/mod.zig");
 const net = foundation.net;
 const quic = @import("../quic/mod.zig");
 const quic_c = quic.c;
-const QUICConfig = quic.config.QUICConfig;
 const Endpoint = quic.endpoint.Endpoint;
 const QUICConnection = quic.connection.Connection;
 const io = @import("../io/mod.zig");
@@ -20,23 +19,14 @@ const packet_pump = @import("packet_pump.zig");
 pub const AsyncClient = struct {
     const Self = @This();
 
-    allocator: std.mem.Allocator,
-    endpoint: Endpoint,
+    alpn: [:0]const u8,
+    endpoint: *Endpoint,
     io_loop: IoLoop,
 
     pump: packet_pump.Pump = .{},
     in_protocol: bool = false,
 
-    // 用户回调
-    on_connected: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection) void = null,
-    on_stream_data: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, data: []const u8, is_fin: bool) void = null,
-    on_datagram: ?*const fn (?*anyopaque, *QUICConnection, []const u8) void = null,
-    on_stream_control: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, event: quic_c.CallbackEvent) void = null,
-    on_close: ?*const fn (ctx: ?*anyopaque, conn: *QUICConnection, event: quic_c.CallbackEvent) void = null,
-    user_context: ?*anyopaque = null,
-
     pub const Error = error{
-        InitFailed,
         ConnectFailed,
     } || Endpoint.Error || IoLoop.Error;
 
@@ -44,21 +34,18 @@ pub const AsyncClient = struct {
     /// loop: 外部传入的 xev.Loop（通常是 GatewayWorker 的 loop）
     pub fn init(
         allocator: std.mem.Allocator,
-        config: QUICConfig,
+        config: quic.Config,
         loop: *xev.Loop,
     ) Error!Self {
-        // 2. 初始化 Endpoint
-        // thread_id 传 0 即可，客户端通常不需要复杂的 CID 路由
-        var endpoint = try Endpoint.init(allocator, config, 0, null);
-        errdefer endpoint.deinit();
-        quic_c.configureClient(endpoint.getContext(), config.base.verify_cert);
+        const endpoint = try Endpoint.create(allocator, config, .{ .node_id = 1, .worker_id = 0 });
+        errdefer endpoint.destroy();
+        quic_c.configureClient(endpoint.quic_ctx, config.verify_cert);
 
-        // 3. 初始化 IoLoop (绑定随机端口)
         var io_loop = try IoLoop.init(allocator, config.bind_address, config.bind_port, loop, null);
         errdefer io_loop.deinit();
 
         return .{
-            .allocator = allocator,
+            .alpn = config.alpn,
             .endpoint = endpoint,
             .io_loop = io_loop,
         };
@@ -73,51 +60,13 @@ pub const AsyncClient = struct {
     /// 残留的连接会随 `picoquic_free` 一起销毁（不发关闭帧，对端靠空闲超时收敛）。
     pub fn deinit(self: *Self) void {
         self.io_loop.deinit();
-        self.endpoint.deinit();
+        self.endpoint.destroy();
     }
 
-    /// 设置回调
-    pub fn setCallbacks(
-        self: *Self,
-        user_context: ?*anyopaque,
-        on_connected: ?*const fn (?*anyopaque, *QUICConnection) void,
-        on_stream_data: ?*const fn (?*anyopaque, *QUICConnection, u64, []const u8, bool) void,
-        on_close: ?*const fn (?*anyopaque, *QUICConnection, quic_c.CallbackEvent) void,
-    ) void {
-        self.user_context = user_context;
-        self.on_connected = on_connected;
-        self.on_stream_data = on_stream_data;
-        self.on_close = on_close;
-    }
-
-    /// Deliver QUIC DATAGRAM payloads independently of stream events.
-    pub fn setDatagramCallback(self: *Self, callback: ?*const fn (?*anyopaque, *QUICConnection, []const u8) void) void {
-        self.on_datagram = callback;
-    }
-
-    /// 单独注册流控制事件，避免把 RESET_STREAM / STOP_SENDING 伪装成空数据 FIN。
-    pub fn setStreamControlCallback(
-        self: *Self,
-        callback: ?*const fn (?*anyopaque, *QUICConnection, u64, quic_c.CallbackEvent) void,
-    ) void {
-        self.on_stream_control = callback;
-    }
-
-    /// 启动客户端（非阻塞）
-    /// 必须在 connect 之前调用
-    pub fn start(self: *Self) void {
-        // 1. 挂载 IO 回调
+    /// 驱动和业务上下文就位后才注册 I/O，回调直接由 Endpoint 分派。
+    pub fn start(self: *Self, callbacks: quic.endpoint.Callbacks) void {
+        self.endpoint.callbacks = callbacks;
         self.io_loop.setCallbacks(self, handleUdpRecv, drive, 100);
-
-        // 2. 挂载 Endpoint 回调
-        self.endpoint.setUserData(self);
-        self.endpoint.onConnection(emitConnected);
-        self.endpoint.onStreamData(emitStreamData);
-        self.endpoint.onStreamControl(emitStreamControl);
-        self.endpoint.onDatagram(emitDatagram);
-        self.endpoint.onConnectionClose(emitClose);
-
-        // 3. 启动 IO 监听（只注册 fd 到 loop，不阻塞）
         self.io_loop.start();
     }
 
@@ -133,7 +82,7 @@ pub const AsyncClient = struct {
         if (self.in_protocol) return;
         self.in_protocol = true;
         defer self.in_protocol = false;
-        self.pump.drive(&self.endpoint, &self.io_loop, null);
+        self.pump.drive(self.endpoint, &self.io_loop, null);
     }
 
     /// A client request can be the first callback after a long loop stall.
@@ -204,14 +153,14 @@ pub const AsyncClient = struct {
 
         // 创建底层连接
         const cnx_ptr = quic_c.c.picoquic_create_cnx(
-            self.endpoint.getContext(),
+            self.endpoint.quic_ctx,
             initial_cid,
             quic_c.nullConnectionId(),
             @ptrCast(&sockaddr_storage),
             now,
             0,
             sni.ptr,
-            self.endpoint.config.base.alpn.ptr,
+            self.alpn.ptr,
             1, // client mode = 1
         ) orelse return Error.ConnectFailed;
 
@@ -240,60 +189,6 @@ pub const AsyncClient = struct {
         castSelf(ctx).flush();
     }
 
-    // =========================================================================
-    // Endpoint 回调 -> 上层用户回调
-    //
-    // 名字与 on_* 字段一一对应，只做类型还原与转交——客户端不持有连接状态，
-    // 所以没有任何需要在回调里维护的东西。
-    //
-    // 共同约束：conn 指向 endpoint.zig 回调栈上的临时包装（Connection.fromRaw），
-    // 只在本次调用期内有效；要长期持有必须存 conn.inner 这个稳定的 C 句柄。
-    // =========================================================================
-
-    /// 握手完成。只对应 picoquic 的 .ready 事件（.almost_ready 已在 endpoint.zig 过滤）。
-    ///
-    /// 调用方在 `connectAddress` 返回时就拿到了句柄，也就是说它在握手完成前就持有
-    /// 连接，但只有本回调触发之后才能真正发应用数据。
-    fn emitConnected(ctx: ?*anyopaque, conn: *QUICConnection) void {
-        const self = castSelf(ctx.?);
-        if (self.on_connected) |cb| {
-            cb(self.user_context, conn);
-        }
-    }
-
-    /// 流数据到达。同时覆盖 .stream_data 与 .stream_fin，用 is_fin 区分；
-    /// is_fin 为 true 时 data 可能为空（对端只关流不带数据）。
-    ///
-    /// data 借用 picoquic 内部缓冲，回调返回即失效。上层要留存必须自己复制——
-    /// backend/direct.zig 的 onClientStreamData 就是先 dupe 再入队。
-    fn emitStreamData(ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, data: []const u8, is_fin: bool) void {
-        const self = castSelf(ctx.?);
-        if (self.on_stream_data) |cb| {
-            cb(self.user_context, conn, stream_id, data, is_fin);
-        }
-    }
-
-    fn emitDatagram(ctx: ?*anyopaque, conn: *QUICConnection, data: []const u8) void {
-        const self = castSelf(ctx.?);
-        if (self.on_datagram) |callback| callback(self.user_context, conn, data);
-    }
-
-    fn emitStreamControl(ctx: ?*anyopaque, conn: *QUICConnection, stream_id: u64, event: quic_c.CallbackEvent) void {
-        const self = castSelf(ctx.?);
-        if (self.on_stream_control) |cb| cb(self.user_context, conn, stream_id, event);
-    }
-
-    /// 连接终止。.close / .application_close / .stateless_reset 三种事件共用此路径。
-    ///
-    /// 只转交，不做清理：连接状态归调用方，它要在自己的回调里把对应句柄置空。
-    /// 这里也**不能**调 close——仍在 picoquic 回调栈内，重入关闭会破坏它的状态机。
-    fn emitClose(ctx: ?*anyopaque, conn: *QUICConnection, event: quic_c.CallbackEvent) void {
-        const self = castSelf(ctx.?);
-        if (self.on_close) |cb| {
-            cb(self.user_context, conn, event);
-        }
-    }
-
     inline fn castSelf(ctx: *anyopaque) *Self {
         return @as(*Self, @ptrCast(@alignCast(ctx)));
     }
@@ -316,10 +211,10 @@ test "one client hosts several independent connections" {
 
     var client = try AsyncClient.init(std.testing.allocator, .{
         // 客户端角色不需要证书；这里也不会真的握手（对端不存在）。
-        .base = .{ .verify_cert = false },
+        .verify_cert = false,
     }, &loop);
     defer client.deinit();
-    client.start();
+    client.start(.{});
 
     const first = try client.connectAddress(net.initIp4(.{ 127, 0, 0, 1 }, 59001), "a.invalid", null);
     const second = try client.connectAddress(net.initIp4(.{ 127, 0, 0, 1 }, 59002), "b.invalid", null);
@@ -343,13 +238,14 @@ test "a verified client without a trust store releases every failed handshake" {
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
     var client = try AsyncClient.init(t.allocator, .{
-        .base = .{ .max_connections = 1, .verify_cert = true },
+        .max_connections = 1,
+        .verify_cert = true,
     }, &loop);
     defer client.deinit();
-    client.start();
+    client.start(.{});
     const dest = net.initIp4(.{ 127, 0, 0, 1 }, 59001);
     for (0..3) |_| {
         try t.expectError(error.ConnectFailed, client.connectAddress(dest, "localhost", null));
-        try t.expectEqual(0, quic_c.c.picoquic_current_number_connections(client.endpoint.getContext()));
+        try t.expectEqual(0, quic_c.c.picoquic_current_number_connections(client.endpoint.quic_ctx));
     }
 }

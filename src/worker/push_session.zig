@@ -62,7 +62,7 @@ pub const max_local_targets: usize = 32;
 ///
 /// 与 `max_list_targets` 同一个理由：跨节点复制一份，出口带宽也乘一份。
 /// 超限时后面那些节点掉出会话（记 warn），而不是把已经建好的部分推倒。
-pub const max_nodes: usize = 8;
+pub const max_remote_nodes: usize = 8;
 
 /// 单个 Worker 的并发流式会话上限。
 ///
@@ -72,9 +72,7 @@ pub const max_sessions: usize = 64;
 
 /// 会话的最长静默时间（微秒）。
 ///
-/// 超时是**兜底回收**，不是超时语义：正常结束靠 eof，异常结束靠后端流 FIN。
-/// 它兜的是"后端既不发 eof 也不关流"这一种——没有它，那些会话会一直占着客户端
-/// 的推送流，客户端则一直等一段永远不来的尾巴。
+/// 用于回收没有收到后续帧、EOF 或作废通知的会话，包括交接持续拥塞的情况。
 pub const idle_timeout_us: u64 = 60 * std.time.us_per_s;
 
 /// 一个本地投递目标：generation 校验过的连接标识 + 为这次会话开的那条推送流。
@@ -82,6 +80,8 @@ pub const LocalTarget = struct {
     token: ConnToken,
     stream_id: u64,
 };
+
+pub const WorkerSet = std.StaticBitSet(256);
 
 /// 一个流式推送会话在**本 Worker** 上的全部状态。
 pub const Session = struct {
@@ -100,13 +100,19 @@ pub const Session = struct {
     origin: ?inflight.StreamKey = null,
     locals: [max_local_targets]LocalTarget = undefined,
     local_len: u8 = 0,
-    nodes: [max_nodes]peer_link.Stream = undefined,
+    nodes: [max_remote_nodes]peer_link.Stream = undefined,
     node_len: u8 = 0,
     /// 受理过本会话 OPEN 的同机 Worker，下标即 worker_id。
     ///
     /// 必须记住而不是每帧重算：DATA 帧上没有目标列表，重算不出 home。
-    workers: [256]bool = @splat(false),
+    workers: WorkerSet = .initEmpty(),
+    /// 漏过 DATA 的 Worker 从 workers 移到这里，后续只能向它交接作废信号。
+    pending_aborts: WorkerSet = .initEmpty(),
     last_active: u64 = 0,
+
+    pub fn expired(self: *const Session, now: u64) bool {
+        return self.active and now -| self.last_active >= idle_timeout_us;
+    }
 
     pub fn localTargets(self: *const Session) []const LocalTarget {
         return self.locals[0..self.local_len];
@@ -124,9 +130,9 @@ pub const Session = struct {
         return true;
     }
 
-    /// 附上一个对等节点上的会话流；超过 `max_nodes` 返回 false。
+    /// 附上一个对等节点上的会话流；超过 `max_remote_nodes` 返回 false。
     pub fn addNode(self: *Session, stream: peer_link.Stream) bool {
-        if (self.node_len >= max_nodes) return false;
+        if (self.node_len >= max_remote_nodes) return false;
         self.nodes[self.node_len] = stream;
         self.node_len += 1;
         return true;
@@ -146,8 +152,7 @@ pub const Table = struct {
     /// 存着而不是每次扫表算：一次性推送的热路径上每来一帧都要先问"这条流上有会话吗"，
     /// 没有流式推送在跑时那次询问应该是一次整数比较，而不是 64 次结构体字段比较。
     live: usize = 0,
-    /// 可观测量：开过的会话数、因表满被拒的次数。
-    opened: u64 = 0,
+    /// 因表满被拒的次数。
     refused: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, worker_id: u8) !Table {
@@ -182,7 +187,6 @@ pub const Table = struct {
                 .last_active = now,
             };
             self.live += 1;
-            self.opened += 1;
             return session;
         }
         self.refused += 1;
@@ -208,24 +212,26 @@ pub const Table = struct {
         return null;
     }
 
+    /// STOP 只取消一条本地推送流。流号在不同连接（含复用后的槽位）上可以相同。
+    pub fn removeLocal(self: *Table, token: ConnToken, stream_id: u64) bool {
+        if (self.live == 0) return false;
+        for (self.sessions) |*session| {
+            if (!session.active) continue;
+            for (session.localTargets(), 0..) |target, i| {
+                if (target.stream_id != stream_id or target.token.encode() != token.encode()) continue;
+                session.local_len -= 1;
+                std.mem.copyForwards(LocalTarget, session.locals[i..session.local_len], session.locals[i + 1 .. session.local_len + 1]);
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// 释放槽位。调用方负责先收尾各条流（见 egress 的 `writeSessionFrame`/`abortSession`）。
     pub fn close(self: *Table, session: *Session) void {
         if (!session.active) return;
         session.* = .{};
         self.live -= 1;
-    }
-
-    /// 找一个已经静默超时的会话；没有则返回 null。
-    ///
-    /// 返回而不是就地清理：收尾要重置客户端那几条推送流，那需要连接管理器，
-    /// 而本表刻意不认识它。
-    pub fn expired(self: *Table, now: u64) ?*Session {
-        if (self.live == 0) return null;
-        for (self.sessions) |*session| {
-            if (!session.active) continue;
-            if (now -| session.last_active >= idle_timeout_us) return session;
-        }
-        return null;
     }
 
     pub fn liveCount(self: *const Table) usize {
@@ -306,12 +312,12 @@ test "an idle session becomes collectable" {
     defer table.deinit();
 
     const session = table.open(table.nextId(), 5, null, 1_000).?;
-    try std.testing.expect(table.expired(1_000 + idle_timeout_us - 1) == null);
-    try std.testing.expect(table.expired(1_000 + idle_timeout_us) == session);
+    try std.testing.expect(!session.expired(1_000 + idle_timeout_us - 1));
+    try std.testing.expect(session.expired(1_000 + idle_timeout_us));
 
     // 活动过就重新计时：兜底回收不能把一个正在传输的会话收走。
     session.last_active = 1_000 + idle_timeout_us;
-    try std.testing.expect(table.expired(1_000 + idle_timeout_us) == null);
+    try std.testing.expect(!session.expired(1_000 + idle_timeout_us));
 }
 
 test "local targets and node streams are bounded" {
@@ -323,9 +329,9 @@ test "local targets and node streams are bounded" {
     try std.testing.expect(!session.addLocal(.{ .token = .{}, .stream_id = 999 }));
     try std.testing.expectEqual(max_local_targets, session.localTargets().len);
 
-    for (0..max_nodes) |i| {
+    for (0..max_remote_nodes) |i| {
         try std.testing.expect(session.addNode(.{ .node_id = @intCast(i + 1), .epoch = 0, .stream_id = 0 }));
     }
     try std.testing.expect(!session.addNode(.{ .node_id = 99, .epoch = 0, .stream_id = 0 }));
-    try std.testing.expectEqual(max_nodes, session.remoteNodes().len);
+    try std.testing.expectEqual(max_remote_nodes, session.remoteNodes().len);
 }

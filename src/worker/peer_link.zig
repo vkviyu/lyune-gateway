@@ -54,15 +54,9 @@ const err_handler = foundation.err;
 const protocol = @import("../protocol/mod.zig");
 const codec = protocol.codec;
 const quic = @import("../quic/mod.zig");
-const QUICConfig = quic.config.QUICConfig;
 const QUICConnection = quic.connection.Connection;
 const reactor = @import("../reactor/mod.zig");
 const AsyncClient = reactor.client.AsyncClient;
-
-/// 重连退避的起始与上限间隔（微秒）。与 backend/direct.zig 用同一组数量级：
-/// 对等节点和后端一样是"长期存在、偶发抖动"的对端。
-const backoff_base_us: u64 = 100 * std.time.us_per_ms;
-const backoff_max_us: u64 = 30 * std.time.us_per_s;
 
 /// 一条链路的生命周期状态。
 ///
@@ -98,7 +92,7 @@ const Link = struct {
     /// 只给流式会话用（`Stream.epoch`）：一次性投递写完就结束，不关心链路此后
     /// 是否重连；而会话要在同一条流上写很多帧，必须能发现"这条流所在的连接
     /// 已经不是当初那条了"。
-    epoch: u32 = 0,
+    epoch: u64 = 0,
 };
 
 /// 对等链路上一条属于某个流式会话的专属流（设计文档 §5.3）。
@@ -112,7 +106,7 @@ pub const Stream = struct {
     ///
     /// 链路断了重连之后，同一个流号在新连接上是另一条流（很可能根本不存在）。
     /// 少了这道校验，一次重连就会让会话的后半段被写进一条陌生的流里。
-    epoch: u32,
+    epoch: u64,
     stream_id: u64,
 };
 
@@ -125,9 +119,11 @@ pub const PeerLinks = struct {
     /// 集群链路专用的 QUIC 客户端；懒建——没有任何跨节点投递时不占 socket。
     client: ?AsyncClient,
     /// 建客户端用的配置（含我方证书与集群 CA）。
-    client_config: QUICConfig,
+    client_config: quic.Config,
 
     links: []Link,
+    // 同一节点离开后可能占用另一个槽，世代必须在整张表内唯一。
+    next_epoch: u64 = 0,
 
     /// 打 realm 补丁用的缓冲：原帧字节是借用的，不能就地改。
     ///
@@ -143,7 +139,7 @@ pub const PeerLinks = struct {
         allocator: std.mem.Allocator,
         event_loop: *xev.Loop,
         coordinator: *control.Coordinator,
-        peer_quic: QUICConfig,
+        peer_quic: quic.Config,
         config: Config,
     ) Error!PeerLinks {
         const links = try allocator.alloc(Link, @max(config.max_links, 1));
@@ -196,17 +192,7 @@ pub const PeerLinks = struct {
     /// 返回 false 的目标会被扇出侧回报为不可达，后端由此转离线存储——这比静默排队
     /// 好：排队意味着后端以为消息在路上，而它可能永远发不出去。
     pub fn send(self: *PeerLinks, node_id: u16, realm: u16, frame_bytes: []const u8) bool {
-        const now = quic.c.currentTime();
-        const link = self.readyLink(node_id, now) orelse return false;
-
-        const patched = self.patchRealm(frame_bytes, realm) orelse {
-            self.refused += 1;
-            return false;
-        };
-
-        const stream_id = link.next_stream_id;
-        link.next_stream_id += 4;
-        return self.write(link, stream_id, patched, true, now);
+        return self.openDelivery(node_id, realm, frame_bytes, true) != null;
     }
 
     /// 为一个流式会话在这条链路上开一条专属流，并把 OPEN 帧写进去。
@@ -214,22 +200,32 @@ pub const PeerLinks = struct {
     /// 返回的 `Stream` 就是这个会话在这个节点上的身份，后续 DATA 用 `sendOn` 写。
     /// 链路不可用时返回 null，该节点因此掉出这个会话——**不排队**，理由同 `send`。
     pub fn beginSession(self: *PeerLinks, node_id: u16, realm: u16, open_bytes: []const u8) ?Stream {
-        const now = quic.c.currentTime();
-        const link = self.readyLink(node_id, now) orelse return null;
+        return self.openDelivery(node_id, realm, open_bytes, false);
+    }
 
-        const patched = self.patchRealm(open_bytes, realm) orelse {
+    /// 所有主动投递共用接收端的 OPEN 契约。拒绝无效帧不建连，也不消耗流号。
+    fn openDelivery(self: *PeerLinks, node_id: u16, realm: u16, bytes: []const u8, fin: bool) ?Stream {
+        const frame = codec.parseExactFrame(bytes) catch {
             self.refused += 1;
             return null;
         };
-
-        const stream: Stream = .{
-            .node_id = node_id,
-            .epoch = link.epoch,
-            .stream_id = link.next_stream_id,
+        if (frame.header.realmHint() == null or frame.header.response_mode != .none or frame.header.isLast() != fin) {
+            self.refused += 1;
+            return null;
+        }
+        const now = quic.c.currentTime();
+        const link = self.readyLink(node_id, now) orelse return null;
+        if (link.next_stream_id >= 1 << 62) {
+            self.refused += 1;
+            return null;
+        }
+        const patched = self.patchRealm(bytes, realm) orelse {
+            self.refused += 1;
+            return null;
         };
+        const stream = Stream{ .node_id = node_id, .epoch = link.epoch, .stream_id = link.next_stream_id };
         link.next_stream_id += 4;
-        // 不带 fin：这条流后面还有 DATA。
-        if (!self.write(link, stream.stream_id, patched, false, now)) return null;
+        if (!self.write(link, stream.stream_id, patched, fin, now)) return null;
         return stream;
     }
 
@@ -242,7 +238,7 @@ pub const PeerLinks = struct {
     /// 只会在一条陌生的流上拼出半段字节流。
     pub fn sendOn(self: *PeerLinks, stream: Stream, frame_bytes: []const u8, is_last: bool) bool {
         const now = quic.c.currentTime();
-        const link = self.linkFor(stream.node_id) orelse {
+        const link = self.findLink(stream.node_id) orelse {
             self.refused += 1;
             return false;
         };
@@ -258,7 +254,7 @@ pub const PeerLinks = struct {
     /// 用 RESET_STREAM 而不是 fin：fin 的含义是"完整结束"，对面会把半段当成整段
     /// 继续投给客户端。世代失配时什么也不做——那条流所在的连接已经没了。
     pub fn resetSession(self: *PeerLinks, stream: Stream) void {
-        const link = self.linkFor(stream.node_id) orelse return;
+        const link = self.findLink(stream.node_id) orelse return;
         if (link.state != .ready or link.epoch != stream.epoch) return;
         const cnx_handle = link.cnx orelse return;
         var conn = QUICConnection.fromRaw(cnx_handle);
@@ -307,10 +303,19 @@ pub const PeerLinks = struct {
     ///
     /// 由 Worker 的维护定时器调用。没有它，一条进入退避的链路只能等下一次投递
     /// 来唤醒——而那次投递必然失败一回，等于每个退避周期至少损失一帧。
-    pub fn poll(self: *PeerLinks, now: u64) void {
+    pub fn poll(self: *PeerLinks, now: u64, view: foundation.placement.View) void {
         for (self.links) |*link| {
             if (link.node_id == 0) continue;
             if (link.state != .backoff) continue;
+            if (now < link.retry_at) continue;
+            // 尚有活连接时保留流。已断开的节点若也离开了双查窗口，释放历史槽位。
+            if (std.mem.indexOfScalar(u16, view.nodes, link.node_id) == null and
+                std.mem.indexOfScalar(u16, view.prev_nodes, link.node_id) == null and
+                self.peerAddress(link.node_id) == null)
+            {
+                link.* = .{};
+                continue;
+            }
             self.ensureConnecting(link, now);
         }
     }
@@ -319,8 +324,15 @@ pub const PeerLinks = struct {
     // 内部
     // ------------------------------------------------------------------------
 
+    fn findLink(self: *PeerLinks, node_id: u16) ?*Link {
+        if (node_id == 0) return null;
+        for (self.links) |*link| if (link.node_id == node_id) return link;
+        return null;
+    }
+
     /// 找到或占用一个槽位；表满时返回 null。
     fn linkFor(self: *PeerLinks, node_id: u16) ?*Link {
+        if (node_id == 0) return null;
         var free: ?*Link = null;
         for (self.links) |*link| {
             if (link.node_id == node_id) return link;
@@ -382,9 +394,7 @@ pub const PeerLinks = struct {
     fn fail(self: *PeerLinks, link: *Link, now: u64) void {
         _ = self;
         link.cnx = null;
-        link.failure_count +|= 1;
-        const shift: u6 = @intCast(@min(link.failure_count - 1, 8));
-        link.retry_at = now + @min(backoff_base_us << shift, backoff_max_us);
+        link.retry_at = foundation.backoff.retryAt(now, &link.failure_count);
         link.state = .backoff;
     }
 
@@ -392,8 +402,7 @@ pub const PeerLinks = struct {
         if (self.client) |*client| return client;
         self.client = try AsyncClient.init(self.allocator, self.client_config, self.event_loop);
         const client = &self.client.?;
-        client.setCallbacks(self, onConnected, null, onClose);
-        client.start();
+        client.start(.{ .context = self, .on_ready = onConnected, .on_close = onClose });
         return client;
     }
 
@@ -425,7 +434,8 @@ pub const PeerLinks = struct {
         // IDs into a replacement can exhaust its initial stream credit.
         link.next_stream_id = 0;
         // 世代前进：此前开的会话流属于上一条连接，在这条连接上并不存在。
-        link.epoch +%= 1;
+        self.next_epoch += 1;
+        link.epoch = self.next_epoch;
         std.log.info("[PEER] link to node {} is ready", .{link.node_id});
     }
 
@@ -492,6 +502,12 @@ test "patching realm rewrites only the two reserved bytes" {
     // 关键：原帧没有被就地改写。同一帧要投给多个节点，就地改会污染后续几次投递。
     try std.testing.expectEqual(@as(u8, 0), original[6]);
     try std.testing.expectEqual(@as(u8, 0), original[7]);
+    try std.testing.expect(links.beginSession(7, 0, original) == null);
+    const control_frame = try encoder.encodeControlFrame(.kick_off, "test");
+    try std.testing.expect(!links.send(7, 0, control_frame));
+    const request = try encoder.encodeOpen(.peer, .{}, .required, .last(), "test");
+    try std.testing.expect(!links.send(7, 0, request));
+    try std.testing.expect(links.findLink(7) == null);
 }
 
 test "delivery to an unknown node is refused, not queued" {
@@ -587,6 +603,24 @@ test "the link table refuses new peers instead of evicting a live one" {
     // 表现成周期性的投递失败——比明确拒绝难查得多。
     try std.testing.expect(links.linkFor(13) == null);
     try std.testing.expectEqual(@as(u16, 11), first.node_id);
+
+    var view = foundation.placement.View{
+        .strategy = .affinity,
+        .self = .{ .node_id = 1, .worker_id = 0 },
+        .worker_count = 1,
+        .nodes = &.{ 1, 12 },
+        .prev_nodes = &.{ 1, 11, 12 },
+    };
+    links.fail(first, 0);
+    links.poll(first.retry_at, view);
+    try std.testing.expect(links.findLink(11) == first);
+    view.prev_nodes = &.{};
+    links.poll(first.retry_at, view);
+    try std.testing.expect(links.findLink(11) == null);
+    const stale = Stream{ .node_id = 11, .epoch = 1, .stream_id = 4 };
+    try std.testing.expect(!links.sendOn(stale, "tail", true));
+    links.resetSession(stale);
+    try std.testing.expect(links.linkFor(13) == first);
 }
 
 test "idle peer writes and stream resets reach the receiver without a sender tick" {
@@ -646,19 +680,22 @@ test "idle peer writes and stream resets reach the receiver without a sender tic
     // The core integration script supplies a test CA and a dual-use leaf.
     // Standalone Zig tests use the repository's server-only localhost leaf.
     const ca = t.environ.getPosix("LYUNE_PEER_TEST_CA");
-    const config = QUICConfig{
+    const config = quic.Config{
         .cert_file = t.environ.getPosix("LYUNE_PEER_TEST_CERT") orelse "server.crt",
         .key_file = t.environ.getPosix("LYUNE_PEER_TEST_KEY") orelse "server.key",
-        .base = .{ .root_cert_file = ca orelse "server.crt" },
+        .root_cert_file = ca orelse "server.crt",
         .bind_address = .{ 127, 0, 0, 1 },
         .require_client_auth = ca != null,
     };
-    var server = try reactor.server.ServerDriver.init(t.allocator, config, 1, 0, &receiver, null, &coordinator.packet_router, null);
+    var server = try reactor.server.ServerDriver.init(t.allocator, config, 1, 0, &receiver, null, &coordinator.packet_router, .peer);
     defer server.deinit();
     var probe = Probe{};
-    server.setCallbacks(&probe, null, Probe.receive, Probe.onClose);
-    server.setStreamControlCallback(Probe.onControl);
-    server.start();
+    server.start(.{
+        .context = &probe,
+        .on_stream_data = Probe.receive,
+        .on_stream_control = Probe.onControl,
+        .on_close = Probe.onClose,
+    });
     const addr = server.io_loop.getLocalAddr();
     var links = try PeerLinks.init(t.allocator, &sender, &coordinator, config, .{ .peer_port = addr.getPort() });
     defer links.deinit();
@@ -666,7 +703,8 @@ test "idle peer writes and stream resets reach the receiver without a sender tic
     const link = links.linkFor(2).?;
     // Reuse a slot that previously exhausted the initial stream credit.
     link.next_stream_id = 512;
-    link.epoch = 1;
+    links.next_epoch = 1;
+    link.epoch = links.next_epoch;
     const stale = Stream{ .node_id = 2, .epoch = link.epoch, .stream_id = 4 };
     link.state = .connecting;
     link.cnx = try client.connectAddress(addr, if (ca != null) peer_server_name else "localhost", null);

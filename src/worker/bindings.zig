@@ -70,10 +70,8 @@ fn fromRaw(ud: ?*anyopaque) *DataPlane {
 /// drain 期间直接关掉：让客户端立刻去重连别的节点，比把新连接挂在一个正在
 /// 退出的进程上更好——后者会一直等到空闲超时才被动断开。
 ///
-/// realm 在这里定死。SNI 是**握手完成后**才可读的，而它由证书链背书，因此这是
-/// 唯一可信的隔离域来源——帧里的任何字段都是客户端自称的（设计文档 §12.3）。
-/// 解析不出 realm 就关连接：多 realm 部署下一个拼错的域名不该静默落进别人的
-/// 命名空间。
+/// Raw QUIC 和 WSS 共用 acceptClientSession。在连接建立时根据配置和 SNI
+/// 绑定 realm 与认证路由。命名域拒绝未登记的域名，业务身份由后续认证确定。
 ///
 /// 注册进 conn_manager 后，业务状态就以 conn.inner 这个稳定的 C 句柄为键，
 /// 因为回调传进来的 conn 包装只在本次调用期内有效。
@@ -171,7 +169,7 @@ fn closeClientSession(self: *DataPlane, handle: SessionHandle, reason: protocol.
     responses.cancelSession(self, handle);
     var inputs = ctx.inbound_exchanges.valueIterator();
     while (inputs.next()) |entry| {
-        if (entry.push_session != 0) egress.abortSessionById(self, entry.push_session);
+        if (entry.input == .peer) egress.abortSessionById(self, entry.input.peer);
     }
     self.conn_manager.removeSession(handle);
 }

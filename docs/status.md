@@ -1,8 +1,8 @@
 # 当前实现状态
 
-> 2026-12-22 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
+> 2026-12-30 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
 
-原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本轮扩展 SDK 接口，保持 `lyune/2`、`lyune.v2` 和 C ABI v1。所有者逐行审计仍在进行，远程 Linux 阶段待决定。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
+原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本轮整理 QUIC 回调、Worker 队列、交换收尾和推送投递，统一 Direct 与 Peer 的重连退避，完善客户端回退与取消，保持 `lyune/2`、`lyune.v2` 和 C ABI v1。所有者逐行审计仍在进行，远程 Linux 阶段待决定。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
 
 ## 1. 已形成闭环的能力
 
@@ -26,11 +26,12 @@
 - client-initiated 与 Gateway-initiated 双向流的方向约束；应用单向流额度默认是 0；
 - RESET_STREAM/STOP_SENDING 在客户端、Gateway、DirectTransport 之间按方向传播并精确清理 Exchange；
 - 128 位带进程 incarnation 的 `conn_token`，连接级 online/offline、严格 sequence 与租约刷新；
-- 后端控制的 kick、join_group、leave_group；
+- 后端的 `kick_off`、`join_group`、`leave_group` 支持同一节点内跨 Worker 交接。后端需通过各目标节点的回程分别下发。
+- 业务、认证和生命周期请求发送前预留在途表空间。过期、会话关闭和副本故障共用逆序清理。详见[交换与推送回归](validation.md#交换与推送回归)。
 - DirectTransport 副本连接、异步 DNS、退避重连；
 - 每 Worker 按 TLS、ALPN、超时与拥塞配置分组复用 AsyncClient，各组共享后端接收槽位池，同时保持 ScopedRoute/realm 连接语义隔离。
-- Worker 在本轮 I/O 回调结束后消费后端响应，写入客户端 `TransportSession` 后立即检查并发送已就绪的数据。后端连接失败会立即终止该连接上的普通和认证 inflight。
-- 后端连接代际已并入流句柄；真实连接故障按副本逐项上报，应用 deadline 则只向对应 QUIC 流发送 RESET_STREAM/STOP_SENDING，不关闭承载其他交换的共享连接。
+- Worker 在本轮 I/O 回调结束后消费后端响应，写入客户端 `TransportSession` 后立即检查并发送已就绪的数据。后端连接失败会清理该连接上的普通请求、认证、推送残帧、等待 FIN 的记录和流式会话。
+- Direct 内部流句柄增加到 96 位，保留完整的 QUIC 流号及副本代次。真实连接故障按副本逐项上报，应用 deadline 则只向对应 QUIC 流发送 RESET_STREAM/STOP_SENDING，不关闭承载其他交换的共享连接。
 
 ### SDK 和验证应用
 
@@ -51,7 +52,7 @@
 - `.peer` 跨节点按 HRW 选择 home 节点，节点内对全部 Worker 去重交接，兼容 WSS/TCP 与 macOS Raw QUIC 无法按 `dest_id` 迁移连接的事实；
 - QUIC+mTLS peer listener 和出站 peer link；
 - HRW affinity/broadcast、成员变更双查、宽限期后 rehome；
-- drain 时广播 left、停止接收新连接并等待存量连接。
+- 排空时各 Worker 共用一次 `left` 广播。首轮发送完成、失败或等待满 2 秒后停止新连接准入，再等待存量连接关闭或排空超时。
 
 ### 多 realm 与运行时配置
 
@@ -64,6 +65,12 @@
 - 新路由按 Worker 惰性安装。NATS 按具名后端复用连接，注册表按作用域分别保存传输实例。
 
 ## 2. 已验证范围
+
+本轮的[交换与推送回归](validation.md#交换与推送回归)记录了在途表的耗时和内存对照、两种构建模式的核心测试、Direct 与 NATS 完整 IM 回归、客户端 SDK 互通和游戏数据报验收。Linux 仅完成交叉构建和导出检查。修复与复现入口见 [AUDIT-023 至 AUDIT-033](code_audit.md#2026-12-30-交换推送与资源回收)。
+
+此前的[路由和传输契约复验](validation.md#路由和传输契约复验)记录了路由与传输的功能回归和内存变化。[DATAGRAM 延迟复核](validation.md#datagram-延迟复核) 的最后三轮全部通过。提交版和工作区版早先均出现错开发包超期率高于 1% 的样本。高编号节点投递、Direct 与 NATS 的就绪通知、断线恢复和流号校验见 [AUDIT-019 至 AUDIT-022](code_audit.md#2026-12-30-节点投递与后端就绪)。
+
+[网关结构与推送回归](validation.md#网关结构与推送回归) 保留此前的测量。流式推送中途写入或转交失败时，网关会隔离漏帧的接收者，防止后续 EOF 把残缺内容标记为完整。相关回归见 [AUDIT-016 至 AUDIT-018](code_audit.md#2026-12-30-交换收尾与流式推送)。
 
 [SDK 分层与端到端复验](validation.md#sdk-分层与端到端复验) 覆盖 Go、原生客户端、Node/Electron、两类后端及混合传输群聊，记录了 20 人房间首次未达标的样本与复测结果。
 
@@ -122,7 +129,7 @@
 
 ### 优先级 C：运维与体验
 
-1. 热加载先校验再逐条提交；提交阶段 OOM 或实际 slab 容量不足时可能部分生效，还不是真正事务。
+1. 热加载在发布前完成分配和容量检查，失败时两张表都保持原状。路由目录和 SNI 表依次发布，读者可能先看到新增路由。各 Worker 惰性安装后端，首次访问可能返回后端不可用。
 2. drain 没有定向 redirect，超时后仍存活的客户端由 SDK 自行重连。
 3. 已有大量计数器，但没有统一 metrics/exporter、健康检查或诊断快照入口。
 4. peer link 首次使用时触发连接并拒绝当前消息；需要评估主动预热，而不是加入无界等待队列。

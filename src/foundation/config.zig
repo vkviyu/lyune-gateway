@@ -1,8 +1,36 @@
 const std = @import("std");
 
+const protocol = @import("../protocol/mod.zig");
 const placement = @import("placement.zig");
-const transport = @import("transport_config.zig");
-pub const parseCongestionControl = transport.parseCongestionControl;
+const realm_config = @import("realm.zig");
+pub const transport = @import("transport_config.zig");
+
+/// 所有承载完整应用帧的队列共用这个容量下限。
+pub const max_application_frame_size = protocol.frame.MAX_FRAME_SIZE;
+pub const default_max_nodes: u16 = 1024;
+/// A connection token dedicates three bytes to the zero-based worker slot.
+pub const SessionSlot = u24;
+pub const max_session_slots: u32 = 1 << @bitSizeOf(SessionSlot);
+
+/// Compare immutable settings, including strings that may come from separate
+/// config arenas. Reload and the QUIC client pool must agree on value equality.
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    return switch (@typeInfo(@TypeOf(a))) {
+        .pointer => |ptr| blk: {
+            if (ptr.size != .slice) @compileError("configuration values must own or borrow slices, not pointers");
+            if (ptr.child == u8) break :blk std.mem.eql(u8, a, b);
+            if (a.len != b.len) break :blk false;
+            for (a, b) |x, y| if (!eql(x, y)) break :blk false;
+            break :blk true;
+        },
+        .optional => if (a) |x| if (b) |y| eql(x, y) else false else b == null,
+        .@"struct" => |info| blk: {
+            inline for (info.fields) |f| if (!eql(@field(a, f.name), @field(b, f.name))) break :blk false;
+            break :blk true;
+        },
+        else => std.meta.eql(a, b),
+    };
+}
 
 /// JSON 配置通过结构解析后可能返回的业务校验错误。
 pub const ConfigError = error{
@@ -59,8 +87,8 @@ pub const GatewayConfig = struct {
         auth: enum { required, optional, disabled },
         routes: []const Route,
 
-        pub fn policy(self: Realm) ConfigError!@import("realm.zig").Policy {
-            var result = @import("realm.zig").Policy{ .required = self.auth == .required };
+        pub fn policy(self: Realm) ConfigError!realm_config.Policy {
+            var result = realm_config.Policy{ .required = self.auth == .required };
             for (self.routes) |route| {
                 for (route.handles) |role| {
                     const slot = switch (role) {
@@ -83,6 +111,9 @@ pub const GatewayConfig = struct {
     };
 
     pub const Wss = struct {
+        /// 一条最大应用帧、逻辑流信封和服务端 WebSocket 帧头。
+        pub const min_queued_bytes = max_application_frame_size + protocol.wss.envelope_header_size + protocol.wss.max_server_header_size;
+
         host: []const u8 = "0.0.0.0",
         port: u16 = 8444,
         /// 浏览器 Origin 精确白名单。不支持通配符，避免把凭据可用范围无意放大。
@@ -141,8 +172,8 @@ pub const GatewayConfig = struct {
         secret: []const u8 = "",
         /// 轮换期旧密钥；仅用于验证入站消息。
         previous_secret: []const u8 = "",
-        /// 成员表容量上限，供 membership 状态机使用。
-        max_nodes: u16 = 1024,
+        /// 成员表、选址快照和投递位图的共同容量。合法 node_id 为 1 到 max_nodes - 1。
+        max_nodes: u16 = default_max_nodes,
         /// 静态引导节点。node_id 与地址都显式配置，避免运行时猜测身份。
         seeds: []const Seed = &.{},
 
@@ -217,7 +248,10 @@ pub const GatewayConfig = struct {
     fn validateListeners(listeners: Listeners) ConfigError!void {
         if (listeners.quic.port == 0) return error.InvalidPort;
         if (listeners.quic.host.len == 0 or listeners.tls.certificate_file.len == 0 or listeners.tls.private_key_file.len == 0) return error.InvalidConfig;
-        if (listeners.quic.max_connections == 0 or listeners.quic.idle_timeout_ms == 0 or listeners.quic.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms or listeners.quic.alpn.len == 0 or listeners.quic.alpn.len > 255) return error.InvalidQuicConfig;
+        const quic = listeners.quic;
+        if (quic.max_connections == 0 or quic.max_connections > max_session_slots or
+            quic.idle_timeout_ms == 0 or quic.idle_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms or
+            quic.alpn.len == 0 or quic.alpn.len > 255) return error.InvalidQuicConfig;
         // 不可靠通路的上限：0 = 关闭，否则必须落在"装得下 2 字节头再加点负载"到
         // "一个以太网帧装得下"之间。上界是真正的护栏：配大了之后每一个 datagram 都会
         // 被 picoquic 拒发，而那是一次静默的全量失效，运维只会看到"不可靠通路不通"。
@@ -227,11 +261,9 @@ pub const GatewayConfig = struct {
             return error.InvalidQuicConfig;
         }
         if (listeners.wss) |wss| {
-            // 65535 body + 8 Lyune header + 20 envelope + 最长 10-byte WS header。
-            const largest_wire_record: usize = 65_573;
             if (wss.host.len == 0 or wss.port == 0 or
                 wss.max_connections_per_worker == 0 or
-                wss.max_queued_bytes < largest_wire_record or
+                wss.max_queued_bytes < Wss.min_queued_bytes or
                 wss.max_queued_records < 2 or
                 wss.tls_bio_capacity < 16 * 1024 or
                 wss.handshake_timeout_ms == 0)
@@ -250,7 +282,7 @@ pub const GatewayConfig = struct {
                 }
             }
         }
-        _ = parseCongestionControl(listeners.quic.congestion_control) catch return error.InvalidQuicConfig;
+        _ = transport.parseCongestionControl(listeners.quic.congestion_control) catch return error.InvalidQuicConfig;
     }
 
     fn validateBackends(self: GatewayConfig) ConfigError!void {
@@ -305,7 +337,7 @@ pub const GatewayConfig = struct {
         var routes: usize = 0;
         for (self.realms, 0..) |realm, i| {
             if (realm.default) {
-                if (self.realms.len != 1 or realm.id != 0 or realm.server_names.len != 0) return error.InvalidRealmConfig;
+                if (self.realms.len != 1 or realm.id != realm_config.default_realm or realm.server_names.len != 0) return error.InvalidRealmConfig;
             } else if (realm.server_names.len == 0) return error.InvalidRealmConfig;
             for (self.realms[0..i]) |previous| {
                 if (realm.id == previous.id) return error.InvalidRealmConfig;
@@ -350,6 +382,14 @@ fn testConfig() GatewayConfig {
         .realms = &.{.{ .id = 0, .default = true, .auth = .disabled, .routes = &.{} }},
     };
 }
+test "a connection slot must fit in a wire token" {
+    var config = testConfig();
+    config.listeners.quic.max_connections = 1 << 24;
+    try config.validate();
+    config.listeners.quic.max_connections += 1;
+    try std.testing.expectError(error.InvalidQuicConfig, config.validate());
+}
+
 test "GatewayConfig rejects invalid values" {
     var config = testConfig();
     try config.validate();
@@ -398,6 +438,21 @@ test "GatewayConfig rejects invalid values" {
     try std.testing.expectError(error.InvalidClusterConfig, config.validate());
 }
 
+test "cluster node and seed ids use the configured membership capacity" {
+    var config = testConfig();
+    config.cluster.enabled = true;
+    config.cluster.secret = "0123456789abcdef";
+    config.cluster.max_nodes = 2048;
+    config.runtime.node_id = 1500;
+    config.cluster.seeds = &.{.{ .node_id = 2047, .host = "127.0.0.2", .port = 7946 }};
+    try config.validate();
+    config.cluster.max_nodes = 2047;
+    try std.testing.expectError(error.InvalidClusterConfig, config.validate());
+    config.cluster.seeds = &.{};
+    config.cluster.max_nodes = 1500;
+    try std.testing.expectError(error.InvalidClusterConfig, config.validate());
+}
+
 test "WSS is opt-in and rejects unsafe or ineffective limits" {
     var config = testConfig();
     try config.validate();
@@ -407,9 +462,13 @@ test "WSS is opt-in and rejects unsafe or ineffective limits" {
     config.listeners.wss.?.allowed_origins = &.{"https://chat.example.com"};
     try config.validate();
 
-    config.listeners.wss.?.max_queued_bytes = 64 * 1024;
+    config.listeners.wss.?.max_queued_bytes = GatewayConfig.Wss.min_queued_bytes - 1;
     try std.testing.expectError(error.InvalidWssConfig, config.validate());
-    config.listeners.wss.?.max_queued_bytes = 256 * 1024;
+    config.listeners.wss.?.max_queued_bytes = GatewayConfig.Wss.min_queued_bytes;
+    config.listeners.wss.?.max_queued_records = 1;
+    try std.testing.expectError(error.InvalidWssConfig, config.validate());
+    config.listeners.wss.?.max_queued_records = 2;
+    try config.validate();
     config.listeners.wss.?.tls_bio_capacity = 1024;
     try std.testing.expectError(error.InvalidWssConfig, config.validate());
 }

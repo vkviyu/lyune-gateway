@@ -2,6 +2,7 @@
 //! and WSS. Only the composition root needs the runtime types below.
 pub const GatewayWorker = @import("worker.zig").GatewayWorker;
 pub const PeerListener = @import("worker.zig").PeerListener;
+pub const inflight = @import("inflight.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
@@ -10,7 +11,6 @@ test {
     _ = @import("placement.zig");
     _ = @import("auth.zig");
     _ = @import("lifecycle.zig");
-    _ = @import("inflight.zig");
     _ = @import("connection.zig");
     _ = @import("peer_link.zig");
     _ = @import("push_session.zig");

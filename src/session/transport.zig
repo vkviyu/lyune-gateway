@@ -6,8 +6,7 @@
 
 const std = @import("std");
 
-/// Worker 可观察到的接入传输类型。业务分支不得依据它改变协议行为；它只用于日志、
-/// 指标和诊断。增加 binding 时可以扩展枚举，但不需要改变 TransportSession 的布局。
+/// 接入类型用于选择同一传输的重定向地址、日志和指标。业务语义在各传输间一致。
 pub const Kind = enum {
     raw_quic,
     wss,

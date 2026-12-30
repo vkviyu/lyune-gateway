@@ -34,7 +34,7 @@
 //! 「函数取代目录」的正确性依赖**所有节点看到同一份节点列表**，而那份列表来自 SWIM，
 //! 是最终一致的。视图不一致的窗口里两次计算会得到不同答案，表现是消息静默丢失。
 //! 用 HRW（见下）把漂移范围限制到最小是必要的第一道，成员变更后的**双查**是第二道
-//! （`prev_nodes` / `previousHomeNode`），而第三道是**把漂移的连接重新归位**
+//! （`prev_nodes` / `candidates`），而第三道是**把漂移的连接重新归位**
 //! （`maintenance.zig` 的 `rehomeDrifted`）。
 //!
 //! 三道各自解决不同的一半，缺一不可：
@@ -144,82 +144,34 @@ pub const View = struct {
     /// 一个纯函数变得要靠"现在几点"才能测。
     prev_nodes: []const u16 = &.{},
 
-    /// 这个键的 home 节点与 Raw QUIC 首选 Worker；`.broadcast` 下返回 null。
-    ///
-    /// 节点列表为空时退化到"就是本节点"：集群视图还没建立起来时，本地投递
-    /// 比丢弃更接近正确——单机部署本来就是这个形态。
-    pub fn home(self: View, realm: u16, dest_id: u64) ?Location {
-        if (self.strategy == .broadcast) return null;
+    /// 广播没有唯一归属。亲和模式先返回当前节点，仅在成员变动且归属改变时追加旧节点。
+    /// 两次 HRW 复用同一个键。Worker 数固定，两份视图的 Worker 提示相同。
+    pub fn candidates(self: View, realm: u16, dest_id: u64) Candidates {
+        if (self.strategy == .broadcast) return .{ .items = undefined, .len = 0 };
         const hashed = key(realm, dest_id);
-        return .{
+        const current = Location{
             .node_id = homeNode(hashed, self.nodes) orelse self.self.node_id,
             .worker_id = homeWorker(hashed, self.worker_count),
         };
-    }
-
-    /// 双查用：这个键在**变更前**那份视图里的 home 节点，仅当它与现在不同时返回。
-    ///
-    /// 只回答节点这一级：`worker_count` 是静态配置，成员变更不会改变 Worker 归属，
-    /// 所以变更前后的 `worker_id` 必然相同，多返回一次只会让调用方误以为要比对它。
-    ///
-    /// 返回 null 的三种情形都表示"不需要额外投一份"：广播（本来就发给所有节点）、
-    /// 窗口已过或没发生变更（`prev_nodes` 为空）、这个键没漂移（HRW 下这是绝大多数）。
-    pub fn previousHomeNode(self: View, realm: u16, dest_id: u64) ?u16 {
-        if (self.strategy == .broadcast) return null;
-        if (self.prev_nodes.len == 0) return null;
-        const hashed = key(realm, dest_id);
-        const previous = homeNode(hashed, self.prev_nodes) orelse return null;
-        const current = homeNode(hashed, self.nodes) orelse self.self.node_id;
-        return if (previous == current) null else previous;
-    }
-
-    /// 这个键当前该被投到哪些位置。
-    ///
-    /// 稳定期恰好一个；成员刚变过且这个键正好漂移了，就是两个（新旧各一）。
-    /// `.broadcast` 下没有单一 home，返回 0 个——调用方改用"发给所有位置"。
-    pub fn candidates(self: View, realm: u16, dest_id: u64) Candidates {
-        const current = self.home(realm, dest_id) orelse return .{ .items = undefined, .len = 0 };
         var result = Candidates{ .items = .{ current, current }, .len = 1 };
-        if (self.previousHomeNode(realm, dest_id)) |node_id| {
-            // worker_id 不随成员变更而变（worker_count 是静态配置），所以旧位置
-            // 只换节点。
-            result.items[1] = .{ .node_id = node_id, .worker_id = current.worker_id };
-            result.len = 2;
+        if (homeNode(hashed, self.prev_nodes)) |previous| {
+            if (previous != current.node_id) {
+                result.items[1].node_id = previous;
+                result.len = 2;
+            }
         }
         return result;
     }
 
-    /// 这个键的 Raw QUIC 首选位置是否就是本 Worker（双查窗口里新旧任一命中都算）。
-    ///
-    /// `.broadcast` 下恒为 true。此函数只用于放置提示与选址测试；`.peer` 投递不能用
-    /// 它跳过本地索引，因为 WSS/TCP 的实际 Worker 归属不受这个提示控制。
-    ///
-    /// 窗口里放宽到"任一"是必需的：连接可能还挂在漂移前的那个位置上，只认新 home
-    /// 会让本地那条连接在窗口里完全收不到推送。
-    pub fn isHome(self: View, realm: u16, dest_id: u64) bool {
+    /// 认证和漂移巡检使用相同判据。只要本节点仍是候选之一，便允许保留连接，
+    /// 避免成员视图收敛期间客户端在新旧节点之间来回重连。
+    pub fn redirectTarget(self: View, realm: u16, dest_id: u64) ?Location {
         const list = self.candidates(realm, dest_id);
-        if (list.len == 0) return true;
+        if (list.len == 0) return null;
         for (list.slice()) |location| {
-            if (location.node_id == self.self.node_id and location.worker_id == self.self.worker_id) return true;
+            if (location.node_id == self.self.node_id) return null;
         }
-        return false;
-    }
-
-    /// 这个键的 home 节点是否就是本节点（双查窗口里新旧任一命中都算）。
-    ///
-    /// 认证成功后的强制重定向只看**节点**这一级：客户端能选连哪个节点地址，
-    /// 选不了节点内的哪个 Worker（那由内核 reuseport BPF 按 CID 决定）。
-    ///
-    /// 窗口里同样放宽到"任一"，但理由不同：此刻本节点的视图可能比别人新也可能比别人
-    /// 旧，按一份不稳定的视图去重定向会让客户端在两个节点之间来回弹。窗口内两个位置
-    /// 都算合法，窗口一过再由漂移巡检（`Maintenance.rehomeDrifted`）统一赶回去。
-    pub fn isHomeNode(self: View, realm: u16, dest_id: u64) bool {
-        const list = self.candidates(realm, dest_id);
-        if (list.len == 0) return true;
-        for (list.slice()) |location| {
-            if (location.node_id == self.self.node_id) return true;
-        }
-        return false;
+        return list.items[0];
     }
 };
 
@@ -234,8 +186,8 @@ test "the same key resolves to the same location from every node" {
     const from_node_3 = View{ .strategy = .affinity, .self = .{ .node_id = 3, .worker_id = 0 }, .worker_count = 4, .nodes = &nodes };
     const from_node_1 = View{ .strategy = .affinity, .self = .{ .node_id = 1, .worker_id = 2 }, .worker_count = 4, .nodes = &nodes };
 
-    const a = from_node_3.home(7, 123).?;
-    const b = from_node_1.home(7, 123).?;
+    const a = from_node_3.candidates(7, 123).items[0];
+    const b = from_node_1.candidates(7, 123).items[0];
     try std.testing.expectEqual(a.node_id, b.node_id);
     try std.testing.expectEqual(a.worker_id, b.worker_id);
 
@@ -271,24 +223,22 @@ test "adding a node only moves a small share of keys (HRW property)" {
     try std.testing.expect(moved * 100 / total < 30);
 }
 
-test "broadcast has no single home and treats every worker as home" {
+test "broadcast has no single home or redirect" {
     const view = View{ .strategy = .broadcast, .self = .{ .node_id = 1, .worker_id = 3 }, .worker_count = 8 };
-    try std.testing.expect(view.home(0, 42) == null);
-    // 广播下每个 Worker 都该查自己的索引，"本地不该有它"这个概念不存在。
-    try std.testing.expect(view.isHome(0, 42));
-    try std.testing.expect(view.isHomeNode(0, 42));
+    try std.testing.expect(view.candidates(0, 42).len == 0);
+    try std.testing.expect(view.redirectTarget(0, 42) == null);
 }
 
 test "an empty membership snapshot degrades to the local node" {
     // 集群视图还没建立起来时本地投递比丢弃更接近正确；单机部署本来就是这个形态。
     const view = View{ .strategy = .affinity, .self = .{ .node_id = 9, .worker_id = 0 }, .worker_count = 1 };
-    try std.testing.expectEqual(@as(u16, 9), view.home(0, 42).?.node_id);
-    try std.testing.expect(view.isHomeNode(0, 42));
+    try std.testing.expectEqual(@as(u16, 9), view.candidates(0, 42).items[0].node_id);
+    try std.testing.expect(view.redirectTarget(0, 42) == null);
 }
 
 test "the double lookup only fires for keys that actually moved" {
     // 双查的代价必须与漂移范围成正比，而不是"变更期间每条推送都翻倍"。HRW 下
-    // 加一个节点只搬 1/N 的键，所以绝大多数键的 previousHomeNode 应当是 null。
+    // 加一个节点只搬 1/N 的键，所以绝大多数键只有一个候选位置。
     const before = [_]u16{ 1, 2, 3, 4 };
     const after = [_]u16{ 1, 2, 3, 4, 5 };
     const view = View{
@@ -302,7 +252,10 @@ test "the double lookup only fires for keys that actually moved" {
     var extra: usize = 0;
     const total: usize = 2000;
     for (0..total) |dest_id| {
-        if (view.previousHomeNode(0, dest_id)) |previous| {
+        const list = view.candidates(0, dest_id);
+        try std.testing.expectEqual(homeNode(key(0, dest_id), &after).?, list.items[0].node_id);
+        if (list.len == 2) {
+            const previous = list.items[1].node_id;
             extra += 1;
             // 返回的一定是旧视图里的答案，而且必定与新视图不同——否则就是白发一份。
             const hashed = key(0, dest_id);
@@ -321,7 +274,7 @@ test "the double lookup is off when there is nothing to cover" {
 
     // 窗口已过（prev_nodes 为空）：不再多发。
     const settled = View{ .strategy = .affinity, .self = .{ .node_id = 1, .worker_id = 0 }, .worker_count = 2, .nodes = &nodes };
-    try std.testing.expect(settled.previousHomeNode(0, 42) == null);
+    try std.testing.expect(settled.candidates(0, 42).len == 1);
 
     // 广播策略：本来就发给所有节点，双查无意义。
     const broadcasting = View{
@@ -331,7 +284,7 @@ test "the double lookup is off when there is nothing to cover" {
         .nodes = &nodes,
         .prev_nodes = &[_]u16{ 1, 2 },
     };
-    try std.testing.expect(broadcasting.previousHomeNode(0, 42) == null);
+    try std.testing.expect(broadcasting.candidates(0, 42).len == 0);
 
     // 两份视图相同：每个键都没漂移。
     const unchanged = View{
@@ -341,12 +294,10 @@ test "the double lookup is off when there is nothing to cover" {
         .nodes = &nodes,
         .prev_nodes = &nodes,
     };
-    for (0..200) |dest_id| try std.testing.expect(unchanged.previousHomeNode(0, dest_id) == null);
+    for (0..200) |dest_id| try std.testing.expect(unchanged.candidates(0, dest_id).len == 1);
 }
 
 test "during the window both the old and the new home claim the key" {
-    // 这是双查为什么必须同时放宽 isHome 的地方：连接还挂在旧 home 上，只认新 home
-    // 会让本地那条连接在窗口里完全收不到推送。
     const before = [_]u16{ 1, 2, 3, 4 };
     const after = [_]u16{ 1, 2, 3, 4, 5 };
 
@@ -380,12 +331,14 @@ test "during the window both the old and the new home claim the key" {
         .prev_nodes = &before,
     };
 
-    try std.testing.expectEqual(@as(u8, 2), at_new.candidates(0, dest_id).len);
-    // 窗口内两边都认，因此谁手上有这条连接谁就投出去，且认证时都不会把它踢走。
-    try std.testing.expect(at_old.isHome(0, dest_id));
-    try std.testing.expect(at_new.isHome(0, dest_id));
-    try std.testing.expect(at_old.isHomeNode(0, dest_id));
-    try std.testing.expect(at_new.isHomeNode(0, dest_id));
+    const locations = at_new.candidates(0, dest_id);
+    try std.testing.expectEqualSlices(Location, &.{ at_new.self, at_old.self }, locations.slice());
+    // 同一节点的其他 Worker 也可能持有真实连接。不能因 Worker 提示不同而重定向。
+    var other_worker = at_old;
+    other_worker.self.worker_id = (worker_id + 1) % 4;
+    try std.testing.expect(at_old.redirectTarget(0, dest_id) == null);
+    try std.testing.expect(at_new.redirectTarget(0, dest_id) == null);
+    try std.testing.expect(other_worker.redirectTarget(0, dest_id) == null);
 
     // 窗口一过，旧位置不再是 home——这正是漂移巡检要把它赶走的依据。
     const settled = View{
@@ -394,7 +347,9 @@ test "during the window both the old and the new home claim the key" {
         .worker_count = 4,
         .nodes = &after,
     };
-    try std.testing.expect(!settled.isHomeNode(0, dest_id));
+    const redirect = settled.redirectTarget(0, dest_id).?;
+    try std.testing.expectEqual(new_node, redirect.node_id);
+    try std.testing.expectEqual(worker_id, redirect.worker_id);
     try std.testing.expectEqual(@as(u8, 1), settled.candidates(0, dest_id).len);
 }
 

@@ -10,11 +10,11 @@ const wss = @import("wss.zig");
 
 pub const Client = struct {
     session: Session,
-    transport: union(enum) { raw: *Raw, wss },
+    transport: union(enum) { raw: *Raw, wss: wss.State },
     scratch: [frame.MAX_FRAME_SIZE]u8 = undefined,
 
     pub fn initWss(allocator: std.mem.Allocator) Client {
-        return .{ .session = .{ .allocator = allocator, .state = .ready }, .transport = .wss };
+        return .{ .session = .{ .allocator = allocator, .state = .ready }, .transport = .{ .wss = .{} } };
     }
 
     /// Raw callbacks borrow the session. The client must stay at this address.
@@ -123,18 +123,19 @@ pub const Client = struct {
     }
 
     pub fn cancel(self: *Client, id: u64) !void {
-        const action = self.session.cancel(id);
+        const action = self.session.cancelAction(id);
         if (action == .none) return;
         switch (self.transport) {
             .raw => |raw| raw.cancel(id),
             .wss => try wss.apply(&self.session, id, action),
         }
+        _ = self.session.remove(id);
     }
 
     pub fn feed(self: *Client, bytes: []const u8) !void {
         if (self.transport != .wss) return error.WrongTransport;
         _ = try self.session.ready();
-        try wss.feed(&self.session, bytes);
+        try wss.feed(&self.transport.wss, &self.session, bytes);
     }
 
     pub fn peek(self: *const Client) ?events.Message {

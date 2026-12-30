@@ -81,6 +81,8 @@ WSS 没有再造应用层 WINDOW：TCP/TLS 的写入结果负责连接级反馈�
 应用 close code 4002/4003，未知内部失败使用 1011。客户端因此仍能区分“修正编码器”、
 “重新认证”、“换节点重连”和普通下线。
 
+WSS 的 `redirect` 使用目标节点的 WSS 端口，placement hint 长度为零。部署假定各节点同一类监听器使用相同端口。重连时保留原来的 TLS 主机名、路径及子协议。没有可用的固定 WSS 端口时，网关保留本地服务。
+
 浏览器脚本本地主动关闭时，协议错误使用应用关闭码 4001。前端最多保留 64 个未收全的推送。命令回复、RESET、超时、发送失败和连接关闭都会结束对应的等待并清理计时器。
 
 ## 4. 资源和故障边界
@@ -90,7 +92,8 @@ WSS 没有再造应用层 WINDOW：TCP/TLS 的写入结果负责连接级反馈�
 
 - `max_connections_per_worker`：该 Worker 接受的 WSS TCP 连接上限；所有已认证会话
   仍同时受共享 `ConnectionManager` 上限约束；
-- `max_queued_bytes` / `max_queued_records`：单会话明文输出队列双重上限；
+- `max_queued_bytes` 限制单会话明文输出字节，最小值 65,573 字节可容纳一个最大应用帧（65,543 字节）、20 字节信封和 10 字节服务端 WebSocket 帧头。
+- `max_queued_records` 限制队列中的记录数，至少为 2，以便一次提交 RESET 和 STOP。
 - `tls_bio_capacity`：每方向 TLS BIO 的固定容量；
 - `handshake_timeout_ms`：TLS 与 HTTP Upgrade 共用的完成时限。
 

@@ -4,6 +4,7 @@
 //! protocol. No dependency on a transport, driver or worker is permitted here.
 
 pub const FixedIndex = @import("fixed_index.zig").FixedIndex;
+pub const backoff = @import("backoff.zig");
 pub const config = @import("config.zig");
 pub const err = @import("errors.zig");
 pub const readiness = @import("readiness.zig");

@@ -46,6 +46,20 @@ pub const Queue = struct {
         try self.pushWithPrefix(allocator, message, &.{});
     }
 
+    /// A cancellation needs two adjacent records. No observer can see this
+    /// single-threaded queue between pushes, so roll back the tail on failure.
+    pub fn pushPair(self: *Queue, allocator: std.mem.Allocator, first: Message, second: Message) !void {
+        if (self.count > capacity - 2) return error.EventQueueFull;
+        try self.push(allocator, first);
+        errdefer {
+            self.count -= 1;
+            const tail = self.slots[(self.head + self.count) % capacity];
+            self.bytes -= tail.data.len;
+            allocator.free(tail.data);
+        }
+        try self.push(allocator, second);
+    }
+
     // A transport header and its payload need just one owned allocation.
     pub fn pushWithPrefix(self: *Queue, allocator: std.mem.Allocator, message: Message, prefix: []const u8) !void {
         if (self.count == capacity or prefix.len > byte_limit - self.bytes or

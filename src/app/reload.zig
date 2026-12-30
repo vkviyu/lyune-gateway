@@ -8,22 +8,7 @@ const foundation = @import("../foundation/mod.zig");
 const runtime = @import("config.zig");
 const GatewayConfig = foundation.config.GatewayConfig;
 
-/// 配置值按内容比较。两个独立 JSON 解析树的切片地址没有比较意义。
-fn same(a: anytype, b: @TypeOf(a)) bool {
-    return switch (@typeInfo(@TypeOf(a))) {
-        .pointer => blk: {
-            if (a.len != b.len) break :blk false;
-            for (a, b) |x, y| if (!same(x, y)) break :blk false;
-            break :blk true;
-        },
-        .optional => if (a) |x| if (b) |y| same(x, y) else false else b == null,
-        .@"struct" => |info| blk: {
-            inline for (info.fields) |f| if (!same(@field(a, f.name), @field(b, f.name))) break :blk false;
-            break :blk true;
-        },
-        else => a == b,
-    };
-}
+const same = foundation.config.eql;
 
 fn checkAppendOnly(old: GatewayConfig, new: GatewayConfig) !void {
     if (!same(old.runtime, new.runtime) or !same(old.listeners, new.listeners) or !same(old.cluster, new.cluster)) return error.RestartRequired;
@@ -131,7 +116,7 @@ fn waitLoop(reloader: *Reloader) void {
         if (reloader.stop.load(.acquire)) return;
 
         const summary = reloader.apply() catch |err| {
-            // 热加载失败不影响运行中的服务：两张表一个字节都没动。
+            // 失败的批次不会发布，读者仍然只看到原有条目。
             std.log.err("[RELOAD] configuration reload failed: {s}", .{@errorName(err)});
             continue;
         };
@@ -170,12 +155,16 @@ test "reload appends high realm, policy, aliases and routes once; rejection pres
     defer reloader.deinit();
     var quota = try foundation.quota.Quota.init(alloc, 10, 70);
     defer quota.deinit(alloc);
-    quota.acquire(cfg.realms.resolve("one").?);
+    const first = cfg.realms.entries()[0];
+    quota.acquire(first.realm);
     try std.testing.expectEqual(runtime.Additions{ .names_added = 2, .routes_added = 1 }, try reloader.apply());
     const entry = cfg.realms.match("ALIAS").?;
     try std.testing.expectEqual(@as(u16, 65535), entry.realm);
     try std.testing.expect(entry.policy.required);
-    try std.testing.expect(cfg.routes.find(backend.ScopedRoute.scoped(entry.realm, entry.policy.route.?)) != null);
+    const scope = backend.ScopedRoute.scoped(entry.realm, entry.policy.route.?);
+    const endpoints = cfg.routes.find(scope).?.config.quic.endpoints;
+    try std.testing.expectEqualStrings("localhost", endpoints[0].host);
+    try std.testing.expectEqual(first.sni.ptr, cfg.realms.match("one").?.sni.ptr);
     for (0..6) |_| quota.acquire(entry.realm);
     try std.testing.expect(!quota.allows(entry.realm));
     try std.testing.expect(quota.allows(7));
@@ -183,7 +172,40 @@ test "reload appends high realm, policy, aliases and routes once; rejection pres
     try std.testing.expectEqual(@as(usize, 1), reloader.arenas.items.len);
     try tmp.dir.writeFile(io, .{ .sub_path = "gw.json", .data = initial_json });
     try std.testing.expectError(error.RealmRemoved, reloader.apply());
-    try std.testing.expectEqual(entry.realm, cfg.realms.resolve("two").?);
+    try std.testing.expectEqual(entry.realm, cfg.realms.match("two").?.realm);
+    try std.testing.expectEqual(endpoints.ptr, cfg.routes.find(scope).?.config.quic.endpoints.ptr);
+}
+
+test "adding another realm preserves published routes and fails cleanly at capacity" {
+    const alloc = std.testing.allocator;
+    var initial = try std.json.parseFromSlice(GatewayConfig, alloc, test_prefix ++ second_realm ++ "]}", .{});
+    defer initial.deinit();
+    try initial.value.validate();
+    var cfg = try runtime.prepare(alloc, initial.value, "gateway.json");
+    defer cfg.deinit();
+    const first = cfg.routes.entries()[0];
+
+    var next = initial.value;
+    next.realms = &.{ initial.value.realms[0], .{
+        .id = 7,
+        .server_names = &.{"one"},
+        .auth = .disabled,
+        .routes = &.{.{ .group = 7, .route_key = 9, .backend = "r" }},
+    } };
+    try next.validate();
+    try checkAppendOnly(initial.value, next);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var full = cfg.routes;
+    full.slots = full.slots[0..1];
+    try std.testing.expectError(error.CatalogFull, runtime.appendRouting(arena.allocator(), next, "gateway.json", &cfg.realms, &full));
+    try std.testing.expect(cfg.realms.match("one") == null);
+    try std.testing.expectEqual(1, full.entries().len);
+    const added = try runtime.appendRouting(arena.allocator(), next, "gateway.json", &cfg.realms, &cfg.routes);
+    try std.testing.expectEqual(runtime.Additions{ .names_added = 1, .routes_added = 1 }, added);
+    try std.testing.expectEqual(first.config.quic.endpoints.ptr, cfg.routes.find(first.route).?.config.quic.endpoints.ptr);
+    try std.testing.expect(cfg.routes.find(.init(7, 7, 9)) != null);
 }
 
 test "append capacity or allocation failure never publishes a partial realm" {
@@ -198,7 +220,7 @@ fn appendAtCapacity(allocator: std.mem.Allocator, config: GatewayConfig) !void {
     defer arena.deinit();
     var name_slots: [2]foundation.realm.Table.Entry = undefined;
     var route_slots: [1]backend.RouteEntry = undefined;
-    var names = foundation.realm.Table{ .slots = &name_slots, .fallback = null };
+    var names = foundation.realm.Table{ .slots = &name_slots };
     var routes = backend.RouteCatalog{ .slots = &route_slots };
     // The last alias is over capacity, after the backend profile and first names were staged.
     const result = runtime.appendRouting(arena.allocator(), config, "gateway.json", &names, &routes);
@@ -207,6 +229,24 @@ fn appendAtCapacity(allocator: std.mem.Allocator, config: GatewayConfig) !void {
     if (result) |_| return error.ExpectedCapacityFailure else |err| {
         if (err != error.TableFull) return err;
     }
+}
+
+test "reload cannot turn the fallback realm into a named realm" {
+    const base = GatewayConfig.Realm{ .id = 0, .default = true, .auth = .disabled, .routes = &.{} };
+    const named = GatewayConfig.Realm{ .id = 0, .server_names = &.{"one"}, .auth = .disabled, .routes = &.{} };
+    var old = try std.json.parseFromSlice(GatewayConfig, std.testing.allocator, initial_json, .{});
+    defer old.deinit();
+    old.value.realms = &.{base};
+    var next = old.value;
+    next.realms = &.{named};
+    try old.value.validate();
+    try next.validate();
+    var cfg = try runtime.prepare(std.testing.allocator, old.value, "gateway.json");
+    defer cfg.deinit();
+    try std.testing.expectEqual(0, cfg.realms.slots.len);
+    try std.testing.expectEqual(foundation.realm.default_realm, cfg.realms.match(null).?.realm);
+    try std.testing.expectError(error.RealmChanged, checkAppendOnly(old.value, next));
+    try std.testing.expectEqual(foundation.realm.default_realm, cfg.realms.match("one").?.realm);
 }
 
 test "reload rejects changes to routing, backend TLS, or static listener parameters" {

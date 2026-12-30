@@ -5,21 +5,14 @@ const transport = @import("transport.zig");
 const TransportError = transport.TransportError;
 
 pub const Readiness = struct {
-    const Waiter = struct { callback: transport.ResolveCallback, ctx: ?*anyopaque };
-
-    allocator: std.mem.Allocator,
     connecting: usize = 0,
     last_error: TransportError = TransportError.ConnectionFailed,
-    waiters: std.ArrayList(Waiter) = .empty,
-
-    pub fn deinit(self: *Readiness) void {
-        self.waiters.deinit(self.allocator);
-    }
+    notification: transport.ResolveSlot = .{},
 
     /// 已就绪的路由由调用方同步返回。这里处理仍在拨号或全部处于退避的路由。
-    pub fn wait(self: *Readiness, callback: transport.ResolveCallback, ctx: ?*anyopaque) void {
-        if (self.connecting == 0) return callback(ctx, self.last_error);
-        self.waiters.append(self.allocator, .{ .callback = callback, .ctx = ctx }) catch callback(ctx, TransportError.OutOfMemory);
+    pub fn wait(self: *Readiness, callback: transport.ResolveCallback) void {
+        if (self.connecting == 0) return callback.complete(self.last_error);
+        self.notification.wait(callback);
     }
 
     pub fn started(self: *Readiness) void {
@@ -33,31 +26,22 @@ pub const Readiness = struct {
             self.last_error = failure;
             if (self.connecting != 0) return;
         }
-        // 回调可重新 resolve。先转移本批通知的所有权，避免清空下一批等待者。
-        var batch = self.waiters;
-        self.waiters = .empty;
-        defer batch.deinit(self.allocator);
-        for (batch.items) |waiter| waiter.callback(waiter.ctx, err);
+        self.notification.complete(err);
     }
 };
 
 test "resolve waits for the first success or last failure of the route" {
-    const Probe = struct {
-        count: usize = 0,
-        err: ?TransportError = null,
-        fn done(ctx: ?*anyopaque, err: ?TransportError) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.count += 1;
-            self.err = err;
-        }
-    };
+    const Probe = @import("testing.zig").ResolveProbe;
     var probe = Probe{};
-    var readiness = Readiness{ .allocator = std.testing.allocator };
-    defer readiness.deinit();
+    var readiness = Readiness{};
     readiness.started();
     readiness.started();
     readiness.started();
-    readiness.wait(Probe.done, &probe);
+    readiness.wait(probe.callback());
+    var duplicate = Probe{};
+    readiness.wait(duplicate.callback());
+    try std.testing.expectEqual(1, duplicate.count);
+    try std.testing.expectEqual(TransportError.ResolvePending, duplicate.err.?);
     readiness.finished(TransportError.Timeout);
     try std.testing.expectEqual(0, probe.count);
     readiness.finished(null);
@@ -68,13 +52,14 @@ test "resolve waits for the first success or last failure of the route" {
 
     readiness.started();
     readiness.started();
-    readiness.wait(Probe.done, &probe);
+    readiness.wait(probe.callback());
     readiness.finished(TransportError.ConnectionFailed);
     try std.testing.expectEqual(1, probe.count);
     readiness.finished(TransportError.Timeout);
     try std.testing.expectEqual(2, probe.count);
     try std.testing.expectEqual(TransportError.Timeout, probe.err.?);
     // 全部副本处于退避时不会挂起无主回调。
-    readiness.wait(Probe.done, &probe);
+    readiness.wait(probe.callback());
     try std.testing.expectEqual(3, probe.count);
+    try std.testing.expectEqual(1, duplicate.count);
 }

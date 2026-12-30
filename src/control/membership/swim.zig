@@ -6,7 +6,7 @@
 //!
 //! 设计上的硬约束：本文件【不做任何 I/O、不读系统时钟、不用全局随机源】。
 //!   - 输入：handleMessage(收到的字节) 与 tick(当前毫秒时刻)；
-//!   - 输出：outbox 里待发送的编码帧 + 通过 EventListener 通知的视图变更。
+//!   - 输出为 outbox 里的编码帧和成员表的视图变更。
 //! 随机性来自 init 注入的种子。因此给定相同的输入序列，行为完全可复现——
 //! 这是 sim.zig 确定性模拟测试的前提（设计文档 §8）。
 //!
@@ -36,7 +36,7 @@ pub const Config = struct {
     /// 本节点对外通告的 gossip 地址；转发层复用其 IP 并替换为 forward_port。
     address: net.Address,
     /// 成员表容量上限，node_id 必须小于此值。
-    max_nodes: u16 = 1024,
+    max_nodes: u16 = foundation.config.default_max_nodes,
     /// 随机种子：生产环境用随机值，模拟测试用固定值以保证可复现。
     seed: u64,
     /// gossip 当前预共享密钥；为空表示单机/开发模式不启用认证。
@@ -55,22 +55,14 @@ pub const IdentityConflict = struct {
     observed_address: net.Address,
 };
 
-/// 可观测计数器。只增不减，由协议线程写，诊断路径读（不要求严格同步）。
+/// 仅由协议线程累计和采样。其他线程只能读取成员表快照。
 pub const Stats = struct {
     /// 解码失败而被丢弃的入站消息数（含畸形包与版本不符）。
     decode_failures: u64 = 0,
     /// HMAC 校验失败而被丢弃的消息数。
     auth_failures: u64 = 0,
-    /// 发起的直接探测次数。
-    probes_sent: u64 = 0,
     /// 对「关于自己的怀疑/死亡断言」的反驳次数。
     refutations: u64 = 0,
-    /// 合并规则接受（引起视图变化）的 gossip 事件数。
-    events_accepted: u64 = 0,
-    /// 发出的消息帧总数。
-    messages_sent: u64 = 0,
-    /// 发起的 anti-entropy 全量同步次数。
-    syncs_started: u64 = 0,
     /// 接收的 anti-entropy 响应分片数。
     sync_chunks_received: u64 = 0,
     /// Buddy System 主动发给被怀疑节点的通知数。
@@ -81,10 +73,6 @@ pub const Stats = struct {
     /// 从任意地址重放捕获到的合法报文来伪造它。多网卡、容器重调度、NAT 后
     /// 的 gossip 也会正常触发。作为告警信号观察即可。
     address_mismatches: u64 = 0,
-    /// 本地健康倍率增加次数。
-    health_penalties: u64 = 0,
-    /// 本地健康倍率恢复次数。
-    health_recoveries: u64 = 0,
 };
 
 const changes = @import("events.zig");
@@ -133,7 +121,6 @@ pub const Swim = struct {
     replay_next: usize = 0,
     /// 下一个协议周期的开始时刻。
     next_period_at: u64 = 0,
-    listener: ?membership.EventListener = null,
     stats: Stats = .{},
 
     /// 初始化确定性状态机并把本节点 alive 事件加入传播队列；不创建线程或 socket。
@@ -172,16 +159,10 @@ pub const Swim = struct {
         self.* = undefined;
     }
 
-    /// 注册成员变更监听器（回调在协议线程内同步执行，不得阻塞）。
-    pub fn setListener(self: *Swim, listener: ?membership.EventListener) void {
-        self.listener = listener;
-    }
-
     /// 向一个静态种子发起 join。响应使用 anti-entropy 全量同步填充本地视图。
     /// 传输层只需把 pendingOutgoing 投递出去；没有 seeds 时该方法不会被调用。
     pub fn joinSeed(self: *Swim, address: net.Address) !void {
         self.sync = .{ .peer = membership.invalid_node_id, .deadline = self.scaledProtocolPeriod() };
-        self.stats.syncs_started += 1;
         try self.sendSyncRequest(address, 1);
     }
 
@@ -211,7 +192,6 @@ pub const Swim = struct {
             .incarnation = 0,
         };
         _ = try self.table.upsert(member);
-        self.notifyListener(member);
     }
 
     /// 集群成员只读视图（上层转发路径经由 Table.lookup 消费）。
@@ -305,7 +285,6 @@ pub const Swim = struct {
             .direct_deadline = now_ms + self.scaledProbeTimeout(),
             .period_deadline = now_ms + self.scaledProtocolPeriod(),
         };
-        self.stats.probes_sent += 1;
         try self.send(.ping, self.config.node_id, self.seq_counter, 0, member.address);
     }
 
@@ -464,7 +443,6 @@ pub const Swim = struct {
             .incarnation = event.incarnation,
         };
         _ = try self.table.upsert(member);
-        self.stats.events_accepted += 1;
 
         self.suspicions[event.node_id] = if (event.status == .suspect)
             Suspicion.start(now_ms, self.suspicionTimeout(), source orelse self.config.node_id)
@@ -477,7 +455,6 @@ pub const Swim = struct {
             .incarnation = member.incarnation,
             .address = member.address,
         });
-        self.notifyListener(member);
     }
 
     fn handleSelfEvent(self: *Swim, event: codec.Event) !void {
@@ -515,7 +492,6 @@ pub const Swim = struct {
     fn emit(self: *Swim, to: net.Address, packet: gossip.Packet) !void {
         const encoded = try packet.encode(to, self.config.secret);
         try self.outbox.append(self.allocator, encoded);
-        self.stats.messages_sent += 1;
     }
 
     /// 编码并投递一帧消息到 outbox，同时搭载传播队列里的事件。
@@ -558,14 +534,12 @@ pub const Swim = struct {
     fn penalizeHealth(self: *Swim) void {
         if (self.health_multiplier < self.config.params.lhm_max_multiplier) {
             self.health_multiplier += 1;
-            self.stats.health_penalties += 1;
         }
     }
 
     fn recoverHealth(self: *Swim) void {
         if (self.health_multiplier > 1) {
             self.health_multiplier -= 1;
-            self.stats.health_recoveries += 1;
         }
     }
 
@@ -583,7 +557,6 @@ pub const Swim = struct {
         const peer = anti_entropy.choosePeer(&self.table, self.rng.random()) orelse return;
         self.sync = .{ .peer = peer.node_id, .deadline = now_ms + self.scaledProtocolPeriod() };
         self.next_sync_at = now_ms + self.config.params.sync_interval_ms;
-        self.stats.syncs_started += 1;
         try self.sendSyncRequest(peer.address, 1);
     }
 
@@ -663,9 +636,5 @@ pub const Swim = struct {
             .incarnation = self.incarnation,
             .address = self.config.address,
         };
-    }
-
-    fn notifyListener(self: *Swim, member: membership.Member) void {
-        if (self.listener) |listener| listener.onUpdate(member);
     }
 };

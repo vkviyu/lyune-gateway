@@ -149,7 +149,7 @@ const Link = struct {
             var it = self.routes.valueIterator();
             while (it.next()) |route| {
                 if (was_ready) route.*.lost();
-                if (ch.session != null) route.*.connected();
+                route.*.notifyIfReady();
             }
             std.log.info("[NATS] {s} {s}", .{ ch.client.config.name, if (ch.session != null) "ready" else "disconnected" });
         }

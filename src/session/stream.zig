@@ -1,30 +1,31 @@
-//! Both bindings use QUIC's low two bits and 62-bit stream ID space.
+//! Application streams use the same 62-bit bidirectional ID space in both bindings.
 const std = @import("std");
 
-pub const StreamType = enum(u2) {
-    client_bidi = 0,
-    server_bidi = 1,
-    client_uni = 2,
-    server_uni = 3,
+pub const StreamType = enum {
+    client_bidi,
+    server_bidi,
 
     pub const limit: u64 = 1 << 62;
 
-    pub fn fromStreamId(stream_id: u64) StreamType {
-        return @enumFromInt(@as(u2, @truncate(stream_id)));
-    }
-
-    pub fn validBidi(id: u64) bool {
-        return id < limit and id & 2 == 0;
+    /// Unidirectional or out-of-range IDs cannot carry a Lyune exchange.
+    pub fn fromStreamId(id: u64) ?StreamType {
+        if (id >= limit) return null;
+        return switch (id & 3) {
+            0 => .client_bidi,
+            1 => .server_bidi,
+            else => null,
+        };
     }
 };
 
-test "logical stream IDs preserve initiator and direction across bindings" {
+test "classify only bidirectional streams in the 62-bit ID space" {
     const t = std.testing;
-    const last = StreamType.limit - 4;
-    try t.expectEqual(StreamType.client_bidi, StreamType.fromStreamId(last));
-    try t.expectEqual(StreamType.server_bidi, StreamType.fromStreamId(last + 1));
-    try t.expect(StreamType.validBidi(last + 1));
-    try t.expect(!StreamType.validBidi(last + 2));
-    try t.expect(!StreamType.validBidi(last + 3));
-    try t.expect(!StreamType.validBidi(StreamType.limit));
+    for ([_]u64{ 0, 4, StreamType.limit - 4 }) |base| {
+        try t.expectEqual(StreamType.client_bidi, StreamType.fromStreamId(base).?);
+        try t.expectEqual(StreamType.server_bidi, StreamType.fromStreamId(base + 1).?);
+        try t.expectEqual(null, StreamType.fromStreamId(base + 2));
+        try t.expectEqual(null, StreamType.fromStreamId(base + 3));
+    }
+    try t.expectEqual(null, StreamType.fromStreamId(StreamType.limit));
+    try t.expectEqual(null, StreamType.fromStreamId(StreamType.limit + 1));
 }

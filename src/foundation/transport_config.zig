@@ -6,7 +6,9 @@ const InvalidBackend = error{InvalidBackendConfig};
 pub const default_alpn = "lyune/2";
 pub const default_congestion_control = "bbr";
 
-pub fn parseCongestionControl(value: []const u8) !enum { bbr, cubic, reno, fast } {
+pub const CongestionControl = enum { bbr, cubic, reno, fast };
+
+pub fn parseCongestionControl(value: []const u8) !CongestionControl {
     if (std.mem.eql(u8, value, "bbr")) return .bbr;
     if (std.mem.eql(u8, value, "cubic")) return .cubic;
     if (std.mem.eql(u8, value, "newreno")) return .reno;

@@ -12,7 +12,6 @@ const socket = @import("socket.zig");
 const foundation = @import("../foundation/mod.zig");
 const err_handler = foundation.err;
 const net = foundation.net;
-const time = foundation.time;
 
 /// 最大数据包大小
 pub const MAX_PACKET_SIZE = 1500;
@@ -249,18 +248,7 @@ pub const IoLoop = struct {
         self.startRecv();
         self.armTimer();
 
-        // 将 std.log.info 替换为 err_handler.report
-        // 构造消息字符串
-        var msg_buf: [64]u8 = undefined;
-        const msg = std.fmt.bufPrint(&msg_buf, "IoLoop started on port {}", .{self.local_addr.getPort()}) catch "IoLoop started";
-
-        // 手动构造 Context 以支持 Severity.info
-        err_handler.report(.{
-            .source = .transport,
-            .severity = .info,
-            .message = msg,
-            .timestamp = time.timestampMicros(),
-        });
+        std.log.info("[transport] IoLoop started on port {}", .{self.local_addr.getPort()});
     }
 
     pub fn stop(self: *Self) void {

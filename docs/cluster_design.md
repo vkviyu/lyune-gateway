@@ -131,7 +131,7 @@ pub const Table = struct {
 };
 ```
 
-成员事件监听通过 `Swim.setListener()` 注册，在单一协议线程内同步调用。[Table](../src/control/membership/table.zig) 按 `node_id` 直接索引固定容量槽位。SWIM 线程是唯一写者，`get` 与 `iterator` 仅供它使用。数据面用 `lookup` 并发读取，版本号 0 表示未使用，奇数表示更新中。各载荷字和版本号都以原子操作读写。只有前后两次读到同一个非零偶数版本，读者才用本地副本重建地址和状态。`snapshot` 逐槽读取，不保证所有节点来自同一时刻。
+SWIM 将成员变化写入成员表，Worker 从表中刷新选址快照。[Table](../src/control/membership/table.zig) 按 `node_id` 直接索引固定容量槽位。SWIM 线程是唯一写者，`get` 与 `iterator` 仅供它使用。数据面用 `lookup` 并发读取，版本号 0 表示未使用，奇数表示更新中。各载荷字和版本号都以原子操作读写。只有前后两次读到同一个非零偶数版本，读者才用本地副本重建地址和状态。`snapshot` 逐槽读取，不保证所有节点来自同一时刻。
 
 ### 5.2 协议核心（SWIM 2002 论文状态机）
 
@@ -181,7 +181,7 @@ pub const Table = struct {
 
 gossip 协议线程独立于 Worker（协议状态机单线程执行，负载与数据面无关），
 归 `Coordinator` 持有与生命周期管理，与现有 `NodeState` 状态机集成：
-`running → draining` 时触发 `left` 广播。
+停机时第一个 Worker 向 SWIM 线程请求一次 `left` 广播。其他 Worker 轮询同一结果，等待期间仍处理 I/O。首次发送结束后，全节点进入 `draining`。发送失败或 2 秒内未完成时记录警告并继续本地排空，此时其他节点可能需要通过故障检测收敛。
 
 ## 6. 迷路包转发隧道
 
@@ -254,13 +254,10 @@ suspect 状态仍然转发（宁可多转一跳，不误杀活节点的连接）
 
 ### 7.1 drain 流程
 
-现有 `Coordinator.beginDrain()` 扩展为集群语义：
-
-1. 广播 `left` 消息 → 其他节点把本节点标记为 left（新迷路包不再转发过来，见 §6.4）；
-2. 本地拒绝新连接（现有 `acceptsNewConnections` 逻辑）；
-3. 存量连接自然存续直到关闭或超时；本节点在 drain 期间**继续处理**已建立连接的包
-   （包括别的节点转发来的存量迷路包——left 状态的传播有延迟，drain 节点对已转发到达的包照常服务）；
-4. 存量连接归零或超过 `drain_timeout` → `stop()`。
+1. 各 Worker 的维护回调轮询 [Coordinator.pollDrain](../src/control/coordinator.zig)。启用 SWIM 时，所有 Worker 共用一次 `left` 广播请求。等待期间继续处理 I/O。
+2. 首轮发送完成、失败或 2 秒超时后，节点进入排空状态并停止新连接准入。发送失败或超时会记录警告。广播完成也不保证其他节点的成员视图已收敛。
+3. 每个 [Worker](../src/worker/worker.zig) 继续处理存量连接，包括转发到达的包。连接清空或经过 `min(idle_timeout_ms, 60000)` 毫秒后，该 Worker 停止事件循环。
+4. Worker 退出后，进程收尾路径可用 `beginDrain()` 补做尚未启动的排空，再调用 `stop()` 停止集群服务。
 
 ### 7.2 故障爆炸半径分析
 
@@ -334,12 +331,16 @@ SWIM 状态机不做 I/O：输入是消息和单调时钟，输出是待发送�
 ```
 
 `enabled=false` 时不会创建 gossip/forward socket 或线程，CID 仍使用本机 node_id；
-本机 `node_id` 必须非零且小于 `max_nodes`。membership、CID 与 forward tunnel 的 v1
+membership、CID 与 forward tunnel 的 v1
 标识是源码中的线路格式常量，不是运行时配置字段。启用集群时 `secret` 至少 16 字节，
 `forward_port` 必须与 `advertise_port` 不同。`deployment_mode` 可取 `direct`、`anycast`
 或 `l4_lb`；`enabled=false` 只能搭配 `direct`，其余组合在启动校验时被拒绝。
 `l4_lb` 按每 Worker 的 `return_path_capacity` 预分配两张回程表。`previous_secret` 只用于入站轮换窗口。
-每个 seed 的 node_id 必须唯一、不能是本节点，且小于 `max_nodes`。
+每个 seed 的 `node_id` 必须唯一且不同于本节点。所有节点编号都满足 `1 ≤ node_id < cluster.max_nodes`。默认容量为 1,024，使用编号 1,500 时可将各节点的 `max_nodes` 统一设为 2,048。
+
+`cluster.max_nodes` 同时决定成员表、选址快照和[跨节点投递位图](../src/worker/delivery/routes.zig)的容量。每个 Worker 在启动时分配两张位图，一张记录候选节点，一张记录实际接受 OPEN 的节点。握手未完成的节点不会出现在受理结果里。投递结束后位图可以复用，流式推送另存已经打开的流句柄。
+
+节点编号范围与并发限制独立。[PeerLinks](../src/worker/peer_link.zig) 每个 Worker 默认最多保留 64 条对等链路，[单次流式推送](../src/worker/push_session.zig) 最多保留 8 个远端节点的流。调大 `max_nodes` 不会增加这两个上限。
 
 ## 10. 模块划分与实施顺序
 

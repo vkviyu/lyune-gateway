@@ -332,7 +332,7 @@ test "onFrame can stop the drain and leave the rest unprocessed" {
     var buf: [256]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
 
-    const first = try encoder.encodeDisconnect();
+    const first = try encoder.encodeControlFrame(.disconnect, &.{});
     @memcpy(stream[0..first.len], first);
     const first_len = first.len;
     const second = try encoder.encodeOpen(.service, RouteId.init(1, 1), .required, Flags.last(), "never-seen");

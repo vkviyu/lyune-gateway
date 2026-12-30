@@ -33,50 +33,58 @@ const Head = struct {
     }
 };
 
-pub const CallbackIndex = struct {
-    table: Table(Callback),
+pub const CallbackIndex = Table(Callback);
 
-    pub fn init(allocator: std.mem.Allocator, capacity: usize) !CallbackIndex {
-        return .{ .table = try Table(Callback).init(allocator, capacity) };
-    }
+/// Both device slots and group membership edges form a per-realm linked list.
+/// The caller owns the nodes. This index owns the heads and all link changes.
+pub fn ChainIndex(comptime Node: type, comptime link: std.meta.FieldEnum(Node)) type {
+    return struct {
+        const Self = @This();
+        heads: Table(Head),
 
-    pub fn deinit(self: *CallbackIndex, allocator: std.mem.Allocator) void {
-        self.table.deinit(allocator);
-    }
+        pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
+            return .{ .heads = try Table(Head).init(allocator, capacity) };
+        }
 
-    pub fn put(self: *CallbackIndex, key: usize, slot: u32) void {
-        self.table.put(.{ .key = key, .slot = slot });
-    }
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.heads.deinit(allocator);
+        }
 
-    pub fn get(self: *const CallbackIndex, key: usize) ?u32 {
-        return (self.table.get(.{ .key = key }) orelse return null).slot;
-    }
+        fn next(nodes: []Node, id: u32) *?u32 {
+            return &@field(nodes[id], @tagName(link));
+        }
 
-    pub fn remove(self: *CallbackIndex, key: usize) ?u32 {
-        return (self.table.remove(.{ .key = key }) orelse return null).slot;
-    }
-};
+        pub fn first(self: *const Self, realm: RealmId, key: u64) ?u32 {
+            return (self.heads.get(.{ .realm = realm, .key = key }) orelse return null).head;
+        }
 
-pub const HeadTable = struct {
-    table: Table(Head),
+        pub fn prepend(self: *Self, realm: RealmId, key: u64, nodes: []Node, id: u32) void {
+            const old = next(nodes, id);
+            std.debug.assert(old.* == null);
+            if (self.heads.get(.{ .realm = realm, .key = key })) |entry| {
+                old.* = entry.head;
+                entry.head = id;
+            } else {
+                self.heads.put(.{ .realm = realm, .key = key, .head = id });
+            }
+        }
 
-    pub fn init(allocator: std.mem.Allocator, capacity: usize) !HeadTable {
-        return .{ .table = try Table(Head).init(allocator, capacity) };
-    }
-
-    pub fn deinit(self: *HeadTable, allocator: std.mem.Allocator) void {
-        self.table.deinit(allocator);
-    }
-
-    pub fn find(self: *HeadTable, realm: RealmId, key: u64) ?*Head {
-        return self.table.get(.{ .realm = realm, .key = key });
-    }
-
-    pub fn insert(self: *HeadTable, realm: RealmId, key: u64, head: u32) void {
-        self.table.put(.{ .realm = realm, .key = key, .head = head });
-    }
-
-    pub fn remove(self: *HeadTable, realm: RealmId, key: u64) void {
-        _ = self.table.remove(.{ .realm = realm, .key = key });
-    }
-};
+        /// A live node is linked exactly once. Never leave an empty head in the table.
+        pub fn unlink(self: *Self, realm: RealmId, key: u64, nodes: []Node, id: u32) void {
+            const entry = self.heads.get(.{ .realm = realm, .key = key }).?;
+            const tail = next(nodes, id);
+            if (entry.head == id) {
+                if (tail.*) |successor| {
+                    entry.head = successor;
+                } else {
+                    _ = self.heads.remove(.{ .realm = realm, .key = key });
+                }
+            } else {
+                var previous = next(nodes, entry.head);
+                while (previous.* != id) previous = next(nodes, previous.*.?);
+                previous.* = tail.*;
+            }
+            tail.* = null;
+        }
+    };
+}

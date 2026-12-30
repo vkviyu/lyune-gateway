@@ -46,24 +46,13 @@ pub fn applyHandoff(self: *DataPlane, realm: RealmId, parsed: codec.Frame) void 
     }
 }
 
-/// 后端 → 网关的控制交换（设计文档 §7.2）。
-///
-/// 这是 `.gateway` 在下行方向唯一被允许的用途：后端请求网关对某些连接执行一个动作。
-/// 它与"网关不是后端的客户端"不矛盾——后端不是在借隧道调别的服务，而是在指挥网关
-/// 自己。语法与客户端的控制交换完全相同（`.gateway` + `route_key = ControlType`），
-/// **但白名单不同**：这正是 §1.5「语法对称，权限不对称」。
-///
-/// - 客户端能发：`heartbeat` / `ping` / `disconnect` / `auth_request`
-/// - 后端能发：`kick_off` / `join_group` / `leave_group`
-///
-/// 这条通道让后端能命令网关断开任意连接、把任意连接放进任意组，因此它的安全性完全
-/// 依赖网关 ↔ 后端的双向认证（§10.1 的 mTLS）。在 mTLS 落地之前，任何能连上后端
-/// 端口的东西都能冒充后端。
+/// 后端控制交换（§7.2）与客户端共用编码。这里只允许下方列出的连接管理动作，
+/// 客户端可发起的操作和应答模式由 ControlType.clientRequestMode 单独约束。
 pub fn dispatch(
     self: *DataPlane,
     transport: BackendTransport,
     realm: RealmId,
-    backend_stream: u64,
+    backend_stream: backend.transport.StreamHandle,
     parsed: codec.Frame,
 ) bool {
     const ctrl = parsed.header.controlType() orelse {
@@ -97,14 +86,23 @@ pub fn dispatch(
     return true;
 }
 
-/// 组播成员变更：本 Worker 上的连接就地处理，别的位置转投过去。
-///
-/// 与 kick 一样按 `conn_token` 定位而不是选址函数——token 自带 (节点, Worker)，
-/// 所以这里连"算 home"都不需要，更不需要广播。
+/// 对等链路只接受 .peer / .multicast。控制消息只交给本节点上被点名的 Worker，
+/// 每个 Worker 一份。保留 node_id 判定，避免把同编号的异节点 Worker 计为受理。
+fn handoffControls(self: *DataPlane, realm: RealmId, list: body.TokenList, bytes: []const u8) RouteSet {
+    const view = self.placement.view;
+    var routes = RouteSet{};
+    for (0..list.count) |i| {
+        const token = connection.ConnToken.decode(list.get(i));
+        if (token.node_id != view.self.node_id or token.worker_id == view.self.worker_id) continue;
+        if (token.worker_id < view.worker_count) routes.workers.set(token.worker_id);
+    }
+    return routes.send(self, realm, bytes, null);
+}
+
 fn dispatchGroupBinding(
     self: *DataPlane,
     realm: RealmId,
-    backend_stream: u64,
+    backend_stream: backend.transport.StreamHandle,
     ctrl: frame.ControlType,
     parsed: codec.Frame,
 ) bool {
@@ -113,26 +111,27 @@ fn dispatchGroupBinding(
         return false;
     };
 
-    var routes = RouteSet{};
+    const sent = handoffControls(self, realm, binding.members, parsed.bytes);
+    var handed_off: usize = 0;
     var applied: usize = 0;
     for (0..binding.members.count) |i| {
         const token = connection.ConnToken.decode(binding.members.get(i));
         if (isLocal(self, token)) {
             if (applyGroupChange(self, realm, ctrl, binding.group_id, token)) applied += 1;
-        } else {
-            routes.mark(self, .{ .node_id = token.node_id, .worker_id = token.worker_id });
+        } else if (sent.contains(self.placement.view, .{ .node_id = token.node_id, .worker_id = token.worker_id })) {
+            handed_off += 1;
         }
     }
-    routes.flush(self, realm, parsed.bytes);
 
-    std.log.info("[GROUP] backend_stream={} realm={} ctrl=0x{x} group={} members={} applied={} routed={}", .{
+    std.log.info("[GROUP] backend_stream={} realm={} ctrl=0x{x} group={} members={} applied={} handed_off={} missed={}", .{
         backend_stream,
         realm,
         @intFromEnum(ctrl),
         binding.group_id,
         binding.members.count,
         applied,
-        routes.sent,
+        handed_off,
+        binding.members.count - applied - handed_off,
     });
     return true;
 }
@@ -172,7 +171,8 @@ fn applyGroupBinding(self: *DataPlane, realm: RealmId, ctrl: frame.ControlType, 
         return;
     };
     for (0..binding.members.count) |i| {
-        _ = applyGroupChange(self, realm, ctrl, binding.group_id, connection.ConnToken.decode(binding.members.get(i)));
+        const token = connection.ConnToken.decode(binding.members.get(i));
+        if (isLocal(self, token)) _ = applyGroupChange(self, realm, ctrl, binding.group_id, token);
     }
 }
 
@@ -184,49 +184,36 @@ fn kickAll(
     self: *DataPlane,
     transport: BackendTransport,
     realm: RealmId,
-    backend_stream: u64,
+    backend_stream: backend.transport.StreamHandle,
     list: body.TokenList,
     bytes: []const u8,
     want_report: bool,
 ) void {
     var report = TokenReportBuilder{ .buf = self.egress.report_buf };
-    var routes = RouteSet{};
-    var kicked: usize = 0;
-
-    // 先把不在本 Worker 的目标转投出去，再按原序结算——回报必须与目标列表同序，
-    // 而转投的成败要在结算之前就已知。
-    //
-    // token 自带 (节点, Worker)，所以 kick 的寻址是精确的：既不需要算 home，
-    // 也不需要广播。这是 §8.4「两跳都不知道」的破解口——kick 的前提是连接已经
-    // 认证过了，那一刻网关完全知道"我在哪"，只要在 `AuthContext` 里说出来就行。
-    for (0..list.count) |i| {
-        const token = connection.ConnToken.decode(list.get(i));
-        if (isLocal(self, token)) continue;
-        routes.mark(self, .{ .node_id = token.node_id, .worker_id = token.worker_id });
-    }
-    routes.flush(self, realm, bytes);
-
+    // 先确定交接结果，再按输入顺序回报未受理的 token。
+    const sent = handoffControls(self, realm, list, bytes);
+    var accepted: usize = 0;
     for (0..list.count) |i| {
         const raw = list.get(i);
         const token = connection.ConnToken.decode(raw);
         const done = if (isLocal(self, token))
             kickOne(self, realm, token)
         else
-            routes.accepted(self, .{ .node_id = token.node_id, .worker_id = token.worker_id });
+            sent.contains(self.placement.view, .{ .node_id = token.node_id, .worker_id = token.worker_id });
         if (done) {
-            kicked += 1;
+            accepted += 1;
         } else if (want_report) {
             report.add(raw);
         }
     }
 
-    std.log.info("[KICK] backend_stream={} realm={} targets={} kicked={} routed={} missed={}", .{
+    std.log.info("[KICK] backend_stream={} realm={} targets={} accepted={} workers={} missed={}", .{
         backend_stream,
         realm,
         list.count,
-        kicked,
-        routes.sent,
-        report.count,
+        accepted,
+        sent.count(),
+        list.count - accepted,
     });
 
     if (!want_report) return;
@@ -235,11 +222,7 @@ fn kickAll(
 
 /// 踢掉一条连接；返回是否真的踢到了。
 fn kickOne(self: *DataPlane, realm: RealmId, token: connection.ConnToken) bool {
-    // 查不到有三种情形，都归为"没踢到"：
-    // 1. token 指向别的节点/Worker——需要跨 Worker/跨节点投递通路，尚未建（§8.5 第一层）
-    // 2. 连接已经关了
-    // 3. 槽位已被复用（generation 失配）
-    // 三者对后端的含义相同（这条 kick 没生效），因此不细分，但都必须回报。
+    // 本地连接已经关闭或槽位已被复用时，旧 token 不再命中。
     const ctx = self.conn_manager.byToken(token) orelse return false;
 
     // 授权校验：kick 只能作用于**发起方所属 realm** 里的连接。少了这一道，
@@ -259,7 +242,7 @@ fn kickOne(self: *DataPlane, realm: RealmId, token: connection.ConnToken) bool {
 
     var buf: [128]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
-    if (encoder.encodeKickOff("kicked")) |notice| {
+    if (encoder.encodeControlFrame(.kick_off, "kicked")) |notice| {
         _ = ctx.transport.open(notice, true) catch |err| {
             err_handler.reportError(.session, "Failed to notify a kicked client", err);
         };

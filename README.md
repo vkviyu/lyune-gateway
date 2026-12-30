@@ -27,7 +27,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
 - SIGHUP 增量热加载（允许新增后端、realm、SNI 别名及路由）和 drain 生命周期。
 
-待处理问题包括端到端主动背压、热加载原子性、生产安全配置、指标导出和 Linux 多进程验证。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
+热加载先发布路由，再发布 SNI。各 Worker 在首次使用新增路由时安装后端，发布成功后仍可能需要等待建连。待处理问题包括端到端主动背压、生产安全配置、指标导出和 Linux 多进程验证。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
 
 ## 架构边界
 
@@ -74,14 +74,21 @@ zig build client-sdk
 zig build -Doptimize=ReleaseSafe
 ```
 
-`zig build test` 默认跳过需要外部 Go Reactor 的一项测试。Go SDK、Reactor、IM 示例与 client-agent 统一使用 Go `1.27.4`。完整本地回归还需要 Node 和本机回环端口。脚本自动启动独立 Reactor，使用临时 SQLite 文件，构建网关与原生库，再运行 Zig、Go vet、竞态检测和半关闭联调。
+`zig build test` 默认跳过需要外部 Go Reactor 和节点证书的两项测试。Go SDK、Reactor、IM 示例与 client-agent 统一使用 Go `1.27.4`。完整本地回归还需要 Node 和本机回环端口。脚本自动启动独立 Reactor，使用临时 SQLite 文件，构建网关与原生库，再运行 Zig、Go vet、竞态检测和半关闭联调。
 
 ```bash
 node validation/check-architecture.mjs
 ./validation/run-core-tests.sh
 ./validation/run-core-tests.sh ReleaseSafe
+./validation/run-nats-regression.sh
+./validation/run-client-sdk-im.sh
+./validation/run-client-sdk-im.sh --nats
+./validation/run-im-regression.sh --full
+./validation/run-im-regression.sh --nats --full
 ./validation/run-game-regression.sh
 ```
+
+两套完整 IM 回归复用演示端口，须依次执行。脚本使用独立 SQLite 文件。设置 `ELECTRON_BIN` 可加入两个 Chromium 窗口的页面验收。运行 `zig run src/bench_inflight.zig -OReleaseSafe` 可单独测量在途表的登记、查找与回收。范围和结果见[交换与推送回归](docs/validation.md#交换与推送回归)。
 
 [游戏回归](docs/game_regression.md) 在回环地址启动独立网关和 Go 后端。默认 20 人、60 Hz、128 字节，同帧广播和错开发送各测 600 帧。另有单 Worker 和四 Worker 并发认证、离线事件及后端响应延迟检查。请单独运行，避免与编译和其他压测争用 CPU。加 `-observe-clock` 可关联独立进程采样间隔与超期分布。核心和游戏回归需要 `openssl` 命令生成临时测试证书。
 
@@ -91,7 +98,7 @@ node validation/check-architecture.mjs
 zig build install client-sdk -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix zig-out/linux-musl
 ```
 
-`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[验证记录](docs/validation.md#2026-12-20-quic-调度与-openssl-回归) 包含 ARM64、x86_64 的交叉构建及客户端库导出检查。远程 Linux 实机运行仍待验证。
+`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[本机回归结果](docs/validation.md#本机回归结果)包含 ARM64、x86_64 的交叉构建及客户端库导出检查。远程 Linux 实机运行仍待验证。
 
 ## 配置与运行
 
@@ -157,7 +164,7 @@ Mac 上可以从项目根目录一键启动。两条命令使用相同的端口�
 
 Go SDK 的 [JSON 泛型方法](docs/go_sdk.md#用泛型方法收发-json) 支持指定回复、推送和后端请求的类型。二进制消息可继续使用原有字节接口。
 
-Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.DialConfig` 中同时指定 `Address` 与 `WSS` 即可优先尝试 QUIC。证书错误、认证拒绝和已建立连接的断线都不会触发切换或请求重放。详见 [Go 客户端接入与 IM 重连](docs/go_sdk.md#go-客户端建连与回退)。
+Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.DialConfig` 中同时指定 `Address` 与 `WSS` 即可优先尝试 QUIC。移动端恢复会话时可选 `client.DialWithQUICRetry`，让 WSS 与一次新的 QUIC 握手同时进行。证书错误、认证拒绝和已建立连接的断线都不会触发切换或请求重放。详见 [Go 客户端接入与 IM 重连](docs/go_sdk.md#go-客户端建连与回退)。
 
 运行 `./validation/run-client-sdk-im.sh --go-only`，通过独立网关和临时 SQLite 数据库验证三用户混合群聊。加 `--nats` 可改用 Core NATS 后端。省略 `--go-only` 可同时验证 Node 绑定。Zig 原生核心的 WSS 套接字由宿主管理，`node bindings/node/build.mjs` 将 Node 运行文件和 TypeScript 声明放入 `zig-out/lib`。
 
@@ -170,6 +177,8 @@ Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.Dial
 - `l4_lb`：响应必须通过认证 forward tunnel 回到原入口 Worker，再由服务 socket 返回客户端/LB。
 
 `.peer`/`.multicast` 的跨节点应用投递不走 forward tunnel，而是走独立集群端口上的 QUIC+mTLS peer link。原始包纠偏和应用消息转发具有不同的安全边界与流控语义，不能合并。
+
+后端应通过目标连接所属节点的回程下发 `kick_off`、`join_group` 和 `leave_group`。网关按令牌在同一节点内交接，不经 Peer 链路转发控制帧。跨节点的用户与群组推送仍走独立的 Peer 链路。详见[后端控制契约](docs/protocol_design.md#72-下行)。
 
 ## 项目结构
 
@@ -192,4 +201,4 @@ Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.Dial
 
 ## 发布状态
 
-当前没有正式版本、兼容性承诺或生产发布计划。协议仍可能继续破坏性调整；每次改变线格式都必须提升 ALPN 版本，不能在同一个 ALPN 下静默改变含义。本轮 OPEN 响应模式与 128 位连接身份已经把 ALPN 从 `lyune/1` 提升为 `lyune/2`。
+当前没有正式版本、兼容性承诺或生产发布计划。Raw QUIC 使用 `lyune/2`，WSS 使用 `lyune.v2`，原生客户端使用 C ABI v1。本轮保持上述版本和线格式。后续如需改变线格式，必须同步更新对应的协议版本。

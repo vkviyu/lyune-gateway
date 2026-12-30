@@ -401,10 +401,14 @@ pub const Tunnel = struct {
                     continue;
                 };
                 if (!self.acceptReplay(packet)) continue;
-                self.packet_router.forwardTunnel(packet.target_worker_id, packet.payload, packet.client_address, .{
-                    .kind = packet.kind,
-                    .source_node_id = packet.source_node_id,
-                    .source_worker_id = packet.source_worker_id,
+                self.packet_router.send(packet.target_worker_id, .{
+                    .payload = packet.payload,
+                    .addr_from = packet.client_address,
+                    .tunnel = .{
+                        .kind = packet.kind,
+                        .source_node_id = packet.source_node_id,
+                        .source_worker_id = packet.source_worker_id,
+                    },
                 }) catch {
                     _ = self.counters.handoff_failures.fetchAdd(1, .monotonic);
                     continue;
@@ -504,7 +508,7 @@ test "UDP tunnel injects authenticated packet into owner Worker queue" {
         if (received != null) break;
         try std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake);
     }
-    try std.testing.expectEqualStrings("raw-quic", received.?.bytes());
+    try std.testing.expectEqualStrings("raw-quic", received.?.payload);
     try std.testing.expect(std.meta.eql(client, received.?.addr_from));
     try std.testing.expectEqual(handoff.TunnelKind.request, received.?.tunnel.?.kind);
     try std.testing.expectEqual(@as(u16, 1), received.?.tunnel.?.source_node_id);
@@ -517,7 +521,7 @@ test "UDP tunnel injects authenticated packet into owner Worker queue" {
         if (received != null) break;
         try std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake);
     }
-    try std.testing.expectEqualStrings("raw-response", received.?.bytes());
+    try std.testing.expectEqualStrings("raw-response", received.?.payload);
     try std.testing.expectEqual(handoff.TunnelKind.response, received.?.tunnel.?.kind);
     try std.testing.expectEqual(@as(u8, 1), received.?.tunnel.?.source_worker_id);
 }

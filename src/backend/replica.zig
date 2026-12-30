@@ -8,6 +8,7 @@ const backend_mod = @import("transport.zig");
 const receive = @import("receive.zig");
 const pool_mod = @import("pool.zig");
 const BackendPool = pool_mod.BackendPool;
+const StreamHandle = backend_mod.StreamHandle;
 const TransportError = backend_mod.TransportError;
 
 const Resolver = foundation.resolver.Resolver;
@@ -15,45 +16,44 @@ const ResolveHandle = foundation.resolver.ResolveHandle;
 const ResolveResult = foundation.resolver.ResolveResult;
 const QUICConnection = quic.connection.Connection;
 
-const DirectConfig = @import("config.zig").DirectConfig;
 const Readiness = @import("readiness.zig").Readiness;
 
 /// 所有副本借用同一路由的依赖。池由 Worker 持有，必须晚于路由销毁。
 pub const Context = struct {
-    config: DirectConfig,
+    client_config: quic.Config,
     resolver: Resolver,
     realm: foundation.realm.RealmId,
     pool: *BackendPool,
-    readiness: Readiness,
+    readiness: Readiness = .{},
     closed: bool = false,
 };
 
-/// Worker 用高 32 位区分副本及其代际，低 32 位定位 QUIC 流。此句柄不出网关。
-pub const Handle = packed struct(u64) {
-    stream: u32,
+/// 高 32 位区分副本及其代际，低 64 位保留 QUIC API 的原始流号。
+pub const Handle = packed struct(StreamHandle) {
+    stream: u64,
     generation: u16,
     connection: u16,
 
-    pub fn encode(connection: u16, generation: u16, stream: u64) u64 {
-        return @bitCast(Handle{ .connection = connection, .generation = generation, .stream = @intCast(stream) });
+    pub fn encode(connection: u16, generation: u16, stream: u64) StreamHandle {
+        return @bitCast(Handle{ .connection = connection, .generation = generation, .stream = stream });
     }
 
-    pub fn decode(raw: u64) Handle {
+    pub fn decode(raw: StreamHandle) Handle {
         return @bitCast(raw);
     }
 
     pub fn selector(key: u32) backend_mod.StreamSelector {
-        return .{ .mask = @as(u64, std.math.maxInt(u32)) << 32, .value = @as(u64, key) << 32 };
+        return .{ .mask = @as(StreamHandle, std.math.maxInt(u32)) << 64, .value = @as(StreamHandle, key) << 64 };
     }
 };
 
 test "handle retains the complete connection, generation and stream" {
-    const bits = Handle.encode(0xabcd, 0x1234, 0xffff_ffff);
-    try std.testing.expectEqual(0xabcd_1234_ffff_ffff, bits);
+    const bits = Handle.encode(0xabcd, 0x1234, std.math.maxInt(u62));
+    try std.testing.expectEqual(0xabcd_1234_3fff_ffff_ffff_ffff, bits);
     const handle = Handle.decode(bits);
     try std.testing.expectEqual(0xabcd, handle.connection);
     try std.testing.expectEqual(0x1234, handle.generation);
-    try std.testing.expectEqual(0xffff_ffff, handle.stream);
+    try std.testing.expectEqual(std.math.maxInt(u62), handle.stream);
     try std.testing.expect(Handle.selector(0xabcd_1234).matches(bits));
     try std.testing.expect(!Handle.selector(0xabcd_1233).matches(bits));
 }
@@ -68,11 +68,6 @@ const ConnState = enum {
     /// 建连或连接失败，需等到 retry_at 之后才允许再次尝试。
     backoff,
 };
-
-/// 重连退避的起始间隔（微秒）。
-const backoff_base_us: u64 = 100 * std.time.us_per_ms;
-/// 重连退避的上限间隔（微秒）。
-const backoff_max_us: u64 = 30 * std.time.us_per_s;
 
 /// 地址稳定的单副本状态。DNS、QUIC 回调只依赖该对象，路由选择由 DirectTransport 负责。
 pub const Replica = struct {
@@ -219,13 +214,10 @@ pub const Replica = struct {
         self.startConnect() catch |err| self.markFailed(err);
     }
 
-    /// 标记本次建连/连接失败：安排指数退避并通知所有等待方。
+    /// 标记本次建连/连接失败：安排指数退避，通知路由更新就绪状态。
     fn markFailed(self: *Replica, err: TransportError) void {
         const was_connecting = self.state == .connecting;
-        self.failure_count +|= 1;
-        const shift: u6 = @intCast(@min(self.failure_count - 1, 8));
-        const delay = @min(backoff_base_us << shift, backoff_max_us);
-        self.retry_at = quic.c.currentTime() + delay;
+        self.retry_at = foundation.backoff.retryAt(quic.c.currentTime(), &self.failure_count);
         self.state = .backoff;
 
         if (was_connecting) self.route.readiness.finished(err);
@@ -240,7 +232,7 @@ pub const Replica = struct {
 
     pub fn signalFailure(self: *Replica) void {
         if (self.pending_failure != null) return;
-        self.pending_failure = @intCast(Handle.encode(self.id, self.generation, 0) >> 32);
+        self.pending_failure = @intCast(Handle.encode(self.id, self.generation, 0) >> 64);
         self.route.pool.signalFailure();
     }
 
@@ -255,18 +247,7 @@ pub const Replica = struct {
     fn startConnect(self: *Replica) TransportError!void {
         const route = self.route;
 
-        self.client = route.pool.acquireClient(.{
-            .base = .{
-                .alpn = route.config.alpn,
-                .root_cert_file = route.config.root_cert_file,
-                .verify_cert = route.config.verify_cert,
-                .idle_timeout_ms = route.config.idle_timeout_ms,
-                .congestion_algorithm = route.config.congestion_algorithm,
-            },
-            .cert_file = route.config.cert_file,
-            .key_file = route.config.key_file,
-            .bind_port = 0,
-        }) catch |err| {
+        self.client = route.pool.acquireClient(route.client_config) catch |err| {
             return switch (err) {
                 error.OutOfMemory => TransportError.OutOfMemory,
                 else => TransportError.ConnectionFailed,
@@ -294,22 +275,19 @@ pub const Replica = struct {
     ///
     /// handle 为 null 时新开一条流；否则在该句柄指向的既有流上追加。
     /// is_fin 为 true 时结束这条流，后端由此知道请求已完整。
-    pub fn sendOn(self: *Replica, handle: ?u64, data: []const u8, is_fin: bool) TransportError!u64 {
+    pub fn sendOn(self: *Replica, handle: ?StreamHandle, data: []const u8, is_fin: bool) TransportError!StreamHandle {
         const cnx_handle = self.cnx orelse return TransportError.ConnectionFailed;
 
         var conn = QUICConnection.fromRaw(cnx_handle);
         if (!conn.isConnected()) return TransportError.ConnectionFailed;
 
-        const stream_id = if (handle) |value| blk: {
-            if (Handle.decode(value).connection != self.id or
-                Handle.decode(value).generation != self.generation)
-            {
-                return TransportError.Closed;
-            }
-            break :blk Handle.decode(value).stream;
-        } else self.nextBidiStreamId();
+        // 写入和 flush 之后不可再因分配流号失败而在另一副本重放。
+        const selected = handle orelse Handle.encode(self.id, self.generation, try self.nextBidiStreamId());
+        const decoded = Handle.decode(selected);
+        if (decoded.connection != self.id or decoded.generation != self.generation or
+            decoded.stream > std.math.maxInt(u62)) return TransportError.Closed;
 
-        conn.streamWrite(stream_id, data, is_fin) catch {
+        conn.streamWrite(decoded.stream, data, is_fin) catch {
             // picoquic rejects even an empty FIN after STOP. Until Worker polls
             // the event, classify this exact handle without consuming its STOP.
             if (handle) |value| {
@@ -320,17 +298,18 @@ pub const Replica = struct {
         // add_to_stream 只入 picoquic 队列；不主动驱动共享客户端的话，空闲连接上的
         // 应用数据会一直等到最远 10 秒后的 QUIC timer 才真正发出。
         if (self.client) |client| client.flush();
-        return Handle.encode(self.id, self.generation, stream_id);
+        return selected;
     }
 
-    pub fn nextBidiStreamId(self: *Replica) u64 {
+    pub fn nextBidiStreamId(self: *Replica) error{StreamIdExhausted}!u64 {
         const stream_id = self.next_bidi_stream_id;
+        if (stream_id > std.math.maxInt(u62)) return error.StreamIdExhausted;
         self.next_bidi_stream_id += 4;
         return stream_id;
     }
 
     pub fn discard(self: *Replica, handle: Handle) void {
-        if (self.generation != handle.generation or !self.isReady()) return;
+        if (self.generation != handle.generation or handle.stream > std.math.maxInt(u62) or !self.isReady()) return;
         const raw = self.cnx orelse return;
         var conn = QUICConnection.fromRaw(raw);
         conn.discardStream(handle.stream);

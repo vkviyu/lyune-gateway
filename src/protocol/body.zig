@@ -213,113 +213,57 @@ pub const SessionLifecycle = struct {
 // 目标列表（.peer 的 OPEN 前缀 / 投递回报）
 // ============================================================================
 
-/// 一个 `dest_id` 占的字节数。
-pub const dest_id_size: usize = 8;
+/// 用户和群用 64 位 ID。踢下线和成员变更按 128 位连接令牌寻址。
+/// 两者共享大端列表格式，编译器检查调用方的元素宽度。
+pub const TargetList = IdList(u64);
+pub const TokenList = IdList(u128);
 
-/// 目标列表能容纳的最大条目数。
-///
-/// 受单帧 Body 上限约束：`(65535 - 2) / 8`。更大的群由后端分多帧发。
-pub const max_targets: usize = (frame.MAX_BODY_SIZE - 2) / dest_id_size;
+fn IdList(comptime Value: type) type {
+    return struct {
+        const Self = @This();
+        const width = @sizeOf(Value);
+        pub const Id = Value;
+        pub const max_count = (frame.MAX_BODY_SIZE - 2) / width;
 
-/// `count (u16) + dest_id[count] (每个 8 字节，大端)`。
-///
-/// 两处用到同一个形状：
-///
-/// - `.peer` 交换的 **OPEN 帧** body 前缀，声明这一次交换投给谁；
-/// - 投递回报，网关在后端那条流上回写投不出去的 `dest_id`。
-///
-/// 只出现在 OPEN 上，后续 DATA 不重复——目标是流级属性（同 `dest_kind`）。DATA 的
-/// body 是纯负载，接收方不需要在它上面跳前缀。
-///
-/// 解出的 `entries` 是对输入的借用，不拥有内存。
-pub const TargetList = struct {
-    count: u16,
-    /// dest_id 区，长度恒为 `count * 8`。
-    entries: []const u8,
+        count: u16,
+        entries: []const u8,
 
-    /// 一个含 count 个目标的列表占多少字节。
-    pub fn byteSize(count: usize) usize {
-        return 2 + count * dest_id_size;
-    }
-
-    /// 解析前缀；不校验尾部还剩多少（那是负载，长度由帧头决定）。
-    ///
-    /// `count = 0` 是合法的：后端可以发一个空目标列表（虽然没有意义），网关按
-    /// "零个目标"处理，不当成错误。真正的错误只有"声明了 N 个但字节不够"。
-    pub fn decode(body: []const u8) FrameError!TargetList {
-        if (body.len < 2) return error.BufferTooSmall;
-        const count = std.mem.readInt(u16, body[0..2], .big);
-        const end = byteSize(count);
-        if (body.len < end) return error.BufferTooSmall;
-        return .{ .count = count, .entries = body[2..end] };
-    }
-
-    /// 取第 i 个目标。
-    pub fn get(self: TargetList, i: usize) u64 {
-        const offset = i * dest_id_size;
-        return std.mem.readInt(u64, self.entries[offset..][0..dest_id_size], .big);
-    }
-
-    /// 本列表（含 count 字段）占的字节数，即负载的起始偏移。
-    pub fn prefixLen(self: TargetList) usize {
-        return byteSize(self.count);
-    }
-
-    /// 写入一个目标列表，返回写入的字节数。
-    ///
-    /// 网关用它编码投递回报；后端 SDK 用它编码 `.peer` 的 OPEN 前缀。
-    pub fn encode(buf: []u8, targets: []const u64) FrameError!usize {
-        if (targets.len > max_targets) return error.BodyTooLarge;
-        const total = byteSize(targets.len);
-        if (buf.len < total) return error.BufferTooSmall;
-
-        std.mem.writeInt(u16, buf[0..2], @intCast(targets.len), .big);
-        for (targets, 0..) |target, i| {
-            const offset = 2 + i * dest_id_size;
-            std.mem.writeInt(u64, buf[offset..][0..dest_id_size], target, .big);
+        pub fn byteSize(count: usize) usize {
+            return 2 + count * width;
         }
-        return total;
-    }
-};
 
-/// `conn_token` 是带进程 incarnation 的 128 位不透明值，不能再复用 64 位 dest_id
-/// 列表。把两种列表分成独立类型，编译器会阻止 kick/group 路径误用 TargetList。
-pub const conn_token_size: usize = 16;
-pub const max_conn_tokens: usize = (frame.MAX_BODY_SIZE - 2) / conn_token_size;
-
-pub const TokenList = struct {
-    count: u16,
-    entries: []const u8,
-
-    pub fn byteSize(count: usize) usize {
-        return 2 + count * conn_token_size;
-    }
-
-    pub fn decode(input: []const u8) FrameError!TokenList {
-        if (input.len < 2) return error.BufferTooSmall;
-        const count = std.mem.readInt(u16, input[0..2], .big);
-        const end = byteSize(count);
-        if (input.len < end) return error.BufferTooSmall;
-        return .{ .count = count, .entries = input[2..end] };
-    }
-
-    pub fn get(self: TokenList, i: usize) u128 {
-        const offset = i * conn_token_size;
-        return std.mem.readInt(u128, self.entries[offset..][0..conn_token_size], .big);
-    }
-
-    pub fn encode(buf: []u8, tokens: []const u128) FrameError!usize {
-        if (tokens.len > max_conn_tokens) return error.BodyTooLarge;
-        const total = byteSize(tokens.len);
-        if (buf.len < total) return error.BufferTooSmall;
-        std.mem.writeInt(u16, buf[0..2], @intCast(tokens.len), .big);
-        for (tokens, 0..) |token, i| {
-            const offset = 2 + i * conn_token_size;
-            std.mem.writeInt(u128, buf[offset..][0..conn_token_size], token, .big);
+        /// 只借用列表前缀。空列表合法，后面的字节留给 OPEN 的业务负载。
+        pub fn decode(input: []const u8) FrameError!Self {
+            if (input.len < 2) return error.BufferTooSmall;
+            const count = std.mem.readInt(u16, input[0..2], .big);
+            const end = byteSize(count);
+            if (input.len < end) return error.BufferTooSmall;
+            return .{ .count = count, .entries = input[2..end] };
         }
-        return total;
-    }
-};
+
+        pub fn get(self: Self, i: usize) Id {
+            return std.mem.readInt(Id, self.entries[i * width ..][0..width], .big);
+        }
+
+        pub fn prefixLen(self: Self) usize {
+            return byteSize(self.count);
+        }
+
+        /// 批量编码和增量投递回报共享相同的偏移计算。调用方先检查容量。
+        pub fn writeEntry(buf: []u8, i: usize, id: Id) void {
+            std.mem.writeInt(Id, buf[byteSize(i)..][0..width], id, .big);
+        }
+
+        pub fn encode(buf: []u8, ids: []const Id) FrameError!usize {
+            if (ids.len > max_count) return error.BodyTooLarge;
+            const total = byteSize(ids.len);
+            if (buf.len < total) return error.BufferTooSmall;
+            std.mem.writeInt(u16, buf[0..2], @intCast(ids.len), .big);
+            for (ids, 0..) |id, i| writeEntry(buf, i, id);
+            return total;
+        }
+    };
+}
 
 // ============================================================================
 // 组播成员变更（join_group / leave_group 的 body）
@@ -578,7 +522,7 @@ test "an empty TargetList is legal" {
 
 test "TargetList refuses more targets than one frame can carry" {
     var buf: [16]u8 = undefined;
-    const too_many = try std.testing.allocator.alloc(u64, max_targets + 1);
+    const too_many = try std.testing.allocator.alloc(u64, TargetList.max_count + 1);
     defer std.testing.allocator.free(too_many);
     @memset(too_many, 0);
 

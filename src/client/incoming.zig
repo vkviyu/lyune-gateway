@@ -4,6 +4,7 @@
 const std = @import("std");
 const protocol = @import("../protocol/mod.zig");
 const frame = protocol.frame;
+const StreamType = @import("../session/mod.zig").StreamType;
 const codec = protocol.codec;
 const events = @import("events.zig");
 const Allocator = std.mem.Allocator;
@@ -28,13 +29,14 @@ pub fn feed(self: *Incoming, allocator: Allocator, queue: *events.Queue, id: u64
         if (bytes.len > max_exchange_bytes - self.size) return error.ExchangeTooLarge;
         self.size += bytes.len;
     }
-    var sink = Sink{ .incoming = self, .allocator = allocator, .queue = queue, .id = id, .mode = mode };
+    const one_way = mode == .none and StreamType.fromStreamId(id) == .client_bidi;
+    var sink = Sink{ .incoming = self, .allocator = allocator, .queue = queue, .id = id, .one_way = one_way };
     try protocol.framing.drainFrames(Sink, &sink, Sink.receive, &self.spill, allocator, bytes, frame.MAX_FRAME_SIZE);
     if (sink.failure) |err| return err;
     if (!fin) return;
     if (self.spill.items.len != 0) return error.TruncatedExchange;
     var last = self.head orelse {
-        if (id & 3 == 0 and mode == .none)
+        if (one_way)
             return queue.push(allocator, .{ .kind = .accepted, .id = id });
         return error.MissingOpen;
     };
@@ -58,7 +60,7 @@ const Sink = struct {
     allocator: Allocator,
     queue: *events.Queue,
     id: u64,
-    mode: frame.ResponseMode,
+    one_way: bool,
     failure: ?anyerror = null,
 
     fn receive(self: *Sink, parsed: codec.Frame) bool {
@@ -76,7 +78,7 @@ const Sink = struct {
         if (state.head == null) {
             if (!parsed.header.isOpen()) return error.MissingOpen;
             var head = try decodeOpen(self.id, parsed);
-            if (self.id & 3 == 0 and self.mode == .none and head.kind != .rejected) return error.UnexpectedResponse;
+            if (self.one_way and head.kind != .rejected) return error.UnexpectedResponse;
             // Keep only owned state between callbacks, never a slice into the input.
             payload = head.data;
             head.data = &.{};
@@ -97,7 +99,7 @@ const Sink = struct {
 
 fn decodeOpen(id: u64, parsed: codec.Frame) !events.Message {
     const h = parsed.header;
-    const push = id & 3 == 1;
+    const push = StreamType.fromStreamId(id) == .server_bidi;
     var m = events.Message{ .kind = if (push) .push else .response, .id = id, .dest = h.dest_kind, .route = .init(h.group, h.route_key), .data = parsed.body };
     if (push) {
         if (h.response_mode != .none) return error.UnsupportedPushResponseMode;

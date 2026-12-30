@@ -15,30 +15,33 @@ const Transport = @This();
 channel: *Channel,
 token: wire.Token,
 subject: Subject,
-ready: ?struct { cb: api.ResolveCallback, ctx: ?*anyopaque } = null,
+notification: api.ResolveSlot = .{},
 requests: std.array_hash_map.Auto(u64, Request) = .empty,
 pushes: Pushes = .{},
 inbox: @import("queue.zig").Fifo(Message) = .{},
 // A subset of live requests. Cancellation also removes the pending FIN.
 completed: std.array_hash_map.Auto(u64, void) = .empty,
-disconnected: bool = false,
+draining: bool = false,
 pending: bool = false,
 
 pub fn asTransport(self: *Transport) api.BackendTransport {
     return api.BackendTransport.init(Transport, self);
 }
 
-pub fn resolveImpl(self: *Transport, cb: ?api.ResolveCallback, ctx: ?*anyopaque) void {
-    const on_ready = cb orelse return;
-    if (self.channel.session != null) return on_ready(ctx, null);
-    self.ready = .{ .cb = on_ready, .ctx = ctx };
+/// The new broker session and the old route's terminal events advance
+/// independently. Announce readiness only when this route can accept a send.
+fn isReady(self: *const Transport) bool {
+    return self.channel.session != null and !self.draining;
 }
 
-pub fn connected(self: *Transport) void {
-    if (self.ready) |notify| {
-        self.ready = null;
-        notify.cb(notify.ctx, null);
-    }
+pub fn resolveImpl(self: *Transport, callback: ?api.ResolveCallback) void {
+    const on_ready = callback orelse return;
+    if (self.isReady()) return on_ready.complete(null);
+    self.notification.wait(on_ready);
+}
+
+pub fn notifyIfReady(self: *Transport) void {
+    if (self.isReady()) self.notification.complete(null);
 }
 
 fn mark(self: *Transport, pending: bool) void {
@@ -55,28 +58,30 @@ pub fn enqueue(self: *Transport, msg: *Message) void {
 pub fn lost(self: *Transport) void {
     while (self.inbox.pop()) |msg| msg.release();
     self.completed.clearRetainingCapacity();
-    self.disconnected = self.requests.count() != 0 or self.pushes.streams.count() != 0;
-    self.mark(self.disconnected);
+    self.draining = self.requests.count() != 0 or self.pushes.streams.count() != 0;
+    self.mark(self.draining);
 }
 
 pub fn maintain(self: *Transport, now_ms: i64) void {
     if (self.pushes.scheduleSweep(now_ms)) self.mark(true);
 }
 
-pub fn sendStreamImpl(self: *Transport, handle: ?u64, bytes: []const u8, fin: bool) Error!u64 {
-    if (self.disconnected or self.channel.session == null) return error.ConnectionFailed;
+pub fn sendStreamImpl(self: *Transport, stream: ?api.StreamHandle, bytes: []const u8, fin: bool) Error!api.StreamHandle {
+    if (!self.isReady()) return error.ConnectionFailed;
+    // NATS subjects and the channel sequence retain their 64-bit IDs.
+    const handle: ?u64 = if (stream) |value| std.math.cast(u64, value) orelse return error.Closed else null;
     if (bytes.len == 0) {
         // QUIC can half-close an upload without an application EOF.
         const id = handle orelse return error.SendFailed;
         if (!fin or Channel.isPush(id)) return error.SendFailed;
-        return self.append(id, bytes, true);
+        return try self.append(id, bytes, true);
     }
 
     const frame = protocol.codec.parseExactFrame(bytes) catch return error.SendFailed;
     const header = frame.header;
     if (header.isLast() != fin or header.isOpen() != (handle == null)) return error.SendFailed;
-    const id = handle orelse return self.open(header, bytes);
-    if (!Channel.isPush(id)) return self.append(id, bytes, fin);
+    const id = handle orelse return try self.open(header, bytes);
+    if (!Channel.isPush(id)) return try self.append(id, bytes, fin);
     if (!fin) return error.SendFailed;
     try self.pushes.sendReport(self.channel, id, bytes);
     return id;
@@ -129,7 +134,8 @@ fn afterUpload(self: *Transport, id: u64, req: *const Request) void {
 fn disconnectOne(self: *Transport) ?Recv {
     if (self.pushes.disconnectOne(self.channel)) |reset| return reset;
     const entry = self.requests.pop() orelse {
-        self.disconnected = false;
+        self.draining = false;
+        self.notifyIfReady();
         return null;
     };
     var req = entry.value;
@@ -139,7 +145,7 @@ fn disconnectOne(self: *Transport) ?Recv {
 }
 
 pub fn receiveImpl(self: *Transport) Error!?Recv {
-    if (self.disconnected) {
+    if (self.draining) {
         if (self.disconnectOne()) |failure_event| return failure_event;
     }
     if (self.pushes.expireOne(self.channel)) |reset| return reset;
@@ -238,13 +244,13 @@ fn remove(self: *Transport, id: u64, removal: Removal) void {
     const ch = self.channel;
     ch.release();
     removed.value.clear(ch);
-    if (removal == .cancel and !self.disconnected) {
+    if (removal == .cancel and !self.draining) {
         if (removed.value.target) |addr| ch.publish(addr, null, &.{}) catch {};
     }
 }
 
-pub fn invalidateStreamImpl(self: *Transport, id: u64) void {
-    self.remove(id, .cancel);
+pub fn invalidateStreamImpl(self: *Transport, stream: api.StreamHandle) void {
+    self.remove(std.math.cast(u64, stream) orelse return, .cancel);
 }
 
 pub fn deinit(self: *Transport) void {

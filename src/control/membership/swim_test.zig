@@ -407,7 +407,9 @@ test "join walks every page of a sparse membership table with no lost nodes" {
     try testing.expect(node.sync == null);
     try testing.expectEqual(0, node.pendingOutgoing().len);
     try testing.expectEqual(3, node.stats.sync_chunks_received);
-    try testing.expectEqual(39, node.view().used_count);
+    const members = try node.view().snapshot(testing.allocator);
+    defer testing.allocator.free(members);
+    try testing.expectEqual(39, members.len);
     try testing.expect(node.view().get(2) != null);
     for (3..41) |i| try testing.expect(node.view().get(@intCast(i * 3)) != null);
 }

@@ -9,7 +9,7 @@ const StreamType = @import("../session/mod.zig").StreamType;
 const protocol = @import("../protocol/mod.zig");
 
 pub const version: u8 = 1;
-pub const header_size: usize = 20;
+pub const header_size = protocol.wss.envelope_header_size;
 pub const max_payload_size: usize = protocol.frame.MAX_FRAME_SIZE;
 pub const max_record_size: usize = header_size + max_payload_size;
 
@@ -45,16 +45,6 @@ pub const Record = struct {
     stream_id: u64 = 0,
     app_error_code: u32 = 0,
     payload: []const u8 = &.{},
-
-    /// 客户端只能发起 QUIC 语义下的 client-initiated bidi id：0、4、8……。
-    pub fn isClientInitiated(self: Record) bool {
-        return self.record_type != .ephemeral and self.stream_id & 0x03 == 0;
-    }
-
-    /// Gateway 主动推送使用 server-initiated bidi id：1、5、9……。
-    pub fn isServerInitiated(self: Record) bool {
-        return self.record_type != .ephemeral and self.stream_id & 0x03 == 1;
-    }
 };
 
 pub const Error = error{
@@ -127,7 +117,7 @@ pub fn encodeHeader(out: *[header_size]u8, record: Record) Error!void {
 
 pub fn validate(record: Record) Error!void {
     // Apply the same bidirectional stream space in both WSS adapters.
-    if (record.record_type != .ephemeral and !StreamType.validBidi(record.stream_id))
+    if (record.record_type != .ephemeral and StreamType.fromStreamId(record.stream_id) == null)
         return error.InvalidStreamId;
     switch (record.record_type) {
         .stream => {
@@ -164,15 +154,6 @@ test "envelope round trips every transport event" {
     }
 }
 
-test "envelope preserves QUIC bidi direction numbering" {
-    const client = Record{ .record_type = .stream, .stream_id = 8 };
-    const server = Record{ .record_type = .stream, .stream_id = 9 };
-    try std.testing.expect(client.isClientInitiated());
-    try std.testing.expect(!client.isServerInitiated());
-    try std.testing.expect(server.isServerInitiated());
-    try std.testing.expect(!server.isClientInitiated());
-}
-
 test "envelope rejects ambiguous or non-canonical records" {
     var storage: [header_size + 4]u8 = undefined;
     const valid = try encode(&storage, .{ .record_type = .stream, .stream_id = 0, .payload = "x" });
@@ -198,8 +179,10 @@ test "envelope rejects ambiguous or non-canonical records" {
 test "all stream records stay in the 62-bit bidirectional ID space" {
     var header: [header_size]u8 = undefined;
     for ([_]RecordType{ .stream, .reset, .stop }) |kind| {
-        try encodeHeader(&header, .{ .record_type = kind, .stream_id = (1 << 62) - 3 });
-        _ = try decode(&header);
+        for ([_]u64{ 0, 1, StreamType.limit - 4, StreamType.limit - 3 }) |id| {
+            try encodeHeader(&header, .{ .record_type = kind, .stream_id = id });
+            try std.testing.expectEqual(id, (try decode(&header)).stream_id);
+        }
         for ([_]u64{ 2, 3, 1 << 62, std.math.maxInt(u64) }) |id| {
             std.mem.writeInt(u64, header[4..12], id, .big);
             try std.testing.expectError(error.InvalidStreamId, decode(&header));

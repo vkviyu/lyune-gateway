@@ -26,10 +26,12 @@ pub fn drain(plane: *DataPlane, transport: backend.BackendTransport, realm: foun
     while (true) {
         const event = transport.receive() catch |err| {
             foundation.err.reportError(.session, "Failed to receive backend response", err);
-            _ = retireBatch(plane, .{ .failed = .{
+            const failed = inflight.FailedStreams{
                 .transport = transport.id(),
                 .selector = transport.failureSelector(),
-            } }, .connection_failed);
+            };
+            egress.abortFailedPushes(plane, failed);
+            _ = retireBatch(plane, .{ .failed = failed }, .connection_failed);
             return;
         } orelse return;
         defer transport.releaseRecv(event);
@@ -37,8 +39,8 @@ pub fn drain(plane: *DataPlane, transport: backend.BackendTransport, realm: foun
         const key = inflight.StreamKey{ .transport = transport.id(), .stream = event.stream_id };
         if (event.kind != .data) {
             handleControl(plane, key, event);
-        } else if (plane.inflight.hasAuth(key)) {
-            auth.collectAuthResponse(plane, key, event.data, event.is_fin);
+        } else if (plane.inflight.authPtr(key)) |pending| {
+            auth.collectAuthResponse(plane, key, pending, event.data, event.is_fin);
         } else if (plane.inflight.lookupRoute(key)) |route| {
             forwardResponse(plane, key, route, event);
         } else if (event.peer_initiated) {
@@ -51,8 +53,7 @@ pub fn drain(plane: *DataPlane, transport: backend.BackendTransport, realm: foun
 
 fn forwardResponse(plane: *DataPlane, key: inflight.StreamKey, route: inflight.Route, event: Recv) void {
     if (route.response_done) return;
-    if (route.target == .client) {
-        const target = route.target.client;
+    if (route.responseTarget()) |target| {
         const ctx = plane.conn_manager.getByHandle(target.session) orelse {
             std.log.warn("[ROUTE] client gone before backend response: backend_stream={}", .{event.stream_id});
             return failRoute(plane, key, null);
@@ -66,8 +67,7 @@ fn forwardResponse(plane: *DataPlane, key: inflight.StreamKey, route: inflight.R
 
     // The request may still be uploading after a complete business response.
     if (event.is_fin) {
-        plane.inflight.finishResponse(key, plane.nowUs());
-        if (route.request_done) retireStoppedInput(plane, route);
+        plane.inflight.finish(key, .response, plane.nowUs());
     } else {
         plane.inflight.responseProgress(key, plane.nowUs());
     }
@@ -84,8 +84,8 @@ fn handleControl(plane: *DataPlane, key: inflight.StreamKey, event: Recv) void {
         if (event.kind == .unavailable) return failRoute(plane, key, "backend unavailable");
         if (event.kind == .stream_reset) return failRoute(plane, key, null);
         if (!route.request_done) {
-            stopRequest(plane, route);
-            plane.inflight.finishRequest(key, plane.nowUs());
+            retireRequest(plane, route);
+            plane.inflight.finish(key, .request, plane.nowUs());
         }
         return;
     }
@@ -98,35 +98,23 @@ fn handleControl(plane: *DataPlane, key: inflight.StreamKey, event: Recv) void {
     }
 }
 
-/// STOP is directional. A required response can still arrive. An incomplete
-/// no-response upload must never receive a successful empty FIN.
-fn stopRequest(plane: *DataPlane, route: inflight.Route) void {
+/// STOP, RESET and failures retire the same input. Do not send a second STOP
+/// if transport FIN arrived while the backend event was still queued.
+fn retireRequest(plane: *DataPlane, route: inflight.Route) void {
     const owner = route.owner orelse return;
     const ctx = plane.conn_manager.getByHandle(owner.session) orelse return;
-    if (ctx.inboundExchange(owner.stream_id)) |active| {
-        active.input_stopped = true;
-        active.backend = null;
-        if (!active.transport_fin) ctx.transport.stopReceive(owner.stream_id, 0);
-    } else {
-        ctx.transport.stopReceive(owner.stream_id, 0);
+    // Reject incomplete no-response uploads with RESET before asking the sender
+    // to stop. An already closed response is left untouched.
+    if (route.response_suppressed) ctx.resetOpenResponse(owner.stream_id);
+    if (!route.request_done) {
+        const active = ctx.inboundExchange(owner.stream_id);
+        const received_fin = if (active) |entry| entry.input == .service and entry.input.service.transport_fin else false;
+        if (!received_fin) ctx.transport.stopReceive(owner.stream_id, 0);
+        ctx.stopped_inputs.remember(owner.stream_id);
     }
-    ctx.stopped_inputs.remember(owner.stream_id);
-    ctx.spills.drop(owner.stream_id);
-    if (route.target == .discard) ctx.resetOpenResponse(owner.stream_id);
-    ctx.removeInboundExchange(owner.stream_id);
+    ctx.retireInput(owner.stream_id);
 }
 
-fn retireStoppedInput(plane: *DataPlane, route: inflight.Route) void {
-    const owner = route.owner orelse return;
-    const ctx = plane.conn_manager.getByHandle(owner.session) orelse return;
-    const active = ctx.inboundExchange(owner.stream_id) orelse return;
-    if (!active.input_stopped) return;
-    ctx.spills.drop(owner.stream_id);
-    ctx.removeInboundExchange(owner.stream_id);
-}
-
-/// Take first, then perform I/O. A repeated error cannot release a second quota
-/// slot or write another response on an already retired exchange.
 pub fn failRoute(plane: *DataPlane, key: inflight.StreamKey, message: ?[]const u8) void {
     const route = plane.inflight.takeRoute(key) orelse return;
     rejectRoute(plane, .{ .key = key, .route = route }, message);
@@ -135,26 +123,15 @@ pub fn failRoute(plane: *DataPlane, key: inflight.StreamKey, message: ?[]const u
 fn rejectRoute(plane: *DataPlane, item: inflight.DetachedRoute, message: ?[]const u8) void {
     plane.cancelBackendStream(item.key);
     const route = item.route;
-    switch (route.target) {
-        .client => |target| if (!route.response_done) {
-            if (message != null and !route.response_started) {
-                plane.replyControl(target.session, target.stream_id, .gateway_error, message.?);
-            } else if (plane.conn_manager.getByHandle(target.session)) |ctx| {
-                ctx.resetOpenResponse(target.stream_id);
-            }
-        },
-        .discard => if (route.owner) |owner| {
-            if (plane.conn_manager.getByHandle(owner.session)) |ctx| ctx.resetOpenResponse(owner.stream_id);
-        },
+    defer retireRequest(plane, route);
+    if (route.response_done) return;
+    if (route.responseTarget()) |target| {
+        if (message != null and !route.response_started) {
+            plane.replyControl(target.session, target.stream_id, .gateway_error, message.?);
+        } else if (plane.conn_manager.getByHandle(target.session)) |ctx| {
+            ctx.resetOpenResponse(target.stream_id);
+        }
     }
-    const owner = route.owner orelse return;
-    const ctx = plane.conn_manager.getByHandle(owner.session) orelse return;
-    if (!route.request_done) {
-        ctx.transport.stopReceive(owner.stream_id, 0);
-        ctx.stopped_inputs.remember(owner.stream_id);
-    }
-    ctx.spills.drop(owner.stream_id);
-    ctx.removeInboundExchange(owner.stream_id);
 }
 
 pub fn cancelSession(plane: *DataPlane, handle: SessionHandle) void {
@@ -172,16 +149,14 @@ const Failure = enum { session_closed, timeout, connection_failed };
 
 fn retireBatch(plane: *DataPlane, filter: inflight.Filter, reason: Failure) bool {
     var retired = false;
-    var routes: [inflight.purge_batch]inflight.DetachedRoute = undefined;
-    while (true) {
-        const count = plane.inflight.takeRoutes(filter, &routes);
-        if (count != 0) retired = true;
-        for (routes[0..count]) |item| switch (reason) {
+    var cursor = plane.inflight.sweep(filter);
+    while (cursor.nextRoute()) |item| {
+        retired = true;
+        switch (reason) {
             .session_closed => plane.cancelBackendStream(item.key),
             .timeout => rejectRoute(plane, item, "backend response timeout"),
             .connection_failed => rejectRoute(plane, item, "backend connection failed"),
-        };
-        if (count < routes.len) break;
+        }
     }
 
     const message: ?[]const u8 = switch (reason) {
@@ -189,12 +164,9 @@ fn retireBatch(plane: *DataPlane, filter: inflight.Filter, reason: Failure) bool
         .timeout => "authentication backend timeout",
         .connection_failed => "authentication backend failed",
     };
-    var auths: [inflight.purge_batch]inflight.DetachedAuth = undefined;
-    while (true) {
-        const count = plane.inflight.takeAuths(filter, &auths);
-        if (count != 0) retired = true;
-        for (auths[0..count]) |item| auth.reject(plane, item, message);
-        if (count < auths.len) break;
+    while (cursor.nextAuth()) |item| {
+        retired = true;
+        auth.reject(plane, item, message);
     }
     return retired;
 }

@@ -55,15 +55,12 @@ pub const Queue = struct {
     }
 
     pub fn enqueueRecord(self: *Queue, record: envelope.Record, delivery: Delivery) Error!EnqueueOutcome {
-        var ws_header: [10]u8 = undefined;
-        const message_len = envelope.header_size + record.payload.len;
-        const ws_head = websocket.encodeServerHeader(&ws_header, .binary, true, message_len) catch return error.InvalidRecord;
-        var record_header: [envelope.header_size]u8 = undefined;
-        envelope.encodeHeader(&record_header, record) catch return error.InvalidRecord;
-        const total = ws_head.len + record_header.len + record.payload.len;
+        var storage: RecordHeader = undefined;
+        const header = try encodeRecordHeader(&storage, record);
+        const total = header.len + record.payload.len;
         if (total > self.bytes.len) return if (delivery == .ephemeral) .dropped else error.RecordTooLarge;
         if (!self.hasCapacity(total, 1)) return if (delivery == .ephemeral) .dropped else error.QueueFull;
-        self.enqueuePieces(&.{ ws_head, &record_header, record.payload }, total);
+        self.enqueuePieces(&.{ header, record.payload }, total);
         return .queued;
     }
 
@@ -79,18 +76,18 @@ pub const Queue = struct {
 
     /// RESET + STOP 是一个不可拆的本地状态收敛动作。只够放一条时不能留下半套语义。
     pub fn enqueueDiscard(self: *Queue, stream_id: u64, app_error_code: u32) Error!void {
-        const reset = envelope.Record{ .record_type = .reset, .stream_id = stream_id, .app_error_code = app_error_code };
-        const stop = envelope.Record{ .record_type = .stop, .stream_id = stream_id, .app_error_code = app_error_code };
-        const first_len = encodedRecordSize(reset) catch return error.InvalidRecord;
-        const second_len = encodedRecordSize(stop) catch return error.InvalidRecord;
-        if (!self.hasCapacity(first_len + second_len, 2)) return error.QueueFull;
-        self.enqueueRecordUnchecked(reset);
-        self.enqueueRecordUnchecked(stop);
+        var first: RecordHeader = undefined;
+        var second: RecordHeader = undefined;
+        const reset = try encodeRecordHeader(&first, .{ .record_type = .reset, .stream_id = stream_id, .app_error_code = app_error_code });
+        const stop = try encodeRecordHeader(&second, .{ .record_type = .stop, .stream_id = stream_id, .app_error_code = app_error_code });
+        if (!self.hasCapacity(reset.len + stop.len, 2)) return error.QueueFull;
+        self.enqueuePieces(&.{reset}, reset.len);
+        self.enqueuePieces(&.{stop}, stop.len);
     }
 
     /// WebSocket ping/pong/close 控制帧不套 Lyune envelope。
     pub fn enqueueControl(self: *Queue, opcode: websocket.Opcode, payload: []const u8) Error!void {
-        var header: [10]u8 = undefined;
+        var header: [websocket.max_server_header_size]u8 = undefined;
         const head = websocket.encodeServerHeader(&header, opcode, true, payload.len) catch return error.InvalidRecord;
         const total = head.len + payload.len;
         if (total > self.bytes.len) return error.RecordTooLarge;
@@ -125,22 +122,9 @@ pub const Queue = struct {
         return self.bytes_used;
     }
 
-    pub fn queuedRecords(self: *const Queue) usize {
-        return self.entry_count;
-    }
-
     fn hasCapacity(self: *const Queue, byte_count: usize, record_count: usize) bool {
         return byte_count <= self.bytes.len - self.bytes_used and
             record_count <= self.entries.len - self.entry_count;
-    }
-
-    fn enqueueRecordUnchecked(self: *Queue, record: envelope.Record) void {
-        var ws_header: [10]u8 = undefined;
-        const message_len = envelope.header_size + record.payload.len;
-        const ws_head = websocket.encodeServerHeader(&ws_header, .binary, true, message_len) catch unreachable;
-        var record_header: [envelope.header_size]u8 = undefined;
-        envelope.encodeHeader(&record_header, record) catch unreachable;
-        self.enqueuePieces(&.{ ws_head, &record_header, record.payload }, ws_head.len + message_len);
     }
 
     fn enqueuePieces(self: *Queue, pieces: []const []const u8, total: usize) void {
@@ -163,12 +147,28 @@ pub const Queue = struct {
     }
 };
 
-fn encodedRecordSize(record: envelope.Record) !usize {
-    var header: [10]u8 = undefined;
-    envelope.validate(record) catch return error.InvalidRecord;
+const RecordHeader = [websocket.max_server_header_size + envelope.header_size]u8;
+
+/// 每条记录只编码一次。返回紧邻的两个头，payload 仍直接拷入字节环。
+fn encodeRecordHeader(out: *RecordHeader, record: envelope.Record) Error![]const u8 {
     const message_len = envelope.header_size + record.payload.len;
-    const ws_header = websocket.encodeServerHeader(&header, .binary, true, message_len) catch return error.InvalidRecord;
-    return ws_header.len + message_len;
+    const ws = websocket.encodeServerHeader(out[0..websocket.max_server_header_size], .binary, true, message_len) catch return error.InvalidRecord;
+    envelope.encodeHeader(out[ws.len..][0..envelope.header_size], record) catch return error.InvalidRecord;
+    return out[0 .. ws.len + envelope.header_size];
+}
+
+test "minimum configured WSS queue fits exactly one maximum application frame" {
+    const max_bytes = @import("../foundation/mod.zig").config.GatewayConfig.Wss.min_queued_bytes;
+    var queue = try Queue.init(std.testing.allocator, max_bytes, 2);
+    defer queue.deinit();
+    const payload = try std.testing.allocator.alloc(u8, envelope.max_payload_size);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 0x55);
+    const result = try queue.enqueueRecord(.{ .record_type = .stream, .stream_id = 4, .payload = payload }, .reliable);
+    try std.testing.expectEqual(EnqueueOutcome.queued, result);
+    try std.testing.expectEqual(max_bytes, queue.queuedBytes());
+    const record = try envelope.decode(queue.peek().?[websocket.max_server_header_size..]);
+    try std.testing.expectEqualSlices(u8, payload, record.payload);
 }
 
 test "queue owns record bytes and exposes complete WebSocket message" {
@@ -213,15 +213,42 @@ test "ephemeral drops before enqueue while reliable overflow is explicit" {
         .stream_id = 8,
         .payload = "second",
     }, .reliable));
-    try std.testing.expectEqual(@as(usize, 1), queue.queuedRecords());
+    try std.testing.expectEqual(@as(usize, 1), queue.entry_count);
 }
 
 test "discard enqueue is atomic" {
     var queue = try Queue.init(std.testing.allocator, 128, 1);
     defer queue.deinit();
     try std.testing.expectError(error.QueueFull, queue.enqueueDiscard(4, 7));
-    try std.testing.expectEqual(@as(usize, 0), queue.queuedRecords());
+    try std.testing.expectEqual(@as(usize, 0), queue.entry_count);
     try std.testing.expectEqual(@as(usize, 0), queue.queuedBytes());
+}
+
+test "discard checks byte capacity first and preserves RESET then STOP order" {
+    const pair_bytes = 2 * (2 + envelope.header_size);
+    var queue = try Queue.init(std.testing.allocator, pair_bytes, 3);
+    defer queue.deinit();
+    try queue.enqueueRaw("x");
+    try std.testing.expectError(error.QueueFull, queue.enqueueDiscard(4, 7));
+    try std.testing.expectEqualStrings("x", queue.peek().?);
+    try std.testing.expectEqual(1, queue.entry_count);
+    queue.consume(1);
+    try queue.enqueueDiscard(4, 7);
+    for ([_]envelope.RecordType{ .reset, .stop }) |kind| {
+        var bytes: [2 + envelope.header_size]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const piece = queue.peek().?;
+            @memcpy(bytes[offset..][0..piece.len], piece);
+            queue.consume(piece.len);
+            offset += piece.len;
+        }
+        const record = try envelope.decode(bytes[2..]);
+        try std.testing.expectEqual(kind, record.record_type);
+        try std.testing.expectEqual(4, record.stream_id);
+        try std.testing.expectEqual(7, record.app_error_code);
+    }
+    try std.testing.expect(queue.peek() == null);
 }
 
 test "byte ring wraps without exposing overwritten data" {

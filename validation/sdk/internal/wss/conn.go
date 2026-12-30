@@ -152,6 +152,12 @@ func (c *Conn) writeLoop() {
 				err = c.ws.WriteMessage(websocket.BinaryMessage, msg)
 			}
 		}
+		if errors.Is(err, websocket.ErrCloseSent) {
+			// The reader may have just acknowledged a peer close. Let it
+			// publish the actual close code (e.g. kicked or redirected).
+			// A local Close also publishes its own cause after sending.
+			return
+		}
 		if err != nil {
 			c.cancel(err)
 			return

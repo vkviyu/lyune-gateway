@@ -12,6 +12,7 @@ const issues = []
 // transport can depend on application or Worker code.
 const components = {
   'main.zig': ['app', 'client'],
+  'bench_inflight.zig': ['worker'],
   'client_sdk.zig': ['client'],
   app: ['backend', 'control', 'foundation', 'io', 'quic', 'worker', 'wss'],
   worker: ['backend', 'control', 'foundation', 'io', 'protocol', 'quic', 'reactor', 'session'],

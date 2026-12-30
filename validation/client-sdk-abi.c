@@ -44,6 +44,23 @@ static void check_stream(lyune_client *client) {
     lyune_client_pop(client);
 }
 
+static void check_cancel_retry(lyune_client *client) {
+    uint64_t id;
+    uint8_t ready = 0;
+    CHECK(lyune_client_open_stream(client, 1, 2, LYUNE_REQUIRED, 0, NULL, 0, &id) == NULL);
+    for (int i = 1; i < 127; ++i)
+        CHECK(lyune_client_write_stream(client, id, 0, NULL, 0) == NULL);
+    const char *err = lyune_client_cancel(client, id);
+    CHECK(err && strcmp(err, "EventQueueFull") == 0);
+    CHECK(lyune_client_poll(client, &ready) == NULL && ready);
+    lyune_client_pop(client);
+    CHECK(lyune_client_cancel(client, id) == NULL);
+    for (int i = 0; i < 128; ++i) {
+        CHECK(peek(client, LYUNE_WSS_WRITE).stream_id == id);
+        lyune_client_pop(client);
+    }
+}
+
 static void check_datagram(lyune_client *client) {
     const uint8_t body[] = {0, 0x7f, 0xff};
     const uint8_t *payload = NULL;
@@ -68,6 +85,7 @@ int main(void) {
     CHECK(lyune_client_poll(client, &ready) == NULL && ready);
     CHECK(lyune_client_stream_pushes(client, 1) == NULL);
     check_stream(client);
+    check_cancel_retry(client);
     check_datagram(client);
     lyune_event unused;
     CHECK(lyune_client_peek(client, &unused) == 0);

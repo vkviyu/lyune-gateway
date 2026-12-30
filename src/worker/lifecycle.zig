@@ -56,12 +56,16 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
         return;
     };
     const scope = backend.ScopedRoute.scoped(ctx.realm, route);
-    const transport = self.backends.find(scope) orelse {
-        std.log.warn("[LIFECYCLE] route unavailable: realm={} group=0x{x} route=0x{x}", .{ ctx.realm, route.group, route.route_key });
+    const transport = self.backends.getOrInstall(scope) catch |err| {
+        std.log.warn("[LIFECYCLE] route unavailable: realm={} group=0x{x} route=0x{x} error={}", .{ ctx.realm, route.group, route.route_key, err });
         return;
     };
 
-    switch (self.inflight.reserveRoute(ctx.realm, now)) {
+    const admission = self.inflight.reserve(.route, ctx.realm) catch |err| {
+        std.log.warn("[LIFECYCLE] cannot reserve event completion: {}", .{err});
+        return;
+    };
+    switch (admission) {
         .ok => {},
         .table_full => {
             std.log.warn("[LIFECYCLE] in-flight table full", .{});
@@ -90,13 +94,7 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
     };
     var frame_buf: [protocol.frame.OPEN_HEADER_SIZE + Event.SIZE]u8 = undefined;
     var encoder = protocol.codec.FrameEncoder.init(&frame_buf);
-    const frame_bytes = encoder.encodeOpen(
-        .gateway,
-        protocol.frame.RouteId.init(0, @intFromEnum(control_type)),
-        .none,
-        protocol.frame.Flags.last(),
-        &body_buf,
-    ) catch |err| {
+    const frame_bytes = encoder.encodeControlFrame(control_type, &body_buf) catch |err| {
         std.log.warn("[LIFECYCLE] cannot encode event: {}", .{err});
         return;
     };
@@ -106,14 +104,11 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
         return;
     };
     const key = @import("inflight.zig").StreamKey{ .transport = transport.id(), .stream = stream_id };
-    self.inflight.openRoute(key, .{
-        .target = .discard,
+    self.inflight.commitRoute(key, .{
+        .owner = null,
         .realm = ctx.realm,
         .last_active_at = now,
-    }) catch |err| {
-        std.log.warn("[LIFECYCLE] cannot track event completion: {}", .{err});
-        return;
-    };
+    });
 
     std.log.info("[LIFECYCLE] {s}: realm={} dest_id={} conn_token={} sequence={}", .{
         @tagName(kind),

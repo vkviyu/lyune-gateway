@@ -43,7 +43,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 | NATS 中继与服务端适配器 | [网关](../src/backend/nats) 与 [Go SDK](../validation/sdk/backend/nats) | `factory.zig`、`transport.zig`、`request.zig`、`broker.zig` 及 `server.go` |
 | 直连副本与后端调度 | [src/backend/mod.zig](../src/backend/mod.zig) | `router.zig`、`direct.zig`、`replica.zig` 和 `integration_test.zig` |
 | 原生客户端及语言绑定 | [src/client/mod.zig](../src/client/mod.zig) | `src/client_sdk.zig`、`src/client/lyune_client.h` 和 `bindings/node/` |
-| Go 客户端传输 | [sdk/client](../validation/sdk/client) 与 [internal/wss](../validation/sdk/internal/wss) | `dial.go` 决定建连和回退，`transport.go` 统一流操作，[protocol/wss.go](../validation/sdk/protocol/wss.go) 编解码信封 |
+| Go 客户端传输 | [sdk/client](../validation/sdk/client) 与 [internal/wss](../validation/sdk/internal/wss) | `dial.go` 决定建连和回退，[retry.go](../validation/sdk/client/retry.go) 管理 WSS 回退时的并发 QUIC 候选连接，`transport.go` 统一流操作，[protocol/wss.go](../validation/sdk/protocol/wss.go) 编解码信封 |
 | Go 客户端、后端及示例应用 | [validation/go.work](../validation/go.work) | [Go SDK](go_sdk.md)、`validation/client-agent/`、`validation/reactor/`、`validation/web-client/` |
 
 ## 4. 网关组件职责
@@ -57,13 +57,14 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 | [worker.zig](../src/worker/worker.zig) | 事件循环、QUIC 驱动、节点链路、通知、定时任务和停机。先从 `run` 看注册顺序 |
 | [data_plane.zig](../src/worker/data_plane.zig) | 每个 Worker 一份 `DataPlane`，持有连接表、回程表、后端路由器、推送和放置状态。借用协调器、时钟及可选节点链路 |
 | [bindings.zig](../src/worker/bindings.zig) | 将 Raw QUIC 回调和 `session.Handler` 转成数据面事件，关闭时按会话代次清理 |
-| `context.zig`、`connection.zig`、`index.zig`、`groups.zig` | 单会话状态、槽位与代次、连接及目标索引、组成员关系。索引复用 `foundation.FixedIndex` 的探测与删除逻辑 |
-| [ingress.zig](../src/worker/ingress.zig) 与 `ingress/` | 管理输入流、FIN、RESET 和 STOP。`buffers` 管残帧，`dispatch` 管 OPEN 与权限，`service` 绑定及续写后端流，`channels` 管临时数据 |
+| `context.zig`、`connection.zig`、`index.zig`、`groups.zig` | 单会话状态、槽位与代次、连接及目标索引、组成员关系。回调键直接使用 `foundation.FixedIndex`，用户设备链和群成员链由 `ChainIndex` 统一维护表头与链接 |
+| [ingress.zig](../src/worker/ingress.zig) 与 `ingress/` | 管理输入流、FIN、RESET 和 STOP。`dispatch` 管 OPEN 与权限，`service` 绑定及续写后端流，`channels` 管临时数据 |
+| [frame_buffers.zig](../src/worker/frame_buffers.zig) | `ClientBuffers` 按客户端流号保存残帧。`PushBuffers` 按后端传输实例和流号保存残帧 |
 | `auth.zig`、`lifecycle.zig` | 委托认证、解析 grant、发布在线和离线、撤销准入及关联的成员关系 |
-| [inflight.zig](../src/worker/inflight.zig) 与 [responses.zig](../src/worker/responses.zig) | 前者拥有认证等待和请求回程表，后者按归属处理后端事件，统一负责取消、超时和副本故障后的收尾 |
+| [inflight.zig](../src/worker/inflight.zig) 与 [responses.zig](../src/worker/responses.zig) | 前者负责发送前预留、提交、逆序回收和配额，[独立基准](../src/bench_inflight.zig) 测量满表操作。`responses.zig` 按归属处理后端事件，统一负责取消、超时和副本故障后的收尾 |
 | [egress.zig](../src/worker/egress.zig) 与 `delivery/` | 接收后端推送和交接。`routes` 选址，`fanout` 本地投递，`report` 汇总结果，`control` 处理踢线及绑定，`streaming` 管流式投递 |
 | `push_state.zig`、`push_session.zig`、`peer_link.zig` | 分别管理推送重组、跨帧投递关系、跨节点 QUIC/mTLS 链路。转交后的消息只做本地处理 |
-| `maintenance.zig`、`placement.zig` | 限量扫描放置漂移、准入过期和租约刷新，维护当前放置视图 |
+| `maintenance.zig`、`placement.zig` | 限量扫描放置漂移、准入过期和租约刷新，维护当前放置视图。`RedirectPorts` 按 QUIC 或 WSS 选择重定向端口，仅 QUIC 携带 CID 提示 |
 | [tests/fixture.zig](../src/worker/tests/fixture.zig) | 在无监听套接字的环境中组装数据面，按连接、上行、服务、推送、组播、节点与数据报分组验证 |
 
 ### session/ — 客户端会话契约
@@ -87,7 +88,7 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 
 - `packet_router` 被两条路径共用——内核 reuseport 误分流的兜底转投，以及 forward 隧道收到跨节点报文后的投递，因此不属于本机侧或集群侧任何一方；
 - `forward_tunnel` 需要 membership 才能把 node_id 解析成地址，也需要 packet_router 才能把报文交给目标 Worker；
-- `beginDrain` 必须先广播 `left` 再拒绝新连接，这条顺序约束横跨两侧。
+- `pollDrain` 让各 Worker 轮询同一次 `left` 广播。收到结果或超过共同期限后才拒绝新连接。
 
 两个可选字段只有三种合法组合：单机时都为 null；集群 + `direct` 时只有 membership；集群 + `anycast`/`l4_lb` 时两者都有。「有隧道无成员视图」不成立，`forwardSender()` 在运行期兜底检查该组合并返回 null。
 
@@ -116,17 +117,17 @@ foundation/   基础设施：配置、错误、网络地址、时间、异步 DN
 
 ### quic/ — QUIC 引擎
 
-picoquic 的 Zig 封装。`Endpoint` 在 CID 回调中调用 `io/cid.zig` 签发同时编码 node_id 与 Worker 归属的 12 字节 CID v1；`session.zig` 是唯一把客户端 cnx 适配为 `TransportSession` 的位置。
+[Endpoint](../src/quic/endpoint.zig) 封装 picoquic，固定回调表和 CID 归属字段的地址。`ServerDriver` 与 `AsyncClient` 在启动时直接传入回调表。CID 回调使用 `io/cid.zig` 签发含 node_id 与 Worker 归属的 12 字节 CID v1。`session.zig` 将客户端 cnx 适配为 `TransportSession`。原生 SDK 和后端连接池都使用 [AsyncClient](../src/reactor/client.zig)。
 
 ### io/ — I/O 与内核态分流
 
 [io/socket.zig](../src/io/socket.zig) 统一设置非阻塞和 close-on-exec 标志，负责端口绑定与实际地址查询。多 Worker 监听器复用端口，成员通信与转发隧道独占端口。
 
-`IoLoop` 基于 libxev（macOS kqueue / Linux io_uring），Linux 下 `sendmmsg` 批量发送。[send_queue.zig](../src/io/send_queue.zig) 负责阻塞时留存报文。[readiness.zig](../src/foundation/readiness.zig) 统一 UDP、TCP accept 和 Worker 通知在 kqueue 上的重新注册。`reuseport` 提供内核态 CID 分流；`cid` 负责 CID v1 编解码；`handoff` 提供误分流兜底的有界包交接；`forward` 负责带 HMAC、目标绑定和防重放的 request/response 双向节点隧道 v1，其 Worker 本地回程状态见 `reactor/return_path.zig`。
+`IoLoop` 基于 libxev（macOS kqueue / Linux io_uring），Linux 下 `sendmmsg` 批量发送。[send_queue.zig](../src/io/send_queue.zig) 负责阻塞时留存报文。[readiness.zig](../src/foundation/readiness.zig) 统一 UDP、TCP accept 和 Worker 通知在 kqueue 上的重新注册。`reuseport` 提供内核态 CID 分流；`cid` 负责 CID v1 编解码；`handoff` 分别管理解密前的原始包和解密后的应用消息；`forward` 负责带 HMAC、目标绑定和防重放的 request/response 双向节点隧道 v1，其 Worker 本地回程状态见 `reactor/return_path.zig`。
 
 ### foundation/ — 基础设施
 
-`foundation` 提供配置、错误、网络地址、时间、定容索引、realm、配额与放置工具。配置和 realm 引用协议中的路由类型。`resolver/interface.zig` 定义异步 DNS 契约，`cares.zig` 实现它。
+`foundation` 提供配置、错误、网络地址、时间、定容索引、realm、配额与放置工具。Direct 副本和 Peer 链路共用 [backoff.zig](../src/foundation/backoff.zig) 计算重连时间。配置和 realm 引用协议中的路由类型。`resolver/interface.zig` 定义异步 DNS 契约，`cares.zig` 实现它。
 
 ## 5. 客户端、服务端 SDK 和依赖约束
 

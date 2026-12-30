@@ -10,7 +10,6 @@ const codec = protocol.codec;
 const auth = @import("../auth.zig");
 const connection = @import("../connection.zig");
 const ConnectionContext = connection.ConnectionContext;
-const InboundExchange = connection.InboundExchange;
 const egress = @import("../egress.zig");
 const DataPlane = @import("../data_plane.zig").DataPlane;
 
@@ -19,15 +18,17 @@ const channels = @import("channels.zig");
 
 /// 单条客户端连接允许的并发交换数量。
 ///
-/// 每次进行中的交换都占着一条后端 QUIC 流和一条在途映射。没有这道限制，
-/// 单个客户端只要不断开新流就能吃满 Worker 的在途表和后端的流配额。
+/// 计入已接纳的业务和控制交换。输入条目可在应用 EOF 后继续占用，直到传输 FIN。
+/// 后端在途表另行计费，本地控制交换无需占用后端流。
 pub const max_inbound_exchanges_per_connection: usize = 64;
 
 /// 单帧分派的结果。
 pub const FrameOutcome = enum {
     /// 继续处理本次回调里剩下的帧。
     continue_stream,
-    /// 停止分帧，但不额外清理（连接已被标记关闭）。
+    /// OPEN 被拒绝。退出分帧后停止仍开放的输入，保留已写入的业务错误。
+    refused,
+    /// 当前输入已被终止或连接即将关闭，不再解析本批剩余字节。
     stop_stream,
     /// 停止分帧，并在循环外关闭整条连接。
     close_connection,
@@ -40,26 +41,25 @@ pub const FrameOutcome = enum {
 /// 后续帧即使伪造 8 字节的 OPEN 帧头，也改不了已经定型的投递目标。
 pub fn dispatchFrame(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame) FrameOutcome {
     if (ctx.inboundExchange(stream_id)) |active| {
-        if (active.input_stopped) return .stop_stream;
-        // eof 之后这条流上不该再有帧。这是无歧义的编码器错误：网关这边条目还在，
-        // 说明它确实见过这次交换的结束标记。
-        if (active.input_complete) {
-            std.log.warn("[STREAM] frame after eof on stream {}", .{stream_id});
-            return .close_connection;
-        }
-        // 一条流一次交换。交换还没结束就又来 OPEN，说明对端在复用流；
-        // 放行会让同一条客户端流上挂两条后端流，响应交错回来无法区分。
         if (parsed.header.isOpen()) {
             std.log.warn("[STREAM] a second OPEN on live stream {}", .{stream_id});
             return .close_connection;
         }
-        // 对等节点的会话流：这一帧是流式推送的续传，沿会话投递（设计文档 §5.3）。
-        if (active.push_session != 0) return continueSessionFrame(self, active, parsed);
-        service.append(self, ctx, stream_id, active, parsed) catch return .stop_stream;
+        switch (active.input) {
+            .complete => {
+                std.log.warn("[STREAM] frame after eof on stream {}", .{stream_id});
+                return .close_connection;
+            },
+            .peer => |session_id| {
+                egress.continuePeerSession(self, session_id, parsed);
+                if (parsed.header.isLast()) active.input = .complete;
+            },
+            .service => service.append(self, ctx, stream_id, active, parsed) catch return .stop_stream,
+        }
         return .continue_stream;
     }
 
-    if (!ctx.peer_node and ctx.stopped_inputs.contains(stream_id, false)) return .stop_stream;
+    if (ctx.stopped_inputs.contains(stream_id, false)) return .stop_stream;
     if (parsed.header.isOpen()) return openInboundExchange(self, ctx, stream_id, parsed);
 
     // 查不到交换的 DATA 帧一律丢弃，**不**升级为协议违规。
@@ -72,6 +72,12 @@ pub fn dispatchFrame(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, 
     // 丢弃是安全的：这一帧已经被完整解析，帧边界没有丢失，也没有任何字节被转发。
     std.log.warn("[STREAM] DATA frame with no live exchange on stream {}", .{stream_id});
     return .continue_stream;
+}
+
+/// 拒绝 OPEN 只终止当前输入。后续分片即便另起一个完整 OPEN 也不能再次投递。
+fn refuseInput(ctx: *ConnectionContext, stream_id: u64) FrameOutcome {
+    ctx.stopped_inputs.remember(stream_id);
+    return .refused;
 }
 
 /// OPEN 帧：按目的地开一次新交换。
@@ -98,16 +104,15 @@ fn openInboundExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64
         .gateway, .service => {},
     }
 
-    // 每次被接纳的交换都要占一个条目，条目要等 QUIC FIN 才清理。控制交换也算——
-    // 否则客户端只要在新流上发心跳而从不关流，就能让这张表无界增长。
+    // 在分流前统一限额，避免只发心跳却不关流也能耗尽输入表。
     if (ctx.inboundExchangeCount() >= max_inbound_exchanges_per_connection) {
         std.log.warn("[STREAM] too many concurrent exchanges on one connection, rejecting stream={}", .{stream_id});
         self.replyControl(ctx.session_handle, stream_id, .gateway_error, "too many concurrent exchanges");
-        return .continue_stream;
+        return refuseInput(ctx, stream_id);
     }
 
     if (parsed.header.dest_kind == .gateway) return openGatewayExchange(self, ctx, stream_id, parsed);
-    service.open(self, ctx, stream_id, parsed);
+    if (!service.open(self, ctx, stream_id, parsed)) return refuseInput(ctx, stream_id);
     return .continue_stream;
 }
 
@@ -154,7 +159,8 @@ fn openPeerNodeExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u6
 
     if (!parsed.header.isLast()) return openPeerSession(self, ctx, stream_id, realm, parsed);
 
-    egress.deliverFromPeer(self, realm, parsed.bytes);
+    egress.deliverFromPeer(self, realm, parsed);
+    ctx.stopped_inputs.remember(stream_id);
 
     // 不登记交换：这一帧已经处理完，这条流上不会再有内容，留条目只会占额度。
     return .continue_stream;
@@ -172,33 +178,21 @@ fn openPeerSession(
     // 开新流就能让这张表无界增长。
     if (ctx.inboundExchangeCount() >= max_inbound_exchanges_per_connection) {
         std.log.warn("[PEER] too many concurrent sessions on one peer link, refusing stream={}", .{stream_id});
-        return .continue_stream;
+        return refuseInput(ctx, stream_id);
     }
 
-    const session_id = egress.beginPeerSession(self, realm, parsed) orelse return .continue_stream;
-    ctx.registerInboundExchange(stream_id, .{ .push_session = session_id, .response_mode = parsed.header.response_mode }) catch |err| {
+    const session_id = egress.beginPeerSession(self, realm, parsed) orelse return refuseInput(ctx, stream_id);
+    ctx.registerInboundExchange(stream_id, .{ .peer = session_id }) catch |err| {
         err_handler.reportError(.session, "Failed to track a peer streaming session", err);
         // 条目登记不上，后续 DATA 就再也对不上会话，这个会话只能就地作废
         // ——留着它等于让客户端收一段永远等不到尾巴的字节流。
         egress.abortSessionById(self, session_id);
-        return .continue_stream;
+        return refuseInput(ctx, stream_id);
     };
     return .continue_stream;
 }
 
-/// 会话流上的 DATA 帧：沿会话续传。
-fn continueSessionFrame(self: *DataPlane, active: *InboundExchange, parsed: codec.Frame) FrameOutcome {
-    egress.continuePeerSession(self, active.push_session, parsed);
-    if (parsed.header.isLast()) {
-        // 会话已经在 egress 那侧收尾。条目留着当"这条流用过了"的凭据，等 QUIC FIN
-        // 时清理；会话号清零，免得收尾路径再去作废一个已经正常结束的会话。
-        active.push_session = 0;
-        active.input_complete = true;
-    }
-    return .continue_stream;
-}
-
-/// 与网关自身的交换：心跳、认证、断开等控制操作。
+/// 控制交换必须在 OPEN 中结束，后续回程可以独立等待认证结果。
 fn openGatewayExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame) FrameOutcome {
     // 流式控制交换（例如客户端持续上报遥测）协议上是允许的（设计文档 §5.1），
     // 但网关侧还没有消费方。明确拒绝而不是把首帧当成完整请求处理——后者会让
@@ -206,15 +200,15 @@ fn openGatewayExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64
     if (!parsed.header.isLast()) {
         std.log.warn("[CTRL] streaming control exchange is not supported yet: stream={}", .{stream_id});
         self.replyControl(ctx.session_handle, stream_id, .gateway_error, "streaming control exchange not supported");
-        return .continue_stream;
+        return refuseInput(ctx, stream_id);
     }
 
     // 记账在处理之前：handleControlFrame 可能置位 close_requested，此后不该再
     // 往这条连接的表里写东西。
-    ctx.registerInboundExchange(stream_id, .{ .response_mode = parsed.header.response_mode, .input_complete = true }) catch |err| {
+    ctx.registerInboundExchange(stream_id, .complete) catch |err| {
         err_handler.reportError(.session, "Failed to track control exchange", err);
         self.replyControl(ctx.session_handle, stream_id, .gateway_error, "gateway busy");
-        return .continue_stream;
+        return refuseInput(ctx, stream_id);
     };
 
     handleControlFrame(self, ctx, stream_id, parsed);

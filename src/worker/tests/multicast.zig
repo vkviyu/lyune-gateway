@@ -1,4 +1,5 @@
 const std = @import("std");
+const StreamHandle = @import("../../backend/mod.zig").transport.StreamHandle;
 const foundation = @import("../../foundation/mod.zig");
 const protocol = @import("../../protocol/mod.zig");
 const quic = @import("../../quic/mod.zig");
@@ -68,11 +69,11 @@ test "a backend can put a connection into a multicast group" {
     var body_buf: [128]u8 = undefined;
     const join = try testGroupFrame(&frame_buf, &body_buf, .join_group, 777, &[_]u128{token.encode()});
     egress.handlePush(&worker, transport, test_realm, testPushEvent(0x31, join));
-    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.groupCount(test_realm, 777));
+    try std.testing.expectEqual(@as(usize, 1), worker.conn_manager.groupConnections(test_realm, 777).count());
 
     const leave = try testGroupFrame(&frame_buf, &body_buf, .leave_group, 777, &[_]u128{token.encode()});
     egress.handlePush(&worker, transport, test_realm, testPushEvent(0x35, leave));
-    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.groupCount(test_realm, 777));
+    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.groupConnections(test_realm, 777).count());
 }
 
 // 与 kick 同源的授权洞：realm A 的后端不能把 realm B 的连接塞进自己的组，
@@ -100,8 +101,8 @@ test "a cross-realm group join is refused" {
     // 从 realm 0（test_realm）的后端发来，目标在 realm 7。
     egress.handlePush(&worker, transport, test_realm, testPushEvent(0x39, join));
 
-    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.groupCount(test_realm, 777));
-    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.groupCount(victim_realm, 777));
+    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.groupConnections(test_realm, 777).count());
+    try std.testing.expectEqual(@as(usize, 0), worker.conn_manager.groupConnections(victim_realm, 777).count());
 }
 
 // 组播的投递回报只能表达"本位置一个成员都没有"——别的位置有没有成员，发起方无从得知。
@@ -129,7 +130,7 @@ test "a multicast push to an empty group reports the group back" {
         .{ .eof = true, .report = true },
     );
 
-    const backend_stream: u64 = 0x41;
+    const backend_stream: StreamHandle = 0x41;
     egress.handlePush(&worker, transport, test_realm, testPushEvent(backend_stream, push));
 
     const report = try codec.parseExactFrame(recorder.lastWrite());
@@ -161,7 +162,7 @@ test "a streaming multicast push opens a session on the same path as .peer" {
     var body_buf: [128]u8 = undefined;
     const head = try testMulticastFrame(&frame_buf, &body_buf, &[_]u64{500}, "state", .{ .report = true });
 
-    const backend_stream: u64 = 0x45;
+    const backend_stream: StreamHandle = 0x45;
     egress.handlePush(&worker, transport, test_realm, testStreamEvent(backend_stream, head));
 
     try std.testing.expectEqual(@as(usize, 1), worker.egress.sessions.liveCount());
@@ -198,8 +199,7 @@ test "a push whose home is another worker is handed off, not reported unreachabl
     try std.testing.expectEqual(foundation.placement.Strategy.affinity, worker.placement.view.strategy);
 
     // 找一个 home 落在 Worker 1 的 dest_id：选址是纯函数，所以这里能直接算。
-    var elsewhere: u64 = 1;
-    while (worker.placement.view.isHome(test_realm, elsewhere)) : (elsewhere += 1) {}
+    const elsewhere = try fixture.destinationForWorker(worker.placement.view, 1);
 
     var frame_buf: [256]u8 = undefined;
     var body_buf: [128]u8 = undefined;
@@ -217,7 +217,7 @@ test "a push whose home is another worker is handed off, not reported unreachabl
     const handed = coordinator.messageRouter().pop(1);
     try std.testing.expect(handed != null);
     try std.testing.expectEqual(test_realm, handed.?.realm);
-    try std.testing.expectEqualSlices(u8, push, handed.?.bytes());
+    try std.testing.expectEqualSlices(u8, push, handed.?.payload);
 
     // 回报里不该有它：已被 Worker 1 受理。
     const report = try codec.parseExactFrame(recorder.lastWrite());
@@ -241,8 +241,7 @@ test "a peer push probes every local worker even when affinity home is this work
     var worker = try testWorker(allocator, &coordinator, transport);
     defer worker.deinit();
 
-    var local_home: u64 = 1;
-    while (!worker.placement.view.isHome(test_realm, local_home)) : (local_home += 1) {}
+    const local_home = try fixture.destinationForWorker(worker.placement.view, 0);
 
     var frame_buf: [256]u8 = undefined;
     var body_buf: [128]u8 = undefined;
@@ -256,12 +255,12 @@ test "a peer push probes every local worker even when affinity home is this work
 
     egress.handlePush(&worker, transport, test_realm, testPushEvent(0x52, push));
 
-    // 旧实现会因 `isHome == true` 只查 Worker 0，从而漏掉实际由 reuseport 放在
+    // 旧实现会因首选位置是 Worker 0 而只查本地，从而漏掉实际由 reuseport 放在
     // Worker 1 的 WSS/QUIC 连接。现在每个其他 Worker 都恰好收到一次交接。
     const handed = coordinator.messageRouter().pop(1);
     try std.testing.expect(handed != null);
     try std.testing.expectEqual(test_realm, handed.?.realm);
-    try std.testing.expectEqualSlices(u8, push, handed.?.bytes());
+    try std.testing.expectEqualSlices(u8, push, handed.?.payload);
     try std.testing.expect(coordinator.messageRouter().pop(1) == null);
 
     const report = try codec.parseExactFrame(recorder.lastWrite());
@@ -283,8 +282,7 @@ test "a handed-off message is delivered locally and never re-routed" {
     defer worker.deinit();
 
     // 这个 dest_id 的 home 是另一个 Worker，本 Worker 上也没有它的连接。
-    var elsewhere: u64 = 1;
-    while (worker.placement.view.isHome(test_realm, elsewhere)) : (elsewhere += 1) {}
+    const elsewhere = try fixture.destinationForWorker(worker.placement.view, 1);
 
     var frame_buf: [256]u8 = undefined;
     var body_buf: [128]u8 = undefined;

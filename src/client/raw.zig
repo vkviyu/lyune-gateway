@@ -26,24 +26,28 @@ pub const Raw = struct {
         const allocator = session.allocator;
         self.ca_path = try allocator.dupeSentinel(u8, ca, 0);
         errdefer allocator.free(self.ca_path);
-        self.io = try AsyncClient.init(allocator, .{ .base = .{
+        self.io = try AsyncClient.init(allocator, .{
             .max_connections = 1,
             .max_datagram_frame_size = max_datagram_bytes,
             .root_cert_file = self.ca_path,
             .verify_cert = true,
-        } }, &self.loop);
+        }, &self.loop);
         errdefer self.io.deinit();
         self.handle = null;
-        self.io.setCallbacks(self, onReady, onData, onClose);
-        self.io.setStreamControlCallback(onControl);
-        self.io.setDatagramCallback(onDatagram);
-        self.io.start();
+        self.io.start(.{
+            .context = self,
+            .on_ready = onReady,
+            .on_stream_data = onData,
+            .on_stream_control = onControl,
+            .on_datagram = onDatagram,
+            .on_close = onClose,
+        });
         self.handle = try self.io.connectAddress(addr, sni, null);
     }
 
     pub fn deinit(self: *Raw) void {
         if (self.handle) |handle| self.io.closeConnection(handle);
-        const allocator = self.io.allocator;
+        const allocator = self.session.allocator;
         self.io.deinit();
         self.loop.deinit();
         allocator.free(self.ca_path);

@@ -3,7 +3,47 @@
 //! the previous membership still needed for delivery during convergence.
 
 const std = @import("std");
-const placement = @import("../foundation/mod.zig").placement;
+const foundation = @import("../foundation/mod.zig");
+const placement = foundation.placement;
+const cid = @import("../io/mod.zig").cid;
+const RedirectHint = @import("../protocol/mod.zig").body.RedirectHint;
+const Kind = @import("../session/mod.zig").transport.Kind;
+
+/// 各节点按接入类型使用相同的监听端口。端口 0 是临时端口，不能作为拨号目标。
+pub const RedirectPorts = struct {
+    raw_quic: u16,
+    wss: ?u16 = null,
+
+    pub fn encode(self: RedirectPorts, kind: Kind, home: placement.Location, address: foundation.net.Address, buf: []u8) ?[]const u8 {
+        const port = switch (kind) {
+            .raw_quic => self.raw_quic,
+            .wss => self.wss orelse return null,
+        };
+        if (port == 0) return null;
+        var dial_buf: [64]u8 = undefined;
+        const dial = foundation.net.writeDialString(foundation.net.withPort(address, port), &dial_buf) catch return null;
+        const hint = cid.placementHint(home.node_id, home.worker_id);
+        const len = RedirectHint.encode(buf, if (kind == .raw_quic) &hint else &.{}, dial) catch return null;
+        return buf[0..len];
+    }
+};
+
+test "redirect preserves the binding and only QUIC carries a CID hint" {
+    const t = std.testing;
+    const ports = RedirectPorts{ .raw_quic = 8443, .wss = 9443 };
+    const address = foundation.net.initIp4(.{ 192, 0, 2, 1 }, 7946);
+    const home = placement.Location{ .node_id = 2, .worker_id = 3 };
+    var buf: [128]u8 = undefined;
+    const raw = try RedirectHint.decode(ports.encode(.raw_quic, home, address, &buf).?);
+    try t.expectEqualStrings("192.0.2.1:8443", raw.address);
+    try t.expectEqualSlices(u8, &cid.placementHint(2, 3), raw.hint);
+    const wss = try RedirectHint.decode(ports.encode(.wss, home, address, &buf).?);
+    try t.expectEqualStrings("192.0.2.1:9443", wss.address);
+    try t.expectEqual(0, wss.hint.len);
+    const disabled = RedirectPorts{ .raw_quic = 0 };
+    try t.expect(disabled.encode(.wss, home, address, &buf) == null);
+    try t.expect(disabled.encode(.raw_quic, home, address, &buf) == null);
+}
 
 const grace_us = 30 * std.time.us_per_s;
 

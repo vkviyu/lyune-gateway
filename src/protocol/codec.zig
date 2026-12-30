@@ -116,85 +116,6 @@ pub const FrameEncoder = struct {
     pub fn encodeControlReply(self: *FrameEncoder, ctrl_type: ControlType, body: []const u8) frame.FrameError![]const u8 {
         return self.encodeOpen(.gateway, RouteId.init(0, @intFromEnum(ctrl_type)), .none, Flags.last(), body);
     }
-
-    /// 编码心跳请求
-    pub fn encodeHeartbeat(self: *FrameEncoder) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.heartbeat, &.{});
-    }
-
-    /// 编码心跳响应
-    pub fn encodeHeartbeatAck(self: *FrameEncoder) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.heartbeat_ack, &.{});
-    }
-
-    /// 编码 Ping 请求
-    pub fn encodePing(self: *FrameEncoder, payload: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.ping, payload);
-    }
-
-    /// 编码 Pong 响应
-    pub fn encodePong(self: *FrameEncoder, payload: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.pong, payload);
-    }
-
-    /// 编码认证请求（Client → Gateway）
-    pub fn encodeAuthRequest(self: *FrameEncoder, token: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.auth_request, token);
-    }
-
-    /// 编码认证成功响应（认证服务 → 网关 → 客户端）
-    ///
-    /// body 必须以 `body.AuthGrant` 的 12 字节前缀开头（设计文档 §10.3）：网关要从
-    /// 里面读 `dest_id` 与 TTL。前缀之后可以跟任意不透明数据，网关不解析，原样透传。
-    pub fn encodeAuthSuccess(self: *FrameEncoder, granted_body: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.auth_success, granted_body);
-    }
-
-    /// 编码认证失败响应（Gateway → Client）
-    pub fn encodeAuthFailure(self: *FrameEncoder, reason: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.auth_failure, reason);
-    }
-
-    /// 编码踢下线通知（Gateway → Client）
-    pub fn encodeKickOff(self: *FrameEncoder, reason: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.kick_off, reason);
-    }
-
-    /// 编码客户端主动断开（Client → Gateway）
-    pub fn encodeDisconnect(self: *FrameEncoder) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.disconnect, &.{});
-    }
-
-    /// 编码强制关闭连接（Gateway → Client）
-    pub fn encodeForceClose(self: *FrameEncoder, reason: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.force_close, reason);
-    }
-
-    /// 编码重定向（Gateway → Client）
-    ///
-    /// body 必须是 `body.RedirectHint` 的编码形态。这一帧发出之后网关会立刻关闭连接
-    /// ——重定向是强制的，不是建议（理由见设计文档 §8.5 策略 B）。
-    pub fn encodeRedirect(self: *FrameEncoder, hint_body: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.redirect, hint_body);
-    }
-
-    /// 编码组播加组（Backend → Gateway）
-    ///
-    /// body 必须是 `body.GroupBinding` 的编码形态。网关自己不产生它，这个方向给
-    /// 测试与后端 SDK 用。
-    pub fn encodeJoinGroup(self: *FrameEncoder, binding_body: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.join_group, binding_body);
-    }
-
-    /// 编码组播退组（Backend → Gateway）
-    pub fn encodeLeaveGroup(self: *FrameEncoder, binding_body: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.leave_group, binding_body);
-    }
-
-    /// 编码网关错误（Gateway → Client）
-    pub fn encodeGatewayError(self: *FrameEncoder, error_info: []const u8) frame.FrameError![]const u8 {
-        return self.encodeControlFrame(.gateway_error, error_info);
-    }
 };
 
 // ============================================================================
@@ -385,25 +306,10 @@ test "FrameScanner needs a full header before deciding" {
     try std.testing.expectEqual(OPEN_HEADER_SIZE - 1, scanner.remainder().len);
 }
 
-test "FrameEncoder control frame encode/decode roundtrip" {
-    var buf: [1024]u8 = undefined;
-    var encoder = FrameEncoder.init(&buf);
-
-    const token = "my-secret-token-123";
-    const auth_frame = try encoder.encodeAuthRequest(token);
-
-    const parsed = try parseExactFrame(auth_frame);
-
-    try std.testing.expectEqual(DestKind.gateway, parsed.header.dest_kind);
-    try std.testing.expectEqual(ControlType.auth_request, parsed.header.controlType().?);
-    try std.testing.expectEqualStrings(token, parsed.body);
-    try std.testing.expectEqual(auth_frame.len, parsed.bytes.len);
-}
-
 test "parseExactFrame rejects trailing bytes" {
     var buf: [1024]u8 = undefined;
     var encoder = FrameEncoder.init(&buf);
-    const heartbeat = try encoder.encodeHeartbeat();
+    const heartbeat = try encoder.encodeControlFrame(.heartbeat, &.{});
 
     var padded: [64]u8 = undefined;
     @memcpy(padded[0..heartbeat.len], heartbeat);
@@ -412,22 +318,25 @@ test "parseExactFrame rejects trailing bytes" {
     try std.testing.expectError(error.FrameLengthMismatch, parseExactFrame(padded[0 .. heartbeat.len + 1]));
 }
 
-test "FrameEncoder all control frame types" {
-    var buf: [1024]u8 = undefined;
+test "all defined control codes round-trip as single gateway frames" {
+    var buf: [64]u8 = undefined;
     var encoder = FrameEncoder.init(&buf);
+    for (std.enums.values(ControlType)) |ctrl| {
+        const encoded = try encoder.encodeControlFrame(ctrl, "body");
+        const parsed = try parseExactFrame(encoded);
+        try std.testing.expect(parsed.header.isOpen() and parsed.header.isLast());
+        try std.testing.expectEqual(DestKind.gateway, parsed.header.dest_kind);
+        try std.testing.expectEqual(ctrl, parsed.header.controlType().?);
+        try std.testing.expectEqual(ctrl.clientRequestMode() orelse .none, parsed.header.response_mode);
+        try std.testing.expectEqualStrings("body", parsed.body);
+        try std.testing.expectEqual(encoded.len, parsed.bytes.len);
 
-    // 测试所有控制帧编码方法都能正常工作
-    _ = try encoder.encodeHeartbeat();
-    _ = try encoder.encodeHeartbeatAck();
-    _ = try encoder.encodePing("ping-payload");
-    _ = try encoder.encodePong("pong-payload");
-    _ = try encoder.encodeAuthRequest("token");
-    _ = try encoder.encodeAuthSuccess("user-info");
-    _ = try encoder.encodeAuthFailure("invalid token");
-    _ = try encoder.encodeKickOff("reason");
-    _ = try encoder.encodeDisconnect();
-    _ = try encoder.encodeForceClose("error");
-    _ = try encoder.encodeGatewayError("internal error");
+        // A reply may reuse the request opcode, but never asks for another reply.
+        const reply = try parseExactFrame(try encoder.encodeControlReply(ctrl, ""));
+        try std.testing.expectEqual(ctrl, reply.header.controlType().?);
+        try std.testing.expectEqual(frame.ResponseMode.none, reply.header.response_mode);
+        try std.testing.expect(reply.header.isLast());
+    }
 }
 
 test "FrameEncoder refuses a body that does not fit the buffer" {
@@ -437,21 +346,4 @@ test "FrameEncoder refuses a body that does not fit the buffer" {
         error.BufferTooSmall,
         encoder.encodeOpen(.service, RouteId.init(1, 1), .required, .{}, "too long for this buffer"),
     );
-}
-
-test "client control requests and one-way replies agree on response modes" {
-    var buf: [128]u8 = undefined;
-    var encoder = FrameEncoder.init(&buf);
-    for ([_]ControlType{ .heartbeat, .ping, .auth_request, .bind_channel, .unbind_channel }) |ctrl| {
-        const request = try parseExactFrame(try encoder.encodeControlFrame(ctrl, ""));
-        try std.testing.expectEqual(frame.ResponseMode.required, request.header.response_mode);
-        try std.testing.expectEqual(FrameHeader.initControl(ctrl, 0), request.header);
-        const reply = try parseExactFrame(try encoder.encodeControlReply(ctrl, ""));
-        try std.testing.expectEqual(frame.ResponseMode.none, reply.header.response_mode);
-    }
-    for ([_]ControlType{ .pong, .heartbeat_ack, .auth_success, .auth_failure, .disconnect, .redirect }) |ctrl| {
-        const reply = try parseExactFrame(try encoder.encodeControlFrame(ctrl, ""));
-        try std.testing.expectEqual(frame.ResponseMode.none, reply.header.response_mode);
-        try std.testing.expectEqual(FrameHeader.initControl(ctrl, 0), reply.header);
-    }
 }

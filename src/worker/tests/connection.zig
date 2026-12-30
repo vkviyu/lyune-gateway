@@ -58,6 +58,49 @@ test "connection pool reuses slots and refuses overflow" {
     try std.testing.expect(handleOf(&manager, &third).eql(findSession(&manager, &third).?.session_handle));
 }
 
+test "maintenance batches charge holes and peers and keep independent cursors" {
+    var manager = try testManager(5);
+    defer manager.deinit();
+    const first = try manager.addSession(testTransport(0x1000), test_realm);
+    const hole = try manager.addSession(testTransport(0x2000), test_realm);
+    _ = try manager.addPeerNode(testTransport(0x3000));
+    const last = try manager.addSession(testTransport(0x4000), test_realm);
+    manager.removeSession(hole.session_handle);
+
+    var a: usize = 0;
+    var b: usize = 0;
+    var batch = manager.clientBatch(&a, 2);
+    try std.testing.expectEqual(first, batch.next().?);
+    try std.testing.expect(batch.next() == null);
+    var other = manager.clientBatch(&b, 1);
+    try std.testing.expectEqual(first, other.next().?);
+    batch = manager.clientBatch(&a, 2);
+    try std.testing.expectEqual(last, batch.next().?);
+    try std.testing.expect(batch.next() == null);
+    try std.testing.expectEqual(4, a);
+    batch = manager.clientBatch(&a, 2);
+    try std.testing.expect(batch.next() == null);
+    try std.testing.expectEqual(0, a);
+    try std.testing.expectEqual(1, b);
+    try std.testing.expect(batch.next() == null);
+}
+
+test "an exact maintenance batch boundary wraps without an empty tick" {
+    var manager = try testManager(4);
+    defer manager.deinit();
+    const first = try manager.addSession(testTransport(0x1000), test_realm);
+    var cursor: usize = 0;
+    for (0..2) |_| {
+        var batch = manager.clientBatch(&cursor, 2);
+        try std.testing.expectEqual(first, batch.next().?);
+        try std.testing.expect(batch.next() == null);
+        try std.testing.expectEqual(2, cursor);
+        batch = manager.clientBatch(&cursor, 2);
+        try std.testing.expect(batch.next() == null);
+        try std.testing.expectEqual(0, cursor);
+    }
+}
+
 test "index table keeps probe chains intact after churn" {
     // 回移删除的回归测试：同一簇里删掉中间的键之后，后面的键仍要能查到。
     // 用墓碑或直接置空都会在这里暴露成 null。
@@ -120,14 +163,14 @@ test "one dest_id addresses every connection bound to it" {
     manager.bindDest(handleOf(&manager, &desktop), 42);
     manager.bindDest(handleOf(&manager, &other), 99);
 
-    try std.testing.expectEqual(@as(usize, 2), manager.destCount(test_realm, 42));
+    try std.testing.expectEqual(@as(usize, 2), manager.destConnections(test_realm, 42).count());
     try std.testing.expect(destChainHas(&manager, test_realm, 42, handleOf(&manager, &phone)));
     try std.testing.expect(destChainHas(&manager, test_realm, 42, handleOf(&manager, &desktop)));
     try std.testing.expect(!destChainHas(&manager, test_realm, 42, handleOf(&manager, &other)));
 
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(test_realm, 99));
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(test_realm, 99).count());
     // 没有人绑定过的标识就是"不可达"，这是投递回报的判据。
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(test_realm, 7));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(test_realm, 7).count());
 }
 
 test "dest_id 0 means not addressable and never enters the index" {
@@ -139,7 +182,7 @@ test "dest_id 0 means not addressable and never enters the index" {
 
     manager.bindDest(ctx.session_handle, 0);
     try std.testing.expectEqual(@as(u64, 0), ctx.dest_id);
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(test_realm, 0));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(test_realm, 0).count());
 }
 
 test "removing a connection unlinks it and keeps the rest of the chain reachable" {
@@ -161,18 +204,18 @@ test "removing a connection unlinks it and keeps the rest of the chain reachable
     manager.bindDest(a_handle, 5);
     manager.bindDest(b_handle, 5);
     manager.bindDest(c_handle, 5);
-    try std.testing.expectEqual(@as(usize, 3), manager.destCount(test_realm, 5));
+    try std.testing.expectEqual(@as(usize, 3), manager.destConnections(test_realm, 5).count());
 
     // 摘掉链中间那个（挂链是前插，所以 b 在 c 与 a 之间）。
     manager.removeSession(handleOf(&manager, &b));
-    try std.testing.expectEqual(@as(usize, 2), manager.destCount(test_realm, 5));
+    try std.testing.expectEqual(@as(usize, 2), manager.destConnections(test_realm, 5).count());
     try std.testing.expect(destChainHas(&manager, test_realm, 5, a_handle));
     try std.testing.expect(destChainHas(&manager, test_realm, 5, c_handle));
     try std.testing.expect(!destChainHas(&manager, test_realm, 5, b_handle));
 
     // 摘掉链头。
     manager.removeSession(handleOf(&manager, &c));
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(test_realm, 5));
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(test_realm, 5).count());
     try std.testing.expect(destChainHas(&manager, test_realm, 5, a_handle));
 }
 
@@ -185,16 +228,16 @@ test "the index entry disappears when its last connection goes away" {
     const conn = testTransport(0x1000);
     _ = try manager.addSession(conn, test_realm);
     manager.bindDest(handleOf(&manager, &conn), 77);
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(test_realm, 77));
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(test_realm, 77).count());
 
     manager.removeSession(handleOf(&manager, &conn));
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(test_realm, 77));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(test_realm, 77).count());
 
     // 槽位复用之后也不能"复活"旧绑定。
     const reused = testTransport(0x4000);
     const ctx = try manager.addSession(reused, test_realm);
     try std.testing.expectEqual(@as(u64, 0), ctx.dest_id);
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(test_realm, 77));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(test_realm, 77).count());
 }
 
 test "rebinding moves a connection off its old dest_id" {
@@ -209,8 +252,8 @@ test "rebinding moves a connection off its old dest_id" {
     manager.bindDest(ctx.session_handle, 2);
 
     try std.testing.expectEqual(@as(u64, 2), ctx.dest_id);
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(test_realm, 1));
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(test_realm, 2));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(test_realm, 1).count());
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(test_realm, 2).count());
 }
 
 test "dest chains survive a churn that stresses the probe sequence" {
@@ -230,7 +273,7 @@ test "dest chains survive a churn that stresses the probe sequence" {
         manager.bindDest(session_handles[i], @as(u64, i % 4) + 1);
     }
     for (1..5) |d| {
-        try std.testing.expectEqual(@as(usize, 16), manager.destCount(test_realm, @intCast(d)));
+        try std.testing.expectEqual(@as(usize, 16), manager.destConnections(test_realm, @intCast(d)).count());
     }
 
     // 按 4 个一组隔组删除。这样每条 dest 链都只丢一半，而不是整条消失——
@@ -246,7 +289,7 @@ test "dest chains survive a churn that stresses the probe sequence" {
     }
 
     for (1..5) |d| {
-        try std.testing.expectEqual(@as(usize, 8), manager.destCount(test_realm, @intCast(d)));
+        try std.testing.expectEqual(@as(usize, 8), manager.destConnections(test_realm, @intCast(d)).count());
     }
     for (conns, 0..) |conn, i| {
         const dest: u64 = @as(u64, i % 4) + 1;
@@ -276,20 +319,20 @@ test "the same dest_id in two realms addresses two different connections" {
     manager.bindDest(in_a_handle, 1);
     manager.bindDest(in_b_handle, 1);
 
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(realm_a, 1));
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(realm_b, 1));
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(realm_a, 1).count());
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(realm_b, 1).count());
     try std.testing.expect(destChainHas(&manager, realm_a, 1, in_a_handle));
     try std.testing.expect(!destChainHas(&manager, realm_a, 1, in_b_handle));
     try std.testing.expect(destChainHas(&manager, realm_b, 1, in_b_handle));
     try std.testing.expect(!destChainHas(&manager, realm_b, 1, in_a_handle));
 
     // 第三个 realm 里这个号码根本不存在，不会回落到任何人。
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(8, 1));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(8, 1).count());
 
     // 摘掉一个 realm 的连接不影响另一个（回移删除必须按整键比较）。
     manager.removeSession(handleOf(&manager, &in_a));
-    try std.testing.expectEqual(@as(usize, 0), manager.destCount(realm_a, 1));
-    try std.testing.expectEqual(@as(usize, 1), manager.destCount(realm_b, 1));
+    try std.testing.expectEqual(@as(usize, 0), manager.destConnections(realm_a, 1).count());
+    try std.testing.expectEqual(@as(usize, 1), manager.destConnections(realm_b, 1).count());
 }
 
 test "a ConnToken locates exactly one connection and expires with its slot" {
@@ -333,6 +376,31 @@ test "a ConnToken locates exactly one connection and expires with its slot" {
     elsewhere = fresh;
     elsewhere.slot = 99;
     try std.testing.expect(manager.byToken(elsewhere) == null);
+}
+
+test "slot reuse past the wire generation width invalidates old handles and tokens only" {
+    const t = std.testing;
+    var manager = try testManager(2);
+    defer manager.deinit();
+    const sibling = (try manager.addSession(testTransport(0x1000), test_realm)).session_handle;
+    const sibling_token = manager.tokenFor(sibling).?;
+    const transport = testTransport(0x2000);
+    const first = (try manager.addSession(transport, test_realm)).session_handle;
+    const old = manager.tokenFor(first).?;
+    var current = first;
+    for (0..1 << @bitSizeOf(@TypeOf(old.generation))) |_| {
+        manager.removeSession(current);
+        current = (try manager.addSession(transport, test_realm)).session_handle;
+    }
+    const latest = manager.tokenFor(current).?;
+    try t.expectEqual(first.slot, current.slot);
+    try t.expectEqual(old.generation, latest.generation);
+    try t.expect(!first.eql(current));
+    try t.expect(manager.getByHandle(first) == null);
+    try t.expect(manager.byToken(old) == null);
+    try t.expect(current.eql(manager.byToken(latest).?.session_handle));
+    try t.expect(sibling.eql(manager.byToken(sibling_token).?.session_handle));
+    try t.expectEqual(16, @sizeOf(ConnToken));
 }
 
 test "a ConnToken from a previous process incarnation never locates a new connection" {
@@ -483,18 +551,18 @@ test "a connection can belong to several groups and a group to several connectio
     try manager.joinGroup(phone_handle, 200);
     try manager.joinGroup(desktop_handle, 100);
 
-    try std.testing.expectEqual(@as(usize, 2), manager.groupCount(test_realm, 100));
-    try std.testing.expectEqual(@as(usize, 1), manager.groupCount(test_realm, 200));
+    try std.testing.expectEqual(@as(usize, 2), manager.groupConnections(test_realm, 100).count());
+    try std.testing.expectEqual(@as(usize, 1), manager.groupConnections(test_realm, 200).count());
 
     // 重复加入必须幂等：后端重发 join 不该让同一条连接在组里出现两次
     // （否则一次扇出会给它投两遍）。
     try manager.joinGroup(phone_handle, 100);
-    try std.testing.expectEqual(@as(usize, 2), manager.groupCount(test_realm, 100));
+    try std.testing.expectEqual(@as(usize, 2), manager.groupConnections(test_realm, 100).count());
 
     // 退一个组不影响另一个组，也不影响同组的其他连接。
     manager.leaveGroup(phone_handle, 100);
-    try std.testing.expectEqual(@as(usize, 1), manager.groupCount(test_realm, 100));
-    try std.testing.expectEqual(@as(usize, 1), manager.groupCount(test_realm, 200));
+    try std.testing.expectEqual(@as(usize, 1), manager.groupConnections(test_realm, 100).count());
+    try std.testing.expectEqual(@as(usize, 1), manager.groupConnections(test_realm, 200).count());
     var remaining = manager.groupConnections(test_realm, 100);
     try std.testing.expect(desktop_handle.eql(remaining.next().?.session_handle));
 }
@@ -513,9 +581,9 @@ test "closing a connection leaves every group it was in" {
     try manager.joinGroup(handle, 3);
 
     manager.removeSession(handleOf(&manager, &conn));
-    try std.testing.expectEqual(@as(usize, 0), manager.groupCount(test_realm, 1));
-    try std.testing.expectEqual(@as(usize, 0), manager.groupCount(test_realm, 2));
-    try std.testing.expectEqual(@as(usize, 0), manager.groupCount(test_realm, 3));
+    try std.testing.expectEqual(@as(usize, 0), manager.groupConnections(test_realm, 1).count());
+    try std.testing.expectEqual(@as(usize, 0), manager.groupConnections(test_realm, 2).count());
+    try std.testing.expectEqual(@as(usize, 0), manager.groupConnections(test_realm, 3).count());
 
     // 边池必须真的还回来了，否则连接反复建立/关闭会把它耗干。
     const again = testTransport(0x3000);
@@ -541,8 +609,8 @@ test "groups are isolated per realm" {
     try manager.joinGroup(in_a_handle, 1);
     try manager.joinGroup(in_b_handle, 1);
 
-    try std.testing.expectEqual(@as(usize, 1), manager.groupCount(7, 1));
-    try std.testing.expectEqual(@as(usize, 1), manager.groupCount(9, 1));
+    try std.testing.expectEqual(@as(usize, 1), manager.groupConnections(7, 1).count());
+    try std.testing.expectEqual(@as(usize, 1), manager.groupConnections(9, 1).count());
     var in_realm_7 = manager.groupConnections(7, 1);
     var in_realm_9 = manager.groupConnections(9, 1);
     try std.testing.expect(in_a_handle.eql(in_realm_7.next().?.session_handle));

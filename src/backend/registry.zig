@@ -85,8 +85,8 @@ const Stub = struct {
         return BackendTransport.init(Stub, self);
     }
 
-    pub fn resolveImpl(_: *Stub, _: ?api.ResolveCallback, _: ?*anyopaque) void {}
-    pub fn sendStreamImpl(_: *Stub, handle: ?u64, _: []const u8, _: bool) api.TransportError!u64 {
+    pub fn resolveImpl(_: *Stub, _: ?api.ResolveCallback) void {}
+    pub fn sendStreamImpl(_: *Stub, handle: ?api.StreamHandle, _: []const u8, _: bool) api.TransportError!api.StreamHandle {
         return handle orelse 0;
     }
     pub fn receiveImpl(_: *Stub) api.TransportError!?api.TransportRecv {

@@ -12,6 +12,7 @@ const receive = @import("receive.zig");
 const pool_mod = @import("pool.zig");
 const BackendPool = pool_mod.BackendPool;
 const BackendTransport = backend_mod.BackendTransport;
+const StreamHandle = backend_mod.StreamHandle;
 const TransportError = backend_mod.TransportError;
 const ResolveCallback = backend_mod.ResolveCallback;
 const TransportRecv = backend_mod.TransportRecv;
@@ -29,6 +30,8 @@ pub const DirectTransport = struct {
 
     allocator: std.mem.Allocator,
     context: replica.Context,
+    /// 只在首次 resolve 或分配失败后处理尚未建好副本的端点。
+    pending_endpoints: []const Endpoint,
     /// 拥有各个副本，按 host 和 port 去重。指针在所有异步回调结束前保持稳定。
     conns: std.ArrayList(*Replica) = .empty,
     next_conn: usize = 0,
@@ -43,12 +46,12 @@ pub const DirectTransport = struct {
     ) Self {
         return .{
             .allocator = allocator,
+            .pending_endpoints = config.endpoints,
             .context = .{
-                .config = config,
+                .client_config = config.client,
                 .resolver = resolver,
                 .realm = realm,
                 .pool = pool,
-                .readiness = .{ .allocator = allocator },
             },
         };
     }
@@ -61,12 +64,11 @@ pub const DirectTransport = struct {
             self.allocator.destroy(conn);
         }
         self.conns.deinit(self.allocator);
-        self.context.readiness.deinit();
     }
 
     fn getOrCreateConn(self: *Self, endpoint: Endpoint) TransportError!*Replica {
         for (self.conns.items) |existing| {
-            if (existing.port == endpoint.port and std.mem.eql(u8, existing.host, endpoint.host)) return existing;
+            if (endpoint.matches(existing.host, existing.port)) return existing;
         }
 
         self.conns.ensureUnusedCapacity(self.allocator, 1) catch return TransportError.OutOfMemory;
@@ -90,32 +92,29 @@ pub const DirectTransport = struct {
     ///
     /// 发起连接但不等待，连接结果通过 on_ready 回调通知。
     /// 如果连接已就绪，立即调用回调返回成功。
-    pub fn resolveImpl(
-        self: *Self,
-        on_ready: ?ResolveCallback,
-        ctx: ?*anyopaque,
-    ) void {
+    pub fn resolveImpl(self: *Self, on_ready: ?ResolveCallback) void {
         if (self.context.closed) {
-            if (on_ready) |cb| cb(ctx, TransportError.Closed);
+            if (on_ready) |cb| cb.complete(TransportError.Closed);
             return;
         }
 
-        const now = quic.c.currentTime();
         var last_error: TransportError = TransportError.RouteNotFound;
-        for (self.context.config.endpoints) |endpoint| {
-            const conn = self.getOrCreateConn(endpoint) catch |err| {
+        while (self.pending_endpoints.len != 0) {
+            _ = self.getOrCreateConn(self.pending_endpoints[0]) catch |err| {
                 last_error = err;
-                continue;
+                break;
             };
-            conn.ensureConnecting(now);
+            self.pending_endpoints = self.pending_endpoints[1..];
         }
+        const now = quic.c.currentTime();
+        for (self.conns.items) |conn| conn.ensureConnecting(now);
 
         const callback = on_ready orelse return;
-        if (self.conns.items.len == 0) return callback(ctx, last_error);
+        if (self.conns.items.len == 0) return callback.complete(last_error);
         for (self.conns.items) |conn| {
-            if (conn.isReady()) return callback(ctx, null);
+            if (conn.isReady()) return callback.complete(null);
         }
-        self.context.readiness.wait(callback, ctx);
+        self.context.readiness.wait(callback);
     }
 
     /// 在后端流上发送数据，返回跨连接唯一的 stream 句柄。
@@ -129,10 +128,10 @@ pub const DirectTransport = struct {
     /// 不做任何副本选择，也不做故障转移：连接已断则报错，由上层终止这条流式请求。
     pub fn sendStreamImpl(
         self: *Self,
-        handle: ?u64,
+        handle: ?StreamHandle,
         data: []const u8,
         is_fin: bool,
-    ) TransportError!u64 {
+    ) TransportError!StreamHandle {
         if (self.context.closed) return TransportError.Closed;
         if (self.conns.items.len == 0) return TransportError.RouteNotFound;
 
@@ -159,7 +158,8 @@ pub const DirectTransport = struct {
             if (!conn.readyForWrite()) continue;
             const new_handle = conn.sendOn(null, data, is_fin) catch |err| {
                 last_error = err;
-                conn.failConnection(err);
+                // 流号耗尽发生在写入前，可以尝试下一副本，原连接继续服务已有流。
+                if (err != error.StreamIdExhausted) conn.failConnection(err);
                 continue;
             };
             self.next_conn = (index + 1) % count;
@@ -216,10 +216,13 @@ pub const DirectTransport = struct {
     ///
     /// 多个交换会复用同一条后端连接；在这里关闭连接会把正常的兄弟流一并杀死。
     /// 句柄中的 connection id + generation 防止旧 deadline 误伤重连后复用编号的新流。
-    pub fn invalidateStreamImpl(self: *Self, handle: u64) void {
+    pub fn invalidateStreamImpl(self: *Self, handle: StreamHandle) void {
         const decoded = Handle.decode(handle);
         const conn = self.connById(decoded.connection) orelse return;
         conn.discard(decoded);
+        // 被拒绝的推送已经没有上层状态。清掉已排队的后续数据，防止再被识别为 OPEN。
+        // 普通响应由 inflight 拦截迟到事件，取消大量请求时无需逐条扫描队列。
+        if (isPeerInitiated(handle)) self.context.pool.receive.dropStream(&conn.queue, handle);
     }
 
     /// 这条 QUIC 流是后端开的还是网关开的。
@@ -227,7 +230,7 @@ pub const DirectTransport = struct {
     /// 网关在这条连接上是 QUIC **客户端**，按 RFC 9000 客户端发起的流 id 满足
     /// `id % 4 == 0`（双向）或 `== 2`（单向）；服务端发起的是 `== 1` / `== 3`。
     /// 因此最低位就是"谁开的"：0 = 客户端（网关），1 = 服务端（后端）。
-    fn isPeerInitiated(stream_id: u64) bool {
+    fn isPeerInitiated(stream_id: StreamHandle) bool {
         return stream_id & 0x1 == 1;
     }
 
@@ -247,6 +250,7 @@ pub const DirectTransport = struct {
 // ============================================================================
 
 const StaticResolver = @import("testing.zig").StaticResolver;
+const ResolveProbe = @import("testing.zig").ResolveProbe;
 const testPool = @import("testing.zig").testPool;
 
 test "DirectTransport init and state check" {
@@ -366,16 +370,71 @@ test "a reconnected endpoint resets QUIC streams without reusing backend handles
     const conn = try transport.getOrCreateConn(endpoints[0]);
 
     conn.connected();
-    const first = Handle.encode(conn.id, conn.generation, conn.nextBidiStreamId());
+    const first = Handle.encode(conn.id, conn.generation, try conn.nextBidiStreamId());
     conn.next_bidi_stream_id = 4096;
 
     conn.connected();
-    const second = Handle.encode(conn.id, conn.generation, conn.nextBidiStreamId());
+    const second = Handle.encode(conn.id, conn.generation, try conn.nextBidiStreamId());
 
     try std.testing.expectEqual(@as(u64, 0), Handle.decode(first).stream);
     try std.testing.expectEqual(@as(u64, 0), Handle.decode(second).stream);
     try std.testing.expect(Handle.decode(first).generation != Handle.decode(second).generation);
     try std.testing.expect(first != second);
+
+    conn.next_bidi_stream_id = 0xffff_fffc;
+    try std.testing.expectEqual(0xffff_fffc, try conn.nextBidiStreamId());
+    const wide = try conn.nextBidiStreamId();
+    try std.testing.expectEqual(0x1_0000_0000, wide);
+    try std.testing.expect(conn.enqueueRecv(wide, "response", true));
+    const response = (try transport.receiveImpl()).?;
+    defer transport.releaseRecvImpl(response);
+    try std.testing.expectEqual(wide, Handle.decode(response.stream_id).stream);
+    try std.testing.expect(response.stream_id != second);
+    try std.testing.expect(!response.peer_initiated);
+
+    conn.next_bidi_stream_id = (1 << 62) - 4;
+    try std.testing.expectEqual((1 << 62) - 4, try conn.nextBidiStreamId());
+    try std.testing.expectError(error.StreamIdExhausted, conn.nextBidiStreamId());
+    try std.testing.expectEqual(1 << 62, conn.next_bidi_stream_id);
+}
+
+test "invalidating a push drains only the queued events for that full handle" {
+    const t = std.testing;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var shared = try testPool(&loop);
+    defer shared.deinit();
+    var resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
+    var transport = DirectTransport.init(t.allocator, .{ .endpoints = &.{} }, resolver.asResolver(), foundation.realm.default_realm, &shared);
+    defer transport.deinit();
+    const api = transport.asTransport();
+    const conn = try transport.getOrCreateConn(.{ .host = "replica", .port = 8443 });
+    conn.connected();
+    const stream = 0x1_0000_0001;
+    try t.expect(conn.enqueueRecv(stream, "borrowed", false));
+    const event = (try api.receive()).?;
+    defer api.releaseRecv(event);
+    try t.expect(event.peer_initiated);
+    try t.expect(conn.enqueueRecv(stream, "late", false));
+    try t.expect(conn.enqueueRecv(1, "sibling", false));
+    try t.expect(shared.receive.enqueueControl(&conn.queue, event.stream_id, .stream_reset));
+    try t.expect(conn.enqueueRecv(1, "end", true));
+    try t.expect(conn.enqueueRecv(stream, "late", true));
+    api.invalidateStream(Handle.encode(conn.id, conn.generation - 1, stream));
+    try t.expectEqual(5, conn.queue.count);
+    api.invalidateStream(event.stream_id);
+    try t.expectEqual(2, conn.queue.count);
+    try t.expectEqual(3, shared.receive.used());
+    try t.expect(conn.enqueueRecv(5, "next", true));
+    try t.expectEqualStrings("borrowed", event.data);
+    for ([_][]const u8{ "sibling", "end", "next" }, 0..) |expected, i| {
+        const recv = (try api.receive()).?;
+        defer api.releaseRecv(recv);
+        try t.expectEqualStrings(expected, recv.data);
+        try t.expectEqual(i != 0, recv.is_fin);
+    }
+    try t.expect(try api.receive() == null);
+    try t.expectEqual(1, shared.receive.used());
 }
 
 test "DirectTransport prepares every configured replica" {
@@ -389,38 +448,42 @@ test "DirectTransport prepares every configured replica" {
     const endpoints = [_]Endpoint{
         .{ .host = "svc-a.internal", .port = 9002 },
         .{ .host = "svc-b.internal", .port = 9003 },
+        .{ .host = "svc-a.internal", .port = 9002 },
     };
     var static_resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
-    var transport = DirectTransport.init(allocator, .{
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var transport = DirectTransport.init(failing.allocator(), .{
         .endpoints = &endpoints,
     }, static_resolver.asResolver(), foundation.realm.default_realm, &shared);
     defer transport.deinit();
 
+    var failed = ResolveProbe{};
+    transport.resolveImpl(failed.callback());
+    try std.testing.expectEqual(TransportError.OutOfMemory, failed.err.?);
+    try std.testing.expectEqual(endpoints.len, transport.pending_endpoints.len);
+    failing.fail_index = std.math.maxInt(usize);
+
     // 全部副本都要进入连接池：只连第一个会让 endpoints[1..] 成为死配置。
-    transport.resolveImpl(null, null);
+    transport.resolveImpl(null);
+    try std.testing.expectEqual(0, transport.pending_endpoints.len);
     try std.testing.expectEqual(@as(usize, 2), transport.conns.items.len);
     try std.testing.expectEqualStrings("svc-a.internal", transport.conns.items[0].host);
     try std.testing.expectEqualStrings("svc-b.internal", transport.conns.items[1].host);
 
-    // 重复 resolve 按 host:port 去重，不会重复建连。
-    transport.resolveImpl(null, null);
+    // 维护时只推进已生成的副本。
+    const first = transport.conns.items[0];
+    transport.resolveImpl(null);
     try std.testing.expectEqual(@as(usize, 2), transport.conns.items.len);
+    try std.testing.expectEqual(first, transport.conns.items[0]);
 
     // 没有配置任何副本的服务无法建连，resolve 直接报错。
-    const Probe = struct {
-        err: ?TransportError = null,
-
-        fn onReady(ctx: ?*anyopaque, err: ?TransportError) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.err = err;
-        }
-    };
-    var probe: Probe = .{};
+    var probe = ResolveProbe{};
     var empty_transport = DirectTransport.init(allocator, .{
         .endpoints = &.{},
     }, static_resolver.asResolver(), foundation.realm.default_realm, &shared);
     defer empty_transport.deinit();
-    empty_transport.resolveImpl(Probe.onReady, &probe);
+    empty_transport.resolveImpl(probe.callback());
+    try std.testing.expectEqual(1, probe.count);
     try std.testing.expectEqual(TransportError.RouteNotFound, probe.err.?);
     try std.testing.expectEqual(@as(usize, 0), empty_transport.conns.items.len);
 }
@@ -440,20 +503,10 @@ test "DirectTransport closed state logic" {
 
     transport.deinit();
 
-    // 测试关闭状态下的回调行为
-    const TestCtx = struct {
-        error_received: ?TransportError = null,
-
-        fn onReady(ctx: ?*anyopaque, err: ?TransportError) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.error_received = err;
-        }
-    };
-
-    var test_ctx = TestCtx{};
-    transport.resolveImpl(TestCtx.onReady, &test_ctx);
-    try std.testing.expect(test_ctx.error_received != null);
-    try std.testing.expect(test_ctx.error_received.? == TransportError.Closed);
+    var probe = ResolveProbe{};
+    transport.resolveImpl(probe.callback());
+    try std.testing.expectEqual(1, probe.count);
+    try std.testing.expectEqual(TransportError.Closed, probe.err.?);
 
     try std.testing.expectError(TransportError.Closed, transport.sendStreamImpl(null, "test", true));
     try std.testing.expectError(TransportError.Closed, transport.receiveImpl());
@@ -528,7 +581,7 @@ test "simultaneous replica failures each drain once and teardown balances the po
     defer transport.deinit();
 
     const n = 96;
-    var handles: [n]u64 = undefined;
+    var handles: [n]StreamHandle = undefined;
     for (&handles, 0..) |*handle, i| {
         const conn = try transport.getOrCreateConn(.{ .host = "replica", .port = @intCast(10000 + i) });
         handle.* = Handle.encode(conn.id, conn.generation, 0);

@@ -18,26 +18,26 @@ pub const StreamRecorder = struct {
     opened: usize = 0,
     appended: usize = 0,
     fins: usize = 0,
-    last_handle: ?u64 = null,
+    last_handle: ?backend.transport.StreamHandle = null,
     /// 最后一次写入的字节，用来断言投递回报的内容。
     last_data: [512]u8 = undefined,
     last_len: usize = 0,
 
     /// 开流时返回的固定句柄，便于断言后续分片确实沿用了它。
-    pub const opened_handle: u64 = 0x2A;
+    pub const opened_handle: backend.transport.StreamHandle = 0x2A;
 
     pub fn transport(self: *StreamRecorder) backend.BackendTransport {
         return backend.BackendTransport.init(StreamRecorder, self);
     }
 
-    pub fn resolveImpl(_: *@This(), _: ?backend.transport.ResolveCallback, _: ?*anyopaque) void {}
+    pub fn resolveImpl(_: *@This(), _: ?backend.transport.ResolveCallback) void {}
 
     pub fn sendStreamImpl(
         self: *@This(),
-        handle: ?u64,
+        handle: ?backend.transport.StreamHandle,
         data: []const u8,
         is_fin: bool,
-    ) backend.TransportError!u64 {
+    ) backend.TransportError!backend.transport.StreamHandle {
         if (data.len <= self.last_data.len) {
             @memcpy(self.last_data[0..data.len], data);
             self.last_len = data.len;
@@ -75,17 +75,14 @@ pub fn testWorker(allocator: std.mem.Allocator, coordinator: *control.Coordinato
         .worker_id = 0,
         .coordinator = coordinator,
         .realms = &test_realms,
-        .client_port = 0,
+        .redirect_ports = .{ .raw_quic = 0 },
         .max_connections = 256,
         .max_datagram_frame_size = 1200,
     }, registry);
 }
 
-/// 测试用的 realm 表：槽位为空 + fallback = default_realm，即单域部署。
-///
-/// 必须是容器作用域的变量而不是临时值：Worker 借用的是指针，指向栈上的临时值会在
-/// 构造函数返回后立刻悬垂。
-var test_realms: foundation.realm.Table = .{};
+/// 与默认域部署相同，Worker 在整个测试期间借用这个策略。
+const test_realms: foundation.realm.Table = .{ .default_policy = .{} };
 
 /// 上行分派测试用的最小 Coordinator。
 pub fn testCoordinator(allocator: std.mem.Allocator) !control.Coordinator {
@@ -101,6 +98,16 @@ pub fn testCoordinatorWithWorkers(allocator: std.mem.Allocator, worker_count: u1
         .worker_count = worker_count,
         .handoff_queue_capacity = 4,
     });
+}
+
+/// Select a real affinity key for the requested Worker hint. Keep the search
+/// bounded so a broken placement function fails the test instead of spinning.
+pub fn destinationForWorker(view: foundation.placement.View, worker_id: u8) !u64 {
+    for (1..1025) |dest_id| {
+        const preferred = view.candidates(test_realm, dest_id);
+        if (preferred.len != 0 and preferred.items[0].worker_id == worker_id) return dest_id;
+    }
+    return error.MissingWorkerCandidate;
 }
 
 pub const test_route = RouteId.init(0x11, 0x22);
@@ -155,7 +162,7 @@ pub fn testControlFrame(
 }
 
 /// 后端主动流上的一个事件。`peer_initiated` 是"推送"与"孤儿响应"的判据。
-pub fn testPushEvent(backend_stream: u64, data: []const u8) backend.transport.TransportRecv {
+pub fn testPushEvent(backend_stream: backend.transport.StreamHandle, data: []const u8) backend.transport.TransportRecv {
     return .{
         .stream_id = backend_stream,
         .data = data,
@@ -168,7 +175,7 @@ pub fn testPushEvent(backend_stream: u64, data: []const u8) backend.transport.Tr
 ///
 /// 与 `testPushEvent` 的差别只有 is_fin。它很关键：带 fin 的事件意味着后端把流关了，
 /// 会话会就地作废。
-pub fn testStreamEvent(backend_stream: u64, data: []const u8) backend.transport.TransportRecv {
+pub fn testStreamEvent(backend_stream: backend.transport.StreamHandle, data: []const u8) backend.transport.TransportRecv {
     return .{
         .stream_id = backend_stream,
         .data = data,

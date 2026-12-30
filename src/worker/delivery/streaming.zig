@@ -8,11 +8,10 @@ const codec = protocol.codec;
 const body = protocol.body;
 const backend = @import("../../backend/mod.zig");
 const BackendTransport = backend.BackendTransport;
-const connection = @import("../connection.zig");
-const ConnectionContext = connection.ConnectionContext;
 const inflight = @import("../inflight.zig");
 const push_session = @import("../push_session.zig");
 const DataPlane = @import("../data_plane.zig").DataPlane;
+const fanout = @import("fanout.zig");
 const RouteSet = @import("routes.zig").RouteSet;
 const ReportBuilder = @import("report.zig").ReportBuilder;
 
@@ -36,11 +35,7 @@ const ReportBuilder = @import("report.zig").ReportBuilder;
 /// 也重置掉。用长度而不是新加一个信封字段，因为一帧应用消息不可能是 0 字节
 /// （最短的 DATA 帧也有 4 字节帧头）。
 pub fn deliverStreamingHandoff(self: *DataPlane, realm: RealmId, session_id: u64, bytes: []const u8) void {
-    if (bytes.len == 0) {
-        const session = self.egress.sessions.findById(session_id) orelse return;
-        abortSession(self, session);
-        return;
-    }
+    if (bytes.len == 0) return abortSessionById(self, session_id);
 
     const parsed = codec.parseExactFrame(bytes) catch |err| {
         std.log.warn("[PUSH] malformed handed-off streaming frame: {}", .{err});
@@ -52,18 +47,13 @@ pub fn deliverStreamingHandoff(self: *DataPlane, realm: RealmId, session_id: u64
             std.log.warn("[PUSH] duplicate streaming session {} handed off", .{session_id});
             return;
         }
+        const list = decodeStreamingTargets(parsed) orelse return;
         const session = self.egress.sessions.open(session_id, realm, null, self.nowUs()) orelse {
             std.log.warn("[PUSH] too many streaming sessions on worker {}, session {} dropped", .{ self.worker_id, session_id });
             return;
         };
-        var reached: [push_session.max_list_targets]bool = @splat(false);
-        const attached = attachSessionTargets(self, session, parsed, &reached) orelse {
-            self.egress.sessions.close(session);
-            return;
-        };
-        // 本 Worker 一个目标都没有是常态（dest 索引每 Worker 一份），此时不留条目
-        // ——留着只会占额度，而后续 DATA 查不到会话本来就什么也不做。
-        if (attached == 0) self.egress.sessions.close(session);
+        _ = attachSessionTargets(self, session, parsed, list);
+        if (session.local_len == 0) self.egress.sessions.close(session);
         return;
     }
 
@@ -81,14 +71,6 @@ pub fn deliverStreamingHandoff(self: *DataPlane, realm: RealmId, session_id: u64
 /// 会话号由本节点重新发：对面那条流的编号是它的内部记账，本节点的交接信封要用自己的。
 /// 返回新会话号；开不出来返回 null。
 pub fn beginPeerSession(self: *DataPlane, realm: RealmId, parsed: codec.Frame) ?u64 {
-    switch (parsed.header.dest_kind) {
-        .peer, .multicast => {},
-        // ingress 已经把这两种拒掉了；走到这里说明调用方绕过了校验。
-        .gateway, .service => return null,
-    }
-
-    // 先校验，再开会话、再转投：反过来的话超限是在附着阶段才发现的，而那时 OPEN
-    // 已经发到本节点其他 Worker 去了，只能再补一轮作废信号。
     const list = decodeStreamingTargets(parsed) orelse return null;
 
     const session = self.egress.sessions.open(
@@ -101,24 +83,16 @@ pub fn beginPeerSession(self: *DataPlane, realm: RealmId, parsed: codec.Frame) ?
         return null;
     };
 
-    var routes = RouteSet{ .local_only = true };
-    // 对等节点已经完成节点级选址；无论 `.peer` 还是 `.multicast`，本节点内都必须
-    // 问过每个 Worker。流式会话会把实际受理过 OPEN 的 Worker 集合冻结下来。
-    if (list.count > 0) routes.markAllWorkers(self);
-    routes.flushSession(self, session, parsed.bytes);
-
-    var reached: [push_session.max_list_targets]bool = @splat(false);
-    const attached = attachSessionTargets(self, session, parsed, &reached) orelse {
-        abortSession(self, session);
-        return null;
-    };
+    const routes = if (list.count > 0) RouteSet.localWorkers(self.placement.view) else RouteSet{};
+    const sent = routes.send(self, realm, parsed.bytes, session);
+    _ = attachSessionTargets(self, session, parsed, list);
 
     std.log.info("[PEER] streaming session {} realm={} kind={s} locals={} routed={}", .{
         session.id,
         realm,
         @tagName(parsed.header.dest_kind),
-        attached,
-        routes.sent,
+        session.local_len,
+        sent.count(),
     });
     return session.id;
 }
@@ -135,20 +109,6 @@ pub fn abortSessionById(self: *DataPlane, session_id: u64) void {
     abortSession(self, session);
 }
 
-/// 兜底回收静默超时的会话。由 Worker 的周期定时器调用。
-///
-/// 它兜的是"后端既不发 eof 也不关流"这一种。没有它，那些会话会一直占着会话表的
-/// 额度和客户端的推送流，而客户端则一直等一段永远不来的尾巴。
-pub fn purgeExpiredSessions(self: *DataPlane, now: u64) void {
-    // 每轮最多扫一遍表：`abortSession` 会释放槽位，所以循环一定收敛，
-    // 但显式限次让"表被写坏"退化成一次跳过而不是死循环。
-    for (0..push_session.max_sessions) |_| {
-        const session = self.egress.sessions.expired(now) orelse return;
-        std.log.warn("[PUSH] streaming session {} idle for too long", .{session.id});
-        abortSession(self, session);
-    }
-}
-
 /// 流式推送的 OPEN：冻结成员集合，为每个目标开一条专属流。
 ///
 /// 回报在**这一刻**结算完：可达性此刻就已经定了（成员集合已冻结），而后续 DATA 帧上
@@ -160,24 +120,7 @@ pub fn openStreamingPush(
     key: inflight.StreamKey,
     parsed: codec.Frame,
 ) bool {
-    const list = body.TargetList.decode(parsed.body) catch |err| {
-        std.log.warn("[PUSH] malformed streaming target list on backend_stream={}: {}", .{ key.stream, err });
-        return false;
-    };
-    // 在开会话、转投任何一帧**之前**就把超限的拒掉：等到附着阶段才发现，OPEN 已经
-    // 发到别的位置去了，只能再补一轮作废信号。
-    //
-    // 这一道是后端**能控制**的（列表是它编的），所以硬拒而不是截断成前 N 个
-    // ——截断会让后端以为全都发出去了。
-    if (list.count > push_session.max_list_targets) {
-        std.log.warn("[PUSH] a streaming push may address at most {} targets, got {}: backend_stream={}", .{
-            push_session.max_list_targets,
-            list.count,
-            key.stream,
-        });
-        return false;
-    }
-
+    const list = decodeStreamingTargets(parsed) orelse return false;
     const session = self.egress.sessions.open(
         self.egress.sessions.nextId(),
         realm,
@@ -190,15 +133,9 @@ pub fn openStreamingPush(
 
     // 位置集合与一次性推送用同一套判据（§8.5），只是结果被冻结进会话而不是用完就扔。
     // 节点内仍需广播 OPEN：后续 DATA 没有目标列表，实际受理的 Worker 集合必须在这里冻结。
-    var routes = RouteSet{};
-    routes.markTargets(self, realm, parsed.header.dest_kind, list);
-    routes.flushSession(self, session, parsed.bytes);
-
-    var reached: [push_session.max_list_targets]bool = @splat(false);
-    const attached = attachSessionTargets(self, session, parsed, &reached) orelse {
-        abortSession(self, session);
-        return false;
-    };
+    const routes = RouteSet.targets(self.placement.view, &self.egress.target_nodes, realm, parsed.header.dest_kind, list);
+    const sent = routes.send(self, realm, parsed.bytes, session);
+    const reached = attachSessionTargets(self, session, parsed, list);
 
     std.log.info("[PUSH] streaming session {} opened: backend_stream={} realm={} kind={s} targets={} locals={} routed={}", .{
         session.id,
@@ -206,8 +143,8 @@ pub fn openStreamingPush(
         realm,
         @tagName(parsed.header.dest_kind),
         list.count,
-        attached,
-        routes.sent,
+        session.local_len,
+        sent.count(),
     });
 
     if (!parsed.header.flags.report) return true;
@@ -218,7 +155,7 @@ pub fn openStreamingPush(
         const target = list.get(i);
         // `.peer` 的回报要算上"被别的位置受理"；`.multicast` 不能——组成员在别的位置
         // 有没有人，发起方无从得知（这正是组播省下 O(成员数) 的代价）。
-        if (parsed.header.dest_kind == .peer and routes.acceptedPeer(self, realm, target)) continue;
+        if (parsed.header.dest_kind == .peer and sent.acceptedPeer(self.placement.view, realm, target)) continue;
         report.add(target);
     }
 
@@ -233,32 +170,34 @@ pub fn writeSessionFrame(self: *DataPlane, session: *push_session.Session, parse
     const is_last = parsed.header.isLast();
     const bytes = parsed.bytes;
 
-    for (session.workers, 0..) |accepted, worker_id| {
-        if (!accepted) continue;
-        self.coordinator.messageRouter().deliver(@intCast(worker_id), bytes, session.realm, session.id) catch |err| {
-            std.log.warn("[PUSH] streaming continuation to worker {} failed: {}", .{ worker_id, err });
-        };
-    }
-
+    sendToWorkers(self, session, bytes);
+    // OPEN 冻结成员上限。每次续写只保留完整收到此前所有帧的接收者。
+    // 原地压紧，不分配新数组，也不改变仍在线接收者的投递顺序。
     if (self.peer_links) |links| {
-        for (session.remoteNodes()) |stream| {
+        var kept: u8 = 0;
+        for (session.remoteNodes(), 0..) |stream, i| {
             if (!links.sendOn(stream, bytes, is_last)) {
                 std.log.warn("[PUSH] streaming continuation to node {} failed", .{stream.node_id});
+                continue;
             }
+            if (i != kept) session.nodes[kept] = stream;
+            kept += 1;
         }
+        session.node_len = kept;
     }
 
-    var written: usize = 0;
-    for (session.localTargets()) |target| {
-        // token 带 generation：连接中途断开、槽位被复用时这里必定失配，
-        // 那个目标就自然掉出会话——而不是把这一帧写进另一个用户的连接。
+    var written: u8 = 0;
+    for (session.localTargets(), 0..) |target, i| {
         const ctx = self.conn_manager.byToken(target.token) orelse continue;
         ctx.transport.write(target.stream_id, bytes, is_last) catch |err| {
+            ctx.transport.resetSend(target.stream_id, 0);
             err_handler.reportError(.session, "Failed to continue a streaming push", err);
             continue;
         };
+        if (i != written) session.locals[written] = target;
         written += 1;
     }
+    session.local_len = written;
 
     session.last_active = self.nowUs();
     if (is_last) {
@@ -267,20 +206,30 @@ pub fn writeSessionFrame(self: *DataPlane, session: *push_session.Session, parse
     }
 }
 
-/// 一次附着尝试的结果。
-const Attach = enum {
-    attached,
-    /// 这一条没附上（写失败、拿不到 token），但还可以试下一条。
-    skipped,
-    /// 本位置的连接数到顶了，不必再试。
-    full,
-};
+/// 交接失败后，下一次有机会入队时只能作废该接收者的流。若连作废信号
+/// 也无法入队且发送端已结束，接收 Worker 的会话空闲超时会负责重置。
+fn sendToWorkers(self: *DataPlane, session: *push_session.Session, bytes: []const u8) void {
+    const recipients = session.workers.unionWith(session.pending_aborts);
+    var workers = recipients.iterator(.{});
+    while (workers.next()) |id| {
+        const aborting = session.pending_aborts.isSet(id);
+        self.coordinator.messageRouter().send(@intCast(id), .{
+            .payload = if (aborting) &.{} else bytes,
+            .realm = session.realm,
+            .session = session.id,
+        }) catch |err| {
+            session.workers.unset(id);
+            session.pending_aborts.set(id);
+            std.log.warn("[PUSH] session {} handoff to worker {} failed: {}", .{ session.id, id, err });
+            continue;
+        };
+        if (aborting) session.pending_aborts.unset(id);
+    }
+}
 
-/// 解出流式推送的目标列表并校验它的规模；不合法则记日志返回 null。
-///
-/// 每个位置都要独立校验一遍，不能只信发起方：对等节点送来的帧是**另一个节点**编的，
-/// 而它可能跑着不同版本的上限。
+/// 每个入口在分配会话和转投之前只解析、校验一次。
 fn decodeStreamingTargets(parsed: codec.Frame) ?body.TargetList {
+    if (parsed.header.dest_kind != .peer and parsed.header.dest_kind != .multicast) return null;
     const list = body.TargetList.decode(parsed.body) catch |err| {
         std.log.warn("[PUSH] malformed streaming target list: {}", .{err});
         return null;
@@ -295,78 +244,32 @@ fn decodeStreamingTargets(parsed: codec.Frame) ?body.TargetList {
     return list;
 }
 
-/// 冻结本位置的成员集合：为每个在线的目标连接开一条专属推送流并写入 OPEN 帧。
-///
-/// 返回本位置附上的连接数；目标列表本身不合法时返回 null（调用方据此拒掉整个会话）。
+/// 为每个本地连接开一条流。回报按目标记账，同一个目标可能有多条连接。
 fn attachSessionTargets(
     self: *DataPlane,
     session: *push_session.Session,
     parsed: codec.Frame,
-    reached: *[push_session.max_list_targets]bool,
-) ?usize {
-    const list = decodeStreamingTargets(parsed) orelse return null;
-
-    var attached: usize = 0;
+    list: body.TargetList,
+) [push_session.max_list_targets]bool {
+    var reached: [push_session.max_list_targets]bool = @splat(false);
     for (0..list.count) |i| {
-        const count = switch (parsed.header.dest_kind) {
-            .peer => attachDest(self, session, list.get(i), parsed.bytes),
-            .multicast => attachGroup(self, session, list.get(i), parsed.bytes),
-            .gateway, .service => return null,
-        };
-        reached[i] = count > 0;
-        attached += count;
+        const id = list.get(i);
+        var it = fanout.localConnections(self, parsed.header.dest_kind, session.realm, id);
+        while (it.next()) |target| {
+            if (session.local_len == push_session.max_local_targets) {
+                std.log.warn("[PUSH] session {} reached its {}-connection limit", .{ session.id, session.local_len });
+                return reached;
+            }
+            const token = self.conn_manager.tokenFor(target.session_handle) orelse continue;
+            const stream = target.transport.open(parsed.bytes, false) catch |err| {
+                err_handler.reportError(.session, "Failed to open a streaming push stream", err);
+                continue;
+            };
+            if (!session.addLocal(.{ .token = token, .stream_id = stream })) unreachable;
+            reached[i] = true;
+        }
     }
-    return attached;
-}
-
-/// 把这个 `dest_id` 名下本 Worker 的每条连接附进会话。
-fn attachDest(self: *DataPlane, session: *push_session.Session, dest_id: u64, bytes: []const u8) usize {
-    var it = self.conn_manager.destConnections(session.realm, dest_id);
-    var count: usize = 0;
-    while (it.next()) |target| switch (attachOne(self, session, target, bytes)) {
-        .attached => count += 1,
-        .skipped => {},
-        .full => break,
-    };
-    return count;
-}
-
-/// 把这个组里本 Worker 的每条成员连接附进会话。
-fn attachGroup(self: *DataPlane, session: *push_session.Session, group_id: u64, bytes: []const u8) usize {
-    var it = self.conn_manager.groupConnections(session.realm, group_id);
-    var count: usize = 0;
-    while (it.next()) |target| switch (attachOne(self, session, target, bytes)) {
-        .attached => count += 1,
-        .skipped => {},
-        .full => break,
-    };
-    return count;
-}
-
-/// 给一条连接开一条专属推送流并写入首帧。
-fn attachOne(
-    self: *DataPlane,
-    session: *push_session.Session,
-    target: *ConnectionContext,
-    bytes: []const u8,
-) Attach {
-    if (session.local_len >= push_session.max_local_targets) {
-        // 不推倒已经附上的那些：它们已经收到头部，把它们的流也砍掉等于让更多人
-        // 拿到残缺的字节流。这一道超限是多设备放大造成的，网关只能被动接受。
-        std.log.warn("[PUSH] streaming session {} hit the {}-connection cap at this position", .{
-            session.id,
-            push_session.max_local_targets,
-        });
-        return .full;
-    }
-
-    const token = self.conn_manager.tokenFor(target.session_handle) orelse return .skipped;
-    // 不带 fin：这条流后面还有 DATA。
-    const stream_id = target.transport.open(bytes, false) catch |err| {
-        err_handler.reportError(.session, "Failed to open a streaming push stream", err);
-        return .skipped;
-    };
-    return if (session.addLocal(.{ .token = token, .stream_id = stream_id })) .attached else .full;
+    return reached;
 }
 
 /// 异常终止一个会话：把所有下游流重置掉。
@@ -382,13 +285,7 @@ pub fn abortSession(self: *DataPlane, session: *push_session.Session) void {
         ctx.transport.resetSend(target.stream_id, 0);
     }
 
-    for (session.workers, 0..) |accepted, worker_id| {
-        if (!accepted) continue;
-        self.coordinator.messageRouter().deliver(@intCast(worker_id), &.{}, session.realm, session.id) catch |err| {
-            std.log.warn("[PUSH] failed to tell worker {} that session {} is void: {}", .{ worker_id, session.id, err });
-        };
-    }
-
+    sendToWorkers(self, session, &.{});
     if (self.peer_links) |links| {
         for (session.remoteNodes()) |stream| links.resetSession(stream);
     }

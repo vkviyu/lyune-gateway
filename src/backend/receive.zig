@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const foundation = @import("../foundation/mod.zig");
+const StreamHandle = @import("transport.zig").StreamHandle;
 const RecvKind = @import("transport.zig").RecvKind;
 
 const RealmId = foundation.realm.RealmId;
@@ -15,7 +16,7 @@ pub const slot_bytes: usize = 2048;
 
 /// 一个接收槽位：数据本体在 arena 的字节缓冲里，槽位只记长度与流语义。
 const Slot = struct {
-    stream_id: u64 = 0,
+    stream_id: StreamHandle = 0,
     len: u32 = 0,
     is_fin: bool = false,
     kind: RecvKind = .data,
@@ -117,12 +118,12 @@ pub const SlotArena = struct {
     ///
     /// realm 份额只在整段入队之前判一次，因此一段多槽位的分片可以略微越过份额。
     /// 这是有意的：为了守住一个整数把一条可靠流截断，代价远大于超出的那几格。
-    pub fn enqueue(self: *SlotArena, list: *SlotList, stream_id: u64, data: []const u8, is_fin: bool) bool {
+    pub fn enqueue(self: *SlotArena, list: *SlotList, stream_id: StreamHandle, data: []const u8, is_fin: bool) bool {
         return self.enqueueEvent(list, stream_id, data, is_fin, .data);
     }
 
     /// 控制事件也占一个有界槽位，保证它与此前已入队的数据保持同一条连接上的顺序。
-    pub fn enqueueControl(self: *SlotArena, list: *SlotList, stream_id: u64, kind: RecvKind) bool {
+    pub fn enqueueControl(self: *SlotArena, list: *SlotList, stream_id: StreamHandle, kind: RecvKind) bool {
         std.debug.assert(kind != .data);
         return self.enqueueEvent(list, stream_id, &.{}, true, kind);
     }
@@ -130,7 +131,7 @@ pub const SlotArena = struct {
     fn enqueueEvent(
         self: *SlotArena,
         list: *SlotList,
-        stream_id: u64,
+        stream_id: StreamHandle,
         data: []const u8,
         is_fin: bool,
         kind: RecvKind,
@@ -192,6 +193,24 @@ pub const SlotArena = struct {
         while (self.popIndex(list)) |index| self.release(index);
     }
 
+    /// 只回收已排队且句柄完全匹配的分片。已出队的借用仍归调用方持有。
+    pub fn dropStream(self: *SlotArena, list: *SlotList, handle: StreamHandle) void {
+        var link = &list.head;
+        var tail: ?u32 = null;
+        while (link.*) |index| {
+            const slot = &self.slots[index];
+            if (slot.stream_id == handle) {
+                link.* = slot.next;
+                list.count -= 1;
+                self.release(index);
+            } else {
+                tail = index;
+                link = &slot.next;
+            }
+        }
+        list.tail = tail;
+    }
+
     pub fn capacity(self: *const SlotArena) usize {
         return self.slots.len;
     }
@@ -202,7 +221,7 @@ pub const SlotArena = struct {
     /// 从共享池取出的一个待处理分片。
     pub const Ready = struct {
         index: u32,
-        stream_id: u64,
+        stream_id: StreamHandle,
         data: []const u8,
         is_fin: bool,
         kind: RecvKind,
@@ -210,7 +229,7 @@ pub const SlotArena = struct {
 
     /// Read-only lookup of a full handle, including its connection and generation.
     /// Used only after a failed existing-stream write; leave FIFO ownership/order intact.
-    pub fn hasQueuedStop(self: *const SlotArena, list: *const SlotList, handle: u64) bool {
+    pub fn hasQueuedStop(self: *const SlotArena, list: *const SlotList, handle: StreamHandle) bool {
         var next = list.head;
         while (next) |index| {
             const slot = &self.slots[index];
@@ -246,8 +265,8 @@ test "queued STOP lookup matches only the exact handle in its FIFO without consu
     defer pool.drop(&list);
     defer pool.drop(&other);
 
-    // Same layout as DirectTransport: connection:16 | generation:16 | stream:32.
-    const handle: u64 = (@as(u64, 7) << 48) | (@as(u64, 3) << 32) | 4;
+    // Same layout as DirectTransport: connection:16 | generation:16 | stream:64.
+    const handle: StreamHandle = (@as(StreamHandle, 7) << 80) | (@as(StreamHandle, 3) << 64) | 0x1_0000_0004;
     try std.testing.expect(!pool.hasQueuedStop(&list, handle));
     try std.testing.expect(pool.enqueue(&list, handle, "response", false));
     try std.testing.expect(pool.enqueue(&list, handle, &.{}, true));
@@ -261,8 +280,9 @@ test "queued STOP lookup matches only the exact handle in its FIFO without consu
     try std.testing.expect(pool.hasQueuedStop(&list, handle));
     try std.testing.expect(pool.hasQueuedStop(&list, handle));
     try std.testing.expect(!pool.hasQueuedStop(&list, handle + 4));
-    try std.testing.expect(!pool.hasQueuedStop(&list, handle + (@as(u64, 1) << 32)));
-    try std.testing.expect(!pool.hasQueuedStop(&list, handle + (@as(u64, 1) << 48)));
+    try std.testing.expect(!pool.hasQueuedStop(&list, handle - 0x1_0000_0000));
+    try std.testing.expect(!pool.hasQueuedStop(&list, handle + (@as(StreamHandle, 1) << 64)));
+    try std.testing.expect(!pool.hasQueuedStop(&list, handle + (@as(StreamHandle, 1) << 80)));
     try std.testing.expectEqual(before, pool.used());
     try std.testing.expectEqual(@as(usize, 4), list.count);
 

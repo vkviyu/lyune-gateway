@@ -157,10 +157,7 @@ export fn lyune_client_decode_datagram(data: ?[*]const u8, len: usize, channel: 
 }
 
 export fn lyune_client_cancel(client: *Client, id: u64) Result {
-    client.cancel(id) catch |err| {
-        client.fail(err);
-        return @errorName(err).ptr;
-    };
+    client.cancel(id) catch |err| return @errorName(err).ptr;
     return null;
 }
 

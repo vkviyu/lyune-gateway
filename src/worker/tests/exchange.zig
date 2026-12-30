@@ -5,6 +5,7 @@ const control = @import("../../control/mod.zig");
 const protocol = @import("../../protocol/mod.zig");
 const backend = @import("../../backend/mod.zig");
 const BackendTransport = backend.BackendTransport;
+const StreamHandle = backend.transport.StreamHandle;
 const client_session = @import("../../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
 const TransportSession = client_session.TransportSession;
@@ -24,13 +25,14 @@ const test_realm = fixture.test_realm;
 pub const Trace = struct {
     pub const Op = enum { open, write, stop, reset, discard, close, invalidate };
     calls: usize = 0,
+    fail_next_write: bool = false,
     op: Op = undefined,
-    stream: u64 = undefined,
+    stream: StreamHandle = undefined,
     fin: bool = false,
     bytes: [protocol.frame.MAX_FRAME_SIZE]u8 = undefined,
     len: usize = 0,
 
-    fn record(self: *@This(), op: Op, stream: u64, bytes: []const u8, fin: bool) void {
+    fn record(self: *@This(), op: Op, stream: StreamHandle, bytes: []const u8, fin: bool) void {
         self.calls += 1;
         self.op = op;
         self.stream = stream;
@@ -39,7 +41,7 @@ pub const Trace = struct {
         @memcpy(self.bytes[0..bytes.len], bytes);
     }
 
-    pub fn expect(self: *@This(), op: Op, stream: u64, bytes: []const u8, fin: bool) !void {
+    pub fn expect(self: *@This(), op: Op, stream: StreamHandle, bytes: []const u8, fin: bool) !void {
         try std.testing.expectEqual(@as(usize, 1), self.calls);
         try std.testing.expectEqual(op, self.op);
         try std.testing.expectEqual(stream, self.stream);
@@ -71,7 +73,12 @@ pub const Trace = struct {
         return true;
     }
     fn write(ptr: *anyopaque, stream: u64, bytes: []const u8, fin: bool) TransportSession.Error!void {
-        cast(ptr).record(.write, stream, bytes, fin);
+        const trace = cast(ptr);
+        if (trace.fail_next_write) {
+            trace.fail_next_write = false;
+            return error.StreamWriteFailed;
+        }
+        trace.record(.write, stream, bytes, fin);
     }
     fn ephemeral(_: *anyopaque, _: []const u8) TransportSession.Error!void {
         unreachable;
@@ -90,19 +97,30 @@ pub const Trace = struct {
     }
 };
 
+const err_handler = @import("../../foundation/mod.zig").err;
+const ReceiveErrors = struct {
+    threadlocal var count: usize = 0;
+    threadlocal var last: ?anyerror = null;
+
+    fn record(ctx: err_handler.ErrorContext) void {
+        count += 1;
+        last = ctx.raw_error;
+    }
+};
+
 const Backend = struct {
     sent: Trace = .{},
-    next_stream: u64 = 0,
+    next_stream: StreamHandle = 0,
     pending: ?backend.transport.TransportRecv = null,
     released: usize = 0,
-    failed_stream: ?u64 = null,
-    stopped_write: ?u64 = null,
+    failure: ?backend.transport.StreamSelector = null,
+    stopped_write: ?StreamHandle = null,
 
     pub fn transport(self: *@This()) BackendTransport {
         return BackendTransport.init(@This(), self);
     }
-    pub fn resolveImpl(_: *@This(), _: ?backend.transport.ResolveCallback, _: ?*anyopaque) void {}
-    pub fn sendStreamImpl(self: *@This(), handle: ?u64, bytes: []const u8, fin: bool) backend.TransportError!u64 {
+    pub fn resolveImpl(_: *@This(), _: ?backend.transport.ResolveCallback) void {}
+    pub fn sendStreamImpl(self: *@This(), handle: ?StreamHandle, bytes: []const u8, fin: bool) backend.TransportError!StreamHandle {
         if (handle != null and handle == self.stopped_write) return error.RequestStopped;
         const stream = handle orelse self.next_stream;
         if (handle == null) self.next_stream += 4;
@@ -110,7 +128,7 @@ const Backend = struct {
         return stream;
     }
     pub fn receiveImpl(self: *@This()) backend.TransportError!?backend.transport.TransportRecv {
-        if (self.failed_stream != null) return error.ConnectionFailed;
+        if (self.failure != null) return error.ConnectionFailed;
         defer self.pending = null;
         return self.pending;
     }
@@ -118,9 +136,9 @@ const Backend = struct {
         self.released += 1;
     }
     pub fn failureSelectorImpl(self: *@This()) backend.transport.StreamSelector {
-        return .{ .mask = std.math.maxInt(u64), .value = self.failed_stream.? };
+        return self.failure.?;
     }
-    pub fn invalidateStreamImpl(self: *@This(), stream: u64) void {
+    pub fn invalidateStreamImpl(self: *@This(), stream: StreamHandle) void {
         self.sent.record(.invalidate, stream, "", false);
     }
 };
@@ -158,8 +176,9 @@ pub const Fixture = struct {
         const bytes = try encoder.encodeOpen(.service, test_route, .required, .{}, "request");
         self.handler.streamData(session, stream, bytes, false);
         const ctx = self.worker.conn_manager.getByHandle(session) orelse return error.SessionMissing;
-        const input = ctx.inboundExchange(stream) orelse return error.OpenNotAccepted;
-        const dest = input.backend orelse return error.BackendStreamMissing;
+        const active = ctx.inboundExchange(stream) orelse return error.OpenNotAccepted;
+        if (active.input != .service) return error.BackendStreamMissing;
+        const dest = active.input.service;
         try self.server.sent.expect(.open, dest.key.stream, bytes, false);
         try std.testing.expect(self.worker.inflight.lookupRoute(dest.key) != null);
         return dest.key;
@@ -178,6 +197,19 @@ pub const Fixture = struct {
         const bytes = try encoder.encodeData(.{ .eof = fin }, payload);
         try self.deliver(key, .data, bytes, fin);
         try client.expect(.write, stream, bytes, fin);
+    }
+
+    /// Exercise the receive-error path and account for exactly the injected failure.
+    pub fn failBackend(self: *@This(), selector: backend.transport.StreamSelector) !void {
+        ReceiveErrors.count = 0;
+        ReceiveErrors.last = null;
+        err_handler.setHandler(ReceiveErrors.record);
+        defer err_handler.setHandler(null);
+        self.server.failure = selector;
+        defer self.server.failure = null;
+        responses.drain(&self.worker, self.server.transport(), test_realm);
+        try std.testing.expectEqual(@as(usize, 1), ReceiveErrors.count);
+        try std.testing.expectEqual(error.ConnectionFailed, ReceiveErrors.last.?);
     }
 
     pub fn expectRoutes(self: *@This(), count: u32) !void {

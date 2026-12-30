@@ -36,18 +36,6 @@ pub const Member = struct {
     }
 };
 
-/// 成员状态变更监听器（vtable 类型擦除，风格同 foundation.resolver.Resolver）。
-/// 回调在 SWIM 协议线程内同步执行，实现方不得阻塞。
-pub const EventListener = struct {
-    ptr: *anyopaque,
-    onUpdateFn: *const fn (ptr: *anyopaque, member: Member) void,
-
-    /// 在 SWIM 协议线程同步通知一次已接受的成员变化；实现不得阻塞或回入状态机。
-    pub fn onUpdate(self: EventListener, member: Member) void {
-        self.onUpdateFn(self.ptr, member);
-    }
-};
-
 /// 成员表：集群成员视图的唯一权威存储，也是上层依赖的「MembershipView」实现。
 ///
 /// 存储用 node_id 直接索引的定长槽位数组（node_id 必须 < max_nodes），
@@ -57,8 +45,6 @@ pub const EventListener = struct {
 pub const Table = struct {
     allocator: std.mem.Allocator,
     slots: []Slot,
-    /// 已占用槽位数（含 dead/left），只由写线程维护/读取。
-    used_count: u16 = 0,
     /// alive + suspect 的成员数，用于 log2 缩放与探测轮转，只由写线程维护/读取。
     active_count: u16 = 0,
 
@@ -191,7 +177,6 @@ pub const Table = struct {
         const now_active = member.isForwardable();
         slot.publish(member);
 
-        if (inserted) self.used_count += 1;
         if (was_active and !now_active) self.active_count -= 1;
         if (!was_active and now_active) self.active_count += 1;
         return if (inserted) .inserted else .updated;
@@ -246,21 +231,19 @@ test "table lookup/upsert roundtrip and counts" {
         .status = .alive,
         .incarnation = 0,
     }));
-    try std.testing.expectEqual(@as(u16, 1), table.used_count);
     try std.testing.expectEqual(@as(u16, 1), table.active_count);
 
     const member = table.lookup(3).?;
     try std.testing.expectEqual(NodeStatus.alive, member.status);
     try std.testing.expect(member.isForwardable());
 
-    // 转为 dead：active_count 归零，used_count 不变，不再可转发。
+    // 转为 dead 后记录仍在，但不再可转发。
     try std.testing.expectEqual(Table.UpsertResult.updated, try table.upsert(.{
         .node_id = 3,
         .address = addr,
         .status = .dead,
         .incarnation = 1,
     }));
-    try std.testing.expectEqual(@as(u16, 1), table.used_count);
     try std.testing.expectEqual(@as(u16, 0), table.active_count);
     try std.testing.expect(!table.lookup(3).?.isForwardable());
 }

@@ -128,7 +128,7 @@ test "an uplink datagram fans out through the same routing as a reliable multica
     // 会话号必须是 0：不可靠投递是一次性的，不是流式会话。
     try std.testing.expectEqual(@as(u64, 0), handed.session);
 
-    const parsed = try codec.parseExactFrame(handed.bytes());
+    const parsed = try codec.parseExactFrame(handed.payload);
     try std.testing.expectEqual(protocol.frame.DestKind.multicast, parsed.header.dest_kind);
     try std.testing.expect(parsed.header.flags.unreliable);
     try std.testing.expect(parsed.header.isLast());

@@ -2,6 +2,7 @@
 const std = @import("std");
 const protocol = @import("../../protocol/mod.zig");
 const Channel = @import("channel.zig");
+const StreamHandle = @import("../transport.zig").StreamHandle;
 const Transport = @import("transport.zig");
 const wire = @import("wire.zig");
 const Subject = wire.Subject;
@@ -40,6 +41,36 @@ fn testTransport(channel: *Channel) Transport {
     return .{ .channel = channel, .token = test_session, .subject = Subject.init("test.req.0.1.0", .{}) };
 }
 
+test "NATS preserves the initial resolve notification across maintenance and reconnect" {
+    const Probe = @import("../testing.zig").ResolveProbe;
+    var pending: usize = 0;
+    var ch = testChannel(&pending);
+    defer ch.client.deinit();
+    ch.session = null;
+    var tr = testTransport(&ch);
+    defer tr.deinit();
+    const backend = tr.asTransport();
+    var first = Probe{};
+    var second = Probe{};
+    backend.resolve(first.callback());
+    backend.resolve(null);
+    backend.resolve(second.callback());
+    try std.testing.expectEqual(0, first.count);
+    try std.testing.expectEqual(1, second.count);
+    try std.testing.expectEqual(error.ResolvePending, second.err.?);
+
+    ch.session = test_session;
+    tr.notifyIfReady();
+    tr.lost();
+    tr.notifyIfReady();
+    try std.testing.expectEqual(1, first.count);
+    try std.testing.expectEqual(null, first.err);
+    try std.testing.expectEqual(1, second.count);
+    backend.resolve(second.callback());
+    try std.testing.expectEqual(2, second.count);
+    try std.testing.expectEqual(null, second.err);
+}
+
 test "binding releases upload chunks exactly once and preserves FIFO and raw FIN" {
     const t = std.testing;
     var pending: usize = 0;
@@ -50,7 +81,11 @@ test "binding releases upload chunks exactly once and preserves FIFO and raw FIN
     var buf: [128]u8 = undefined;
     var encoder = protocol.codec.FrameEncoder.init(&buf);
     const open = try encoder.encodeOpen(.service, .{}, .required, .{}, "head");
-    const id = try tr.sendStreamImpl(null, open, false);
+    const id: u64 = @intCast(try tr.sendStreamImpl(null, open, false));
+    const foreign = (@as(StreamHandle, 1) << 64) | id;
+    try t.expectError(error.Closed, tr.sendStreamImpl(foreign, &.{}, true));
+    tr.invalidateStreamImpl(foreign);
+    try t.expectEqual(1, ch.active);
     for ([_][]const u8{ "one", "two" }) |chunk| {
         const part = try encoder.encodeData(.{}, chunk);
         _ = try tr.sendStreamImpl(id, part, false);
@@ -149,7 +184,7 @@ test "STOP releases buffered FIN, keeps the response readable and is idempotent"
     const open = try encoder.encodeOpen(.service, .{}, .required, .{}, "head");
     const id = try tr.sendStreamImpl(null, open, false);
     _ = try tr.sendStreamImpl(id, &.{}, true);
-    const req = tr.requests.getPtr(id).?;
+    const req = tr.requests.getPtr(@intCast(id)).?;
     try t.expectEqual(1, ch.waiting.messages);
     const reply = Header.initOpen(.gateway, .{}, .none, .last(), 0);
     try t.expectError(error.SendFailed, req.acceptResponse(reply));
@@ -200,7 +235,12 @@ test "expiry visits mixed push ages exactly once and keeps fresh streams" {
     try t.expectEqual(0, pending);
 }
 
-test "disconnect emits one terminal event per handle and drains the whole shared budget" {
+test "disconnect drains all handles before readiness in either reconnect order" {
+    try exerciseReconnect(false);
+    try exerciseReconnect(true);
+}
+
+fn exerciseReconnect(reconnect_first: bool) !void {
     const t = std.testing;
     var pending: usize = 0;
     var ch = testChannel(&pending);
@@ -216,16 +256,25 @@ test "disconnect emits one terminal event per handle and drains the whole shared
     const open = try encoder.encodeOpen(.service, .{}, .required, .last(), "head");
     for (0..count / 2) |i| {
         const id = try tr.sendStreamImpl(null, open, true);
-        if (i % 2 == 0) try tr.requests.getPtr(id).?.acceptResponse(Header.initOpen(.service, .{}, .none, .{}, 0));
+        if (i % 2 == 0) try tr.requests.getPtr(@intCast(id)).?.acceptResponse(Header.initOpen(.service, .{}, .none, .{}, 0));
         _ = try trackPush(&tr, i, 0);
     }
     try t.expectEqual(count, ch.active);
     tr.maintain(200);
+    const next_session = "ffffffffffffffffffffffffffffffff".*;
+    ch.session = if (reconnect_first) next_session else null;
+    ch.client.inbound.session = ch.session;
     tr.lost();
+    // A connection may already be restored when the route sees the disconnect.
+    var probe = @import("../testing.zig").ResolveProbe{};
+    tr.resolveImpl(probe.callback());
+    tr.notifyIfReady();
+    try t.expectEqual(0, probe.count);
     try t.expectError(error.ConnectionFailed, tr.sendStreamImpl(null, open, true));
     var seen = std.StaticBitSet(count).initEmpty();
     while (try tr.receiveImpl()) |event| {
         defer tr.releaseRecvImpl(event);
+        try t.expectEqual(0, probe.count);
         const index: usize = @intCast((event.stream_id >> 1) - 1);
         try t.expect(!seen.isSet(index));
         seen.set(index);
@@ -236,9 +285,20 @@ test "disconnect emits one terminal event per handle and drains the whole shared
         try t.expect(event.is_fin);
     }
     try t.expectEqual(count, seen.count());
+    if (!reconnect_first) {
+        try t.expectEqual(0, probe.count);
+        ch.session = next_session;
+        ch.client.inbound.session = next_session;
+        tr.notifyIfReady();
+    }
+    try t.expectEqual(1, probe.count);
+    tr.notifyIfReady();
+    try t.expectEqual(1, probe.count);
+    try t.expectEqual(null, probe.err);
     try t.expectEqual(0, pending);
     try t.expectEqual(0, ch.active);
     try t.expectEqual(0, ch.waiting.messages);
+    _ = try tr.sendStreamImpl(null, open, true);
 }
 
 test "rejected sends allocate nothing and subscription completion closes admission immediately" {
@@ -303,7 +363,7 @@ test "cancelled notifications do not consume the next batch of local FINs" {
         tr.invalidateStreamImpl(id);
         try t.expectEqual(0, tr.completed.count());
     }
-    var live = std.AutoHashMapUnmanaged(u64, void).empty;
+    var live = std.AutoHashMapUnmanaged(StreamHandle, void).empty;
     defer live.deinit(t.allocator);
     for (0..24) |i| {
         const id = try tr.sendStreamImpl(null, open, true);

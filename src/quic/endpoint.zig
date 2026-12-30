@@ -1,6 +1,4 @@
-//! QUIC 端点封装
-//!
-//! 负责管理 picoquic 上下文 (picoquic_quic_t) 的生命周期。它是 Server 和 Client 的底层基类。
+//! ServerDriver 和 AsyncClient 共用的 picoquic 上下文及回调存储。
 
 const std = @import("std");
 
@@ -8,7 +6,7 @@ const foundation = @import("../foundation/mod.zig");
 const io = @import("../io/mod.zig");
 const cluster_cid = io.cid;
 const net = foundation.net;
-const Config = @import("config.zig");
+const Config = @import("config.zig").Config;
 const Connection = @import("connection.zig").Connection;
 const quic_c = @import("c.zig");
 
@@ -28,24 +26,10 @@ pub const PacketInfo = struct {
 pub const Endpoint = struct {
     const Self = @This();
 
-    /// picoquic 上下文
-    quic_ctx: quic_c.QuicCtx,
-
-    /// 配置
-    config: Config.QUICConfig,
-
     allocator: std.mem.Allocator,
-
-    /// 回调上下文。由 init 内部创建时归 Endpoint 所有，外部传入时只借用。
-    callback_ctx: *CallbackContext,
-    owns_callback_ctx: bool,
-
-    /// 节点和线程 ID（用于 CID v1 生成）。
-    node_id: u16,
-    thread_id: u8,
-    cid_owner_ptr: *CidOwner,
-
-    const CidOwner = struct { node_id: u16, worker_id: u8 };
+    quic_ctx: quic_c.QuicCtx,
+    owner: foundation.placement.Location,
+    callbacks: Callbacks,
 
     /// Endpoint 创建阶段可能返回的错误。
     pub const Error = error{
@@ -54,45 +38,18 @@ pub const Endpoint = struct {
         InvalidNodeId,
     };
 
-    /// 使用默认 node_id=1 初始化 QUIC 端点，主要供单机客户端路径兼容使用。
-    /// callback_ctx_opt 为 null 时内部创建并持有；非 null 时仅借用，调用方须保证其活到 deinit。
-    pub fn init(
+    /// picoquic 持有两个字段的地址。一次分配固定它们的生命周期，驱动本身可以移动。
+    pub fn create(
         allocator: std.mem.Allocator,
-        config: Config.QUICConfig,
-        thread_id: u8,
-        callback_ctx_opt: ?*CallbackContext,
-    ) Error!Self {
-        return initWithNode(allocator, config, thread_id, callback_ctx_opt, 1);
-    }
-
-    /// 使用明确的 node_id 初始化服务端 Endpoint，以生成 CID v1。
-    /// callback_ctx_opt 为外部所有的借用指针；传 null 时 Endpoint 负责分配和释放上下文。
-    pub fn initWithNode(
-        allocator: std.mem.Allocator,
-        config: Config.QUICConfig,
-        thread_id: u8,
-        callback_ctx_opt: ?*CallbackContext,
-        node_id: u16,
-    ) Error!Self {
-        if (node_id == 0) return Error.InvalidNodeId;
+        config: Config,
+        owner: foundation.placement.Location,
+    ) Error!*Self {
+        if (owner.node_id == 0) return Error.InvalidNodeId;
         try quic_c.initTlsProviders();
 
-        // 使用传入的回调上下文，或者创建新的
-        const callback_ctx = callback_ctx_opt orelse blk: {
-            const ctx = allocator.create(CallbackContext) catch return Error.OutOfMemory;
-            ctx.* = .{
-                .allocator = allocator,
-                .on_connection = null,
-                .on_stream_data = null,
-                .on_stream_control = null,
-                .on_datagram = null,
-                .on_connection_close = null,
-                .user_data = null,
-            };
-            break :blk ctx;
-        };
-        const owns_callback_ctx = callback_ctx_opt == null;
-        errdefer if (owns_callback_ctx) allocator.destroy(callback_ctx);
+        const self = try allocator.create(Self);
+        errdefer allocator.destroy(self);
+        self.* = .{ .allocator = allocator, .quic_ctx = undefined, .owner = owner, .callbacks = .{} };
 
         // 创建 reset seed
         var reset_seed: [quic_c.RESET_SECRET_SIZE]u8 = undefined;
@@ -100,23 +57,18 @@ pub const Endpoint = struct {
 
         const now = quic_c.currentTime();
 
-        // CID 归属信息指针由 picoquic 在回调中使用，生命周期覆盖整个 Endpoint。
-        const cid_owner_ptr = allocator.create(CidOwner) catch return Error.OutOfMemory;
-        errdefer allocator.destroy(cid_owner_ptr);
-        cid_owner_ptr.* = .{ .node_id = node_id, .worker_id = thread_id };
-
         // picoquic 用 strlen 读取 default_alpn，因此必须传裸 C 字符串，
         // 不能传 TLS 线格式的长度前缀，否则 ALPN 协商必然失败。
         const quic_ctx = quic_c.c.picoquic_create(
-            config.base.max_connections,
+            config.max_connections,
             if (config.cert_file) |s| s.ptr else null,
             if (config.key_file) |s| s.ptr else null,
-            if (config.base.root_cert_file) |s| s.ptr else null,
-            config.base.alpn.ptr,
+            if (config.root_cert_file) |s| s.ptr else null,
+            config.alpn.ptr,
             streamCallback,
-            callback_ctx,
+            &self.callbacks,
             connectionIdCallback,
-            cid_owner_ptr,
+            &self.owner,
             &reset_seed,
             now,
             null, // p_simulated_time
@@ -137,7 +89,7 @@ pub const Endpoint = struct {
         // 设置拥塞控制算法
         quic_c.c.picoquic_set_default_congestion_algorithm(
             quic_ctx,
-            config.base.getCongestionAlgorithm(),
+            config.getCongestionAlgorithm(),
         );
 
         // 配置 Transport Parameters
@@ -150,26 +102,28 @@ pub const Endpoint = struct {
             defaults.*
         else
             std.mem.zeroes(quic_c.c.picoquic_tp_t);
-        tp.initial_max_data = config.base.initial_max_data;
-        tp.initial_max_stream_data_bidi_local = config.base.initial_max_stream_data_bidi_local;
-        tp.initial_max_stream_data_bidi_remote = config.base.initial_max_stream_data_bidi_remote;
-        tp.initial_max_stream_data_uni = config.base.initial_max_stream_data_bidi_local; // 复用 bidi_local 值
-        tp.initial_max_stream_id_bidir = config.base.initial_max_streams_bidi * 4; // Stream ID 编码规则
-        tp.initial_max_stream_id_unidir = config.base.initial_max_streams_uni * 4;
-        tp.max_idle_timeout = config.base.idle_timeout_ms;
+        tp.initial_max_data = config.initial_max_data;
+        tp.initial_max_stream_data_bidi_local = config.initial_max_stream_data_bidi_local;
+        tp.initial_max_stream_data_bidi_remote = config.initial_max_stream_data_bidi_remote;
+        tp.initial_max_stream_data_uni = config.initial_max_stream_data_bidi_local; // 复用 bidi_local 值
+        // Despite the field names, picoquic encodes these as stream counts.
+        // Only stream ID allocation advances in steps of four.
+        tp.initial_max_stream_id_bidir = config.initial_max_streams_bidi;
+        tp.initial_max_stream_id_unidir = config.initial_max_streams_uni;
+        tp.max_idle_timeout = config.idle_timeout_ms;
         tp.max_packet_size = quic_c.MAX_PACKET_SIZE;
         // 不可靠通路（RFC 9221）。0 表示不通告这个传输参数，对端因此发不了 datagram
         // ——这正是"没配就没有这条通路"的正确形态，而不是配了个小值让它半通。
-        tp.max_datagram_frame_size = config.base.max_datagram_frame_size;
+        tp.max_datagram_frame_size = config.max_datagram_frame_size;
         // RFC 9000 要求 active_connection_id_limit 至少为 2
         tp.active_connection_id_limit = 8;
         _ = quic_c.c.picoquic_set_default_tp(quic_ctx, &tp);
 
         // 设置空闲超时
-        quic_c.c.picoquic_set_default_idle_timeout(quic_ctx, config.base.idle_timeout_ms);
+        quic_c.c.picoquic_set_default_idle_timeout(quic_ctx, config.idle_timeout_ms);
 
         // 如果禁用证书验证（用于自签名证书的开发环境）
-        if (!config.base.verify_cert) {
+        if (!config.verify_cert) {
             quic_c.c.picoquic_set_null_verifier(quic_ctx);
         }
 
@@ -184,64 +138,15 @@ pub const Endpoint = struct {
             quic_c.c.picoquic_set_client_authentication(quic_ctx, 1);
         }
 
-        return .{
-            .quic_ctx = quic_ctx,
-            .config = config,
-            .allocator = allocator,
-            .callback_ctx = callback_ctx,
-            .owns_callback_ctx = owns_callback_ctx,
-            .node_id = node_id,
-            .thread_id = thread_id,
-            .cid_owner_ptr = cid_owner_ptr,
-        };
+        self.quic_ctx = quic_ctx;
+        return self;
     }
 
-    /// 释放 picoquic 上下文及 Endpoint 自有缓冲；外部传入的 CallbackContext 不会被释放。
-    pub fn deinit(self: *Self) void {
-        // picoquic_free 会先删除所有连接，而删除未断开的连接会同步回调应用层
-        // （close 事件）。调用方通常已经释放了 io_loop 之类的资源，
-        // 因此必须先摘除回调，避免回调打到已析构的对象上。
-        self.callback_ctx.on_connection = null;
-        self.callback_ctx.on_stream_data = null;
-        self.callback_ctx.on_stream_control = null;
-        self.callback_ctx.on_datagram = null;
-        self.callback_ctx.on_connection_close = null;
-
+    pub fn destroy(self: *Self) void {
+        // picoquic_free 可能同步触发关闭回调。驱动的 I/O 此时已经拆除。
+        self.callbacks = .{};
         quic_c.c.picoquic_free(self.quic_ctx);
-        if (self.owns_callback_ctx) self.allocator.destroy(self.callback_ctx);
-        self.allocator.destroy(self.cid_owner_ptr);
-        self.* = undefined;
-    }
-
-    /// 设置连接回调（QUIC 握手完成，连接建立时）
-    pub fn onConnection(self: *Self, callback: *const fn (?*anyopaque, *Connection) void) void {
-        self.callback_ctx.on_connection = callback;
-    }
-
-    /// 设置数据接收回调（收到客户端发送的数据时）
-    pub fn onStreamData(self: *Self, callback: *const fn (?*anyopaque, *Connection, u64, []const u8, bool) void) void {
-        self.callback_ctx.on_stream_data = callback;
-    }
-
-    /// 设置流控制事件回调。数据/FIN 仍走 onStreamData；这里只转交对端显式发来的
-    /// RESET_STREAM 与 STOP_SENDING，让上层能及时释放交换状态而不是等连接超时。
-    pub fn onStreamControl(self: *Self, callback: *const fn (?*anyopaque, *Connection, u64, quic_c.CallbackEvent) void) void {
-        self.callback_ctx.on_stream_control = callback;
-    }
-
-    /// 设置 datagram 接收回调（不可靠通路，设计文档 §6）。
-    pub fn onDatagram(self: *Self, callback: *const fn (?*anyopaque, *Connection, []const u8) void) void {
-        self.callback_ctx.on_datagram = callback;
-    }
-
-    /// 设置连接关闭回调
-    pub fn onConnectionClose(self: *Self, callback: *const fn (?*anyopaque, *Connection, quic_c.CallbackEvent) void) void {
-        self.callback_ctx.on_connection_close = callback;
-    }
-
-    /// 设置用户数据（会传递给回调）
-    pub fn setUserData(self: *Self, data: ?*anyopaque) void {
-        self.callback_ctx.user_data = data;
+        self.allocator.destroy(self);
     }
 
     /// 处理收到的 UDP 包（由上层 I/O 调用）
@@ -318,28 +223,17 @@ pub const Endpoint = struct {
         const now = quic_c.currentTime();
         return quic_c.c.picoquic_get_next_wake_time(self.quic_ctx, now);
     }
-
-    /// 获取底层上下文（供高级用法）
-    pub fn getContext(self: *Self) quic_c.QuicCtx {
-        return self.quic_ctx;
-    }
-
-    // =========================================================================
-    // 辅助函数
-    // =========================================================================
-
 };
 
-/// Endpoint 的 picoquic 回调上下文。
-/// 外部传入 Endpoint 时由调用方持有；内部创建时由 Endpoint.deinit 释放。
-pub const CallbackContext = struct {
-    allocator: std.mem.Allocator,
-    on_connection: ?*const fn (?*anyopaque, *Connection) void,
-    on_stream_data: ?*const fn (?*anyopaque, *Connection, u64, []const u8, bool) void,
-    on_stream_control: ?*const fn (?*anyopaque, *Connection, u64, quic_c.CallbackEvent) void,
-    on_datagram: ?*const fn (?*anyopaque, *Connection, []const u8) void,
-    on_connection_close: ?*const fn (?*anyopaque, *Connection, quic_c.CallbackEvent) void,
-    user_data: ?*anyopaque,
+/// 连接包装和接收数据只在回调期间有效。跨回调只保存底层连接句柄，关闭时清除引用。
+/// on_ready 对应握手完成。FIN 可以不带数据，RESET 和 STOP 单独交给 on_stream_control。
+pub const Callbacks = struct {
+    context: ?*anyopaque = null,
+    on_ready: ?*const fn (?*anyopaque, *Connection) void = null,
+    on_stream_data: ?*const fn (?*anyopaque, *Connection, u64, []const u8, bool) void = null,
+    on_stream_control: ?*const fn (?*anyopaque, *Connection, u64, quic_c.CallbackEvent) void = null,
+    on_datagram: ?*const fn (?*anyopaque, *Connection, []const u8) void = null,
+    on_close: ?*const fn (?*anyopaque, *Connection, quic_c.CallbackEvent) void = null,
 };
 
 // =============================================================================
@@ -357,7 +251,7 @@ fn streamCallback(
 ) callconv(.c) c_int {
     _ = stream_ctx;
 
-    const ctx: *CallbackContext = @ptrCast(@alignCast(callback_ctx orelse return 0));
+    const ctx: *const Callbacks = @ptrCast(@alignCast(callback_ctx orelse return 0));
     const conn_ptr = cnx orelse return 0;
     var connection = Connection.fromRaw(conn_ptr);
     const event: quic_c.CallbackEvent = @enumFromInt(fin_or_event);
@@ -366,12 +260,12 @@ fn streamCallback(
         .stream_data, .stream_fin => {
             if (ctx.on_stream_data) |callback| {
                 const data = if (length > 0) bytes[0..length] else &[_]u8{};
-                callback(ctx.user_data, &connection, stream_id, data, event == .stream_fin);
+                callback(ctx.context, &connection, stream_id, data, event == .stream_fin);
             }
         },
         .stream_reset, .stop_sending => {
             if (ctx.on_stream_control) |callback| {
-                callback(ctx.user_data, &connection, stream_id, event);
+                callback(ctx.context, &connection, stream_id, event);
             }
         },
 
@@ -380,7 +274,7 @@ fn streamCallback(
         .datagram => {
             if (ctx.on_datagram) |callback| {
                 const data = if (length > 0) bytes[0..length] else &[_]u8{};
-                callback(ctx.user_data, &connection, data);
+                callback(ctx.context, &connection, data);
             }
         },
         // 发出去就不管了：为不可靠通路记这三个事件等于把 QUIC 已经明确放弃的可靠性
@@ -389,16 +283,16 @@ fn streamCallback(
 
         .ready => {
             // 只在连接完全就绪时触发回调（跳过 almost_ready）
-            if (ctx.on_connection) |callback| {
-                callback(ctx.user_data, &connection);
+            if (ctx.on_ready) |callback| {
+                callback(ctx.context, &connection);
             }
         },
         .almost_ready => {
             // 握手几乎完成，但尚未完全就绪，暂不触发回调
         },
         .close, .application_close, .stateless_reset => {
-            if (ctx.on_connection_close) |callback| {
-                callback(ctx.user_data, &connection, event);
+            if (ctx.on_close) |callback| {
+                callback(ctx.context, &connection, event);
             }
         },
         else => {},
@@ -422,7 +316,7 @@ fn connectionIdCallback(
     _ = cnx_id_local;
     _ = cnx_id_remote;
 
-    const owner = @as(*Endpoint.CidOwner, @ptrCast(@alignCast(cnx_id_cb_data)));
+    const owner = @as(*const foundation.placement.Location, @ptrCast(@alignCast(cnx_id_cb_data)));
 
     var entropy: [6]u8 = undefined;
     std.Io.Threaded.global_single_threaded.io().random(&entropy);
@@ -434,7 +328,9 @@ fn connectionIdCallback(
     cnx_id_returned.* = new_cid;
 }
 
-// 编译时类型检查：确保 connectionIdCallback 符合 ConnectionIdCallbackFn 类型定义
-comptime {
-    _ = @as(quic_c.ConnectionIdCallbackFn, connectionIdCallback);
+test "failed TLS setup releases the endpoint and both callback contexts" {
+    try std.testing.expectError(error.CreateFailed, Endpoint.create(std.testing.allocator, .{
+        .cert_file = "missing-lyune-test-certificate.pem",
+        .key_file = "missing-lyune-test-key.pem",
+    }, .{ .node_id = 1, .worker_id = 0 }));
 }
