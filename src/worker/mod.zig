@@ -1,7 +1,6 @@
 //! Worker owns the event loop. DataPlane holds the state shared by Raw QUIC
 //! and WSS. Only the composition root needs the runtime types below.
 pub const GatewayWorker = @import("worker.zig").GatewayWorker;
-pub const PeerListener = @import("worker.zig").PeerListener;
 pub const inflight = @import("inflight.zig");
 
 test {

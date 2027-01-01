@@ -57,12 +57,36 @@ pub const StreamRecorder = struct {
         return self.last_data[0..self.last_len];
     }
 
-    pub fn receiveImpl(self: *@This()) backend.TransportError!?backend.transport.TransportRecv {
+    pub fn receiveImpl(self: *@This()) ?backend.transport.Receive {
         defer self.incoming = null;
-        return self.incoming;
+        return .{ .event = self.incoming orelse return null };
     }
 
     pub fn releaseRecvImpl(_: *@This(), _: backend.transport.TransportRecv) void {}
+};
+
+/// Initialize in place. The data plane borrows its coordinator and recorder.
+pub const DeliveryFixture = struct {
+    coordinator: control.Coordinator = undefined,
+    recorder: StreamRecorder = .{},
+    worker: DataPlane = undefined,
+
+    pub fn init(self: *@This(), workers: u16) !void {
+        self.worker = try startWorker(&self.coordinator, workers, self.recorder.transport());
+    }
+
+    /// Peer 和数据报投递无需注册后端。
+    pub fn initLocal(self: *@This(), workers: u16) !void {
+        self.worker = try startWorker(&self.coordinator, workers, null);
+    }
+
+    pub fn deinit(self: *@This()) void {
+        stopWorker(&self.worker);
+    }
+
+    pub fn push(self: *@This(), event: backend.transport.TransportRecv) void {
+        @import("../egress.zig").handlePush(&self.worker, self.recorder.transport(), test_realm, event);
+    }
 };
 
 /// The business plane can be exercised without opening sockets or starting xev.
@@ -85,20 +109,27 @@ pub fn testWorker(allocator: std.mem.Allocator, coordinator: *control.Coordinato
 /// 与默认域部署相同，Worker 在整个测试期间借用这个策略。
 const test_realms: foundation.realm.Table = .{ .default_policy = .{} };
 
-/// 上行分派测试用的最小 Coordinator。
-pub fn testCoordinator(allocator: std.mem.Allocator) !control.Coordinator {
-    return testCoordinatorWithWorkers(allocator, 1);
-}
-
-/// 多 Worker 的 Coordinator，用来验证跨 Worker 转投。
-pub fn testCoordinatorWithWorkers(allocator: std.mem.Allocator, worker_count: u16) !control.Coordinator {
-    return control.Coordinator.init(std.testing.io, allocator, .{
+/// 原地启动。Worker 借用协调器，调用者必须保持它的地址稳定。
+pub fn startWorker(coordinator: *control.Coordinator, worker_count: u16, transport: ?backend.BackendTransport) !DataPlane {
+    const allocator = std.testing.allocator;
+    coordinator.* = try control.Coordinator.init(std.testing.io, allocator, .{
         .node_id = 1,
         .advertise_address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 0),
         .forward_address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 0),
         .worker_count = worker_count,
         .handoff_queue_capacity = 4,
     });
+    errdefer coordinator.deinit();
+    try coordinator.start();
+    errdefer coordinator.stop();
+    return testWorker(allocator, coordinator, transport);
+}
+
+pub fn stopWorker(worker: *DataPlane) void {
+    const coordinator = worker.coordinator;
+    worker.deinit();
+    coordinator.stop();
+    coordinator.deinit();
 }
 
 /// Select a real affinity key for the requested Worker hint. Keep the search
@@ -133,17 +164,29 @@ pub fn testPushFrame(
     payload: []const u8,
     flags: protocol.frame.Flags,
 ) ![]const u8 {
+    return targetFrame(frame_buf, body_buf, .peer, .{}, targets, payload, flags);
+}
+
+pub fn targetFrame(
+    frame_buf: []u8,
+    body_buf: []u8,
+    kind: protocol.frame.DestKind,
+    route: RouteId,
+    targets: []const u64,
+    payload: []const u8,
+    flags: protocol.frame.Flags,
+) ![]const u8 {
     const list_len = try protocol.body.TargetList.encode(body_buf, targets);
     @memcpy(body_buf[list_len..][0..payload.len], payload);
 
     var encoder = codec.FrameEncoder.init(frame_buf);
-    return encoder.encodeOpen(.peer, .{}, .none, flags, body_buf[0 .. list_len + payload.len]);
+    return encoder.encodeOpen(kind, route, .none, flags, body_buf[0 .. list_len + payload.len]);
 }
 
 /// 拼一个后端 → 网关的控制帧：目标列表就是 conn_token 列表。
 ///
 /// 线格式与客户端方向的控制帧完全相同（`.gateway` + `route_key = ControlType`）——
-/// 语法对称，权限不对称（§1.5）。这里手工编帧头而不用 `encodeControlFrame`，
+/// 语法对称，权限不对称（§1.5）。这里用 `encodeOpen` 指定标志位，
 /// 只为了能控制 `report` 位。
 pub fn testControlFrame(
     frame_buf: []u8,
@@ -153,13 +196,8 @@ pub fn testControlFrame(
     flags: protocol.frame.Flags,
 ) ![]const u8 {
     const list_len = try protocol.body.TokenList.encode(body_buf, targets);
-    var header = protocol.frame.FrameHeader.initControl(ctrl, @intCast(list_len));
-    header.flags = flags;
-
-    const header_size = protocol.frame.OPEN_HEADER_SIZE;
-    _ = try header.encode(frame_buf[0..header_size]);
-    @memcpy(frame_buf[header_size..][0..list_len], body_buf[0..list_len]);
-    return frame_buf[0 .. header_size + list_len];
+    var encoder = codec.FrameEncoder.init(frame_buf);
+    return encoder.encodeOpen(.gateway, .init(0, @intFromEnum(ctrl)), .none, flags, body_buf[0..list_len]);
 }
 
 /// 后端主动流上的一个事件。`peer_initiated` 是"推送"与"孤儿响应"的判据。

@@ -14,6 +14,7 @@ const components = {
   'main.zig': ['app', 'client'],
   'bench_inflight.zig': ['worker'],
   'bench_membership.zig': ['control', 'foundation'],
+  'bench_return_path.zig': ['reactor', 'foundation'],
   'client_sdk.zig': ['client'],
   app: ['backend', 'control', 'foundation', 'io', 'quic', 'worker', 'wss'],
   worker: ['backend', 'control', 'foundation', 'io', 'protocol', 'quic', 'reactor', 'session'],
@@ -56,7 +57,7 @@ function checkZig() {
       const component = target.split('/')[0]
       const edge = 'src/' + file + ' -> src/' + target
       if (!graph.has(target)) issues.push('Missing or out-of-tree import ' + edge)
-      if (target === natsBroker && file !== 'backend/nats/client.zig' && file !== 'backend/mod.zig') {
+      if (target === natsBroker && file !== 'backend/nats/client.zig') {
         issues.push('Bypassed the NATS client ' + edge)
       }
       if (owner === component) continue

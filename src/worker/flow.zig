@@ -8,55 +8,51 @@ const Session = @import("../session/mod.zig").TransportSession;
 const Direction = enum { request, response };
 
 pub fn forwarded(tables: *inflight.Tables, key: inflight.StreamKey, client: *const Session, stream: u64, backend: Transport, direction: Direction) void {
-    var paused = tables.paused.get(key) orelse inflight.Paused{};
-    const was = paused;
+    const was = tables.pauseState(key);
+    var paused = was;
     switch (direction) {
         .request => paused.request = client.updateCredit(stream, backend.congested(key.stream, was.request)),
         .response => paused.response = backend.updateCredit(key.stream, client.congested(stream, was.response)),
     }
-    if (paused.request == was.request and paused.response == was.response) return;
-    if (paused.request or paused.response) {
-        tables.paused.put(tables.allocator, key, paused) catch {
-            // Never leave a source suspended without a wakeup record.
-            if (direction == .request) {
-                _ = client.updateCredit(stream, false);
-            } else {
-                _ = backend.updateCredit(key.stream, false);
-            }
-            return;
-        };
-        if ((!was.request and paused.request) or (!was.response and paused.response)) tables.pauses +|= 1;
-    } else _ = tables.paused.swapRemove(key);
+    tables.setPaused(key, was, paused) catch {
+        // Never leave a source suspended without a wakeup record.
+        switch (direction) {
+            .request => _ = client.updateCredit(stream, false),
+            .response => _ = backend.updateCredit(key.stream, false),
+        }
+    };
 }
 
 /// Never borrow a transport callback buffer or update the idle deadline here.
 pub fn resumePaused(plane: *DataPlane) void {
     const tables = &plane.inflight;
-    var budget = @min(tables.paused.count(), 256);
-    while (budget > 0 and tables.paused.count() != 0) : (budget -= 1) {
-        if (tables.resume_cursor >= tables.paused.count()) tables.resume_cursor = 0;
-        const i = tables.resume_cursor;
-        const key = tables.paused.keys()[i];
-        const paused = &tables.paused.values()[i];
-        const route = tables.lookupRoute(key).?;
-        const owner = route.owner.?;
-        const ctx = plane.conn_manager.getByHandle(owner.session) orelse {
-            tables.paused.swapRemoveAt(i);
-            continue;
-        };
-        const backend = plane.backends.registry.findById(key.transport) orelse {
-            _ = ctx.transport.updateCredit(owner.stream_id, false);
-            tables.paused.swapRemoveAt(i);
-            continue;
-        };
-        if (paused.request) {
-            paused.request = !route.request_done and ctx.transport.updateCredit(owner.stream_id, backend.congested(key.stream, true));
-        }
-        if (paused.response) {
-            paused.response = !route.response_done and backend.updateCredit(key.stream, !route.response_suppressed and ctx.transport.congested(owner.stream_id, true));
-        }
-        if (!paused.request and !paused.response) {
-            tables.paused.swapRemoveAt(i);
-        } else tables.resume_cursor += 1;
+    const budget = @min(tables.pausedCount(), 256);
+    for (0..budget) |_| {
+        const entry = tables.nextPaused() orelse break;
+        const paused = recheck(plane, entry.key, entry.route, entry.state);
+        // A recheck can only preserve or release existing pauses.
+        tables.setPaused(entry.key, entry.state, paused) catch unreachable;
     }
+}
+
+fn recheck(plane: *DataPlane, key: inflight.StreamKey, route: inflight.Route, was: inflight.Paused) inflight.Paused {
+    const owner = route.owner.?;
+    const ctx = plane.conn_manager.getByHandle(owner.session);
+    const backend = plane.backends.findById(key.transport);
+    var paused = inflight.Paused{};
+    if (was.request and !route.request_done) {
+        if (ctx) |client| {
+            const blocked = if (backend) |target| target.congested(key.stream, true) else false;
+            paused.request = client.transport.updateCredit(owner.stream_id, blocked);
+        }
+    }
+    // A committed upload with a suppressed reply outlives its client. Release
+    // the backend even when there is no client to check for pressure.
+    if (was.response and route.response != .finished) {
+        if (backend) |source| {
+            const blocked = if (ctx) |client| !route.response_suppressed and client.transport.congested(owner.stream_id, true) else false;
+            paused.response = source.updateCredit(key.stream, blocked);
+        }
+    }
+    return paused;
 }

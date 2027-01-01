@@ -13,7 +13,7 @@
 **目标定位有两层**：自用的 IM / 大文件 / AI 流式 / 文档协作 / 多人游戏网关，以及
 对外的 **IM SaaS**——第三方接入方使用本网关 + 官方 SDK，鉴权由接入方自己的服务端完成。
 后者不改线格式，但改了命名空间、配额和证书运维的语义，见 §12。当前代码已经实现
-realm 隔离、配额和网关侧后端客户端证书能力，已在 Mac 上跑通多 realm 认证。多域后端配置在启动与重载时强制校验，远程 Linux 部署仍待验证；当前状态统一见 `docs/status.md`。
+realm 隔离、配额和网关侧后端客户端证书能力，已在 Mac 上跑通多 realm 认证。多域后端配置在启动与重载时强制校验，多域隔离的 Linux 运行范围见 [实机验证](validation.md#linux-实机验证)。
 
 重写的前提是当前没有任何外部使用者，因此**不考虑线格式兼容**。
 
@@ -113,7 +113,7 @@ Raw QUIC 路径在接收缓冲上就地解析，解出的帧是借用而非拷�
 `response_mode` 是交换级契约：
 
 - `required`：接收方必须返回一个或多个应用帧，并以 FIN 结束返回方向；
-- `none`：接收方接纳完整请求后只回空 FIN，不产生应用响应帧。
+- `none` 表示无需业务响应。客户端请求被完整接纳后，网关只回空 FIN。后端主动推送可通过 `report` 单独请求[投递回报](#投递回报)。
 
 空 FIN 只证明请求已被当前层接纳，不是持久化或业务成功确认。需要业务错误、message id
 或提交结果的操作必须使用 `required`；typing、在线续租等可丢失通知可以使用 `none`。
@@ -179,7 +179,8 @@ Exchange。这个约束消除了“同一个 stream id 上两轮 OPEN 互相覆�
   取消对应后端输入并清理 Exchange；若应用 EOF 已经提交，副作用可能已经发生，响应仍可返回。
 - 客户端发 `STOP_SENDING`：取消 Gateway → 客户端的返回。Gateway 不回滚已经提交的请求，
   把该 Exchange 的响应目标切换为 discard，并以 RESET 收敛客户端返回方向；后端响应继续
-  排空到 FIN、故障或空闲超时。请求尚未发完时仍可继续上传。
+  排空到 FIN、故障或空闲超时。请求尚未发完时仍可继续上传。若 STOP 早于 OPEN，
+  网关在输入记录里保留这个状态。首字节尚未到达时只占用一个残帧位置，满载时仅拒绝需要新位置的流。
 - 后端发 `STOP_SENDING`：只停止 Gateway → 后端的请求输入。Gateway 通知客户端停写，
   保留后端 → 客户端的响应路由，直到响应 FIN、RESET、故障或空闲超时。客户端确认 STOP
   的 RESET 不得再次取消响应；Raw QUIC 与 WSS 客户端也必须继续读取业务响应。
@@ -300,7 +301,7 @@ body 前缀**与 `.peer` 完全同形**：`count (u16) + group_id[count] (每个
 
 - **同机跨 Worker 用信封而不是帧**，与 `realm` 完全同一个理由（§12.3）：会话号是网关内部
   的记账，让目标 Worker 从帧里读它就等于把内部状态暴露成协议字段，而后端可以伪造它。
-- **跨节点用一条专属流**。[接收端](../src/worker/ingress/dispatch.zig)直接扇出单帧投递。流式投递在 OPEN 时由 `openPeerSession` 将该连接的 QUIC 流号映射到本地会话号，后续 DATA 据此续写。线上无需增加会话字段。
+- **跨节点用一条专属流**。[接收端](../src/worker/ingress/dispatch.zig)直接扇出单帧投递。若单帧的 FIN 单独到达，输入表保留完成标记。流式投递在 OPEN 时由 `openPeerNodeExchange` 将该连接的 QUIC 流号映射到本地会话号，后续 DATA 据此续写。线上无需增加会话字段。
 - **客户端侧一条专属推送流**，因为客户端要能重组：同一会话的分片必须按序到达同一条流，
   这和 `.service` 的响应形态一致，客户端不需要为推送再学一套规则。
 - **每 Worker 一张很小的会话表**（会话号 → 冻结下来的目标集合），而**不是**每连接一张。
@@ -397,6 +398,8 @@ IM 要的消息必达必须靠**客户端 ACK + 后端重试**，那是业务层
 
 #### 投递回报
 
+后端推送使用 `response_mode=none`。未请求回报的 Direct 推送被完整接纳后，网关在仍开放的返回方向补空 FIN。NATS 没有对应的返回流，未请求回报时不发布回复。空目标列表合法，不触发跨 Worker 或跨节点发送。`unreliable` 仅适用于单帧 `.multicast`。
+
 后端在 OPEN 上设置 `flags.report` 时，网关在同一交换的回程方向发送一帧带 EOF 的 DATA。
 body 是未受理的目标列表，格式为 `count (u16) + id[count]`。每项为 64 位的 `dest_id` 或 `group_id`。
 流式推送在 OPEN 时结算目标，后续 DATA 的写入结果不会改变这份回报。
@@ -474,8 +477,9 @@ datagram 没有流，无法用 OPEN 声明目的地。若每个 datagram 自带 
 
 **吊销准入必须连通道一起收走。** 这是"热路径不查授权"的代价：`kick_off` 在清掉
 `authenticated` 的同一处清空通道表，否则一条被踢、还没断开的连接仍能往组里灌状态包。
-另有一道兜底——上行路径上仍会判一次 `isAdmitted`，它不是授权查找而是"这条连接此刻
-还算不算在线"，两次加载加一次比较，用来盖住 token 自然过期这条无人主动通知的路径。
+令牌自然过期时，通道绑定、上行和下行均按 `canUseBindings` 核对当前身份的有效期。
+下行按批次读取一次时钟。即使维护扫描还未清空索引，已失效的目标也不会收到新数据。
+可选认证域仍允许匿名连接使用后端直接授予的组成员关系。
 
 ### 6.2 datagram 格式（2 字节）
 
@@ -596,6 +600,8 @@ TransportSession ephemeral 事件（Raw QUIC DATAGRAM / WSS EPHEMERAL record）
 | ---------------------------- | --------------------------- | -------------------- |
 | `kick_off`                   | `TokenList` of `conn_token` | 断开指定的那几条连接 |
 | `join_group` / `leave_group` | `group_id` + `TokenList`    | 维护组播组成员       |
+
+控制 OPEN 必须携带 EOF，`group` 为零，`response_mode` 为 `none`。只有 `kick_off` 可请求回报。令牌列表的声明长度必须与剩余字节数一致，截断或多出的字节都会使整条指令被拒绝。
 
 三者都按 **`conn_token`** 而不是 `dest_id` 定位，理由相同：`dest_id` 是一对多的（§5.6），
 而"换设备登录只踢旧设备"、"这台设备打开了这个文档"都必须精确到一条连接。后端在认证时
@@ -1042,7 +1048,7 @@ O(目标数 × max_nodes)，所以 Worker 在自己的周期定时器里抄一�
    **不会造成重复投递**：一条连接只存在于一个 Worker 上，另一个位置查不到索引就什么也不做，
    与广播策略下"查不到是正常情形"是同一件事。
 3. **窗口关闭后重定向漂移的连接**。`Maintenance.rehomeDrifted` 每轮最多访问 16 个槽位，空槽也计入预算，
-   并记住下次扫描的起点。`auth.redirectToHome` 通过 `View.redirectTarget` 取得新位置，
+   并记住下次扫描的起点。[redirect.toHome](../src/worker/redirect.zig) 通过 `View.redirectTarget` 取得新位置，
    地址可用时发送 `redirect` 并以 `AppError.redirected` 关闭。未绑定身份、仍在归属节点上或来自 peer 的连接也占扫描额度。
 
 认证和巡检共用 `redirectTarget`。只要当前节点还在新旧候选位置中，就允许连接保留在本地，
@@ -1157,7 +1163,8 @@ reuseport 选择，Raw 首次连接或不支持 hint 的客户端也可落在别
 当前实现已经落地以下连接级生命周期：
 
 - 认证服务在 `auth_success` 里带回 TTL（网关解析的是自己协议的字段，不是 token）
-- 连接记 `auth_expires_at`，过期后数据帧被拒，客户端需重新认证
+- 到达 `auth_expires_at` 后，旧身份的推送和通道绑定失效。要求认证的域拒绝新业务 OPEN，直到客户端重新认证。可选认证域仍允许匿名业务。
+- 已准入的服务交换可继续上传并接收业务回复。网关按帧检查流式推送的接收资格。
 - `kick_off` 作为加速手段：立即中断，但**吊销的权威在认证服务**——
   没有 TTL 兜底的 kick 是无效的，客户端立刻重连就又进来了
 
@@ -1259,7 +1266,7 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
       `require_client_auth`、`worker.zig` 的第二个 `ServerDriver` 与
       `handlePeerConnection`）、`ConnectionContext.peer_node`、ingress 的对等节点白名单
       （`openPeerNodeExchange`：只准 `.peer`/`.multicast`，realm 取自 `realmHint()`）、
-      egress 的 `deliverFromPeer`（本地投递 + 一次节点内转投，总跳数限死 2）。
+      `worker/delivery/fanout.zig` 的 `deliverFromPeer`（本地投递 + 一次节点内转投，总跳数限死 2）。
     - 发送侧：`worker/peer_link.zig` 的 `PeerLinks`——自己持有一个 QUIC 客户端 + 一张
       定容链路表，`patchRealm` 把 realm 打进 OPEN 头保留的两字节（拷到 scratch 再改，
       不就地改原帧），指数退避由 Worker 的维护定时器推进，接进 `RouteSet.send`。
@@ -1276,7 +1283,7 @@ Reactor 默认租约 45 秒，因此 Gateway 崩溃来不及发 offline 时也�
 
 2a/2b/2c 的落地位置：`src/protocol/body.zig`（准入前缀、目标列表、组成员变更、
 重定向）、`src/foundation/placement.zig`（选址）、`src/worker/connection.zig`、`index.zig`、`groups.zig` 与 `context.zig`
-（槽位、dest 索引、组成员边池、`ConnToken`）、`src/worker/auth.zig`（准入 + 重定向判定）、
+（槽位、dest 索引、组成员边池、`ConnToken`）、`src/worker/auth.zig`（认证结果）、`lifecycle.zig`（准入与撤销）、`redirect.zig`（迁移提示）、
 `src/worker/egress.zig` 和 `delivery/`（下行分帧、扇出、转投、kick、组成员变更）、
 `src/io/handoff.zig`（应用消息队列）、`src/control/coordinator.zig`（节点快照）。
 
@@ -1404,7 +1411,7 @@ SNI 只参与选择配置。连接可以请求任意已登记域名。选择某�
 - `connection.max_groups_per_connection` 对应的**组播成员边池**
   （`max_connections × max_groups_per_connection`）
 - `cluster.message_queue_capacity`（每 Worker 的应用消息交接队列）
-- `backend.pool.recv_slots`（每 Worker 共享的后端接收槽位池）
+- `runtime.backend_receive_slots_per_worker`（每个 Worker 的 Direct 接收池，映射到 `pool.Config.recv_slots`）
 
 这件事与"启动期一次分配"的定容模型有张力：在一个共享的固定池上做按 realm 配额，要么
 **预留**（每个 realm 切一块，小 realm 浪费、大 realm 封顶太早），要么**加权准入**
@@ -1438,13 +1445,15 @@ realm 编号可以稀疏配置；`runtime.realm_capacity` 约束 SNI 登记条�
   超额了"（调权重或让它收敛）。
 - **组播成员边池**：`GroupIndex.join` / `release`，同样返回 `RealmQuotaExceeded`。
 - **在途请求表**（`inflight.max_requests`，回程映射与认证等待表各一份配额）：
-  `Tables.reserve` 分别检查 `.route` 和 `.auth`，返回 `Admit{ok, table_full, realm_over_share}`。realm 随条目
+  `Tables.reserve` 在写后端前检查 `.route` 或 `.auth`，并预留一个表项。表满返回 `TableFull`，超出域份额返回
+  `RealmOverShare`，分配失败返回 `Busy`。成功预留不扣配额，后端接收后才由 `commitRoute` 或 `commitAuth` 记账。realm 随条目
   存在 `Route` / `PendingAuth` 里，因为**三条回收路径里有两条**（连接关闭、过期兜底）跑的
   时候连接可能已经从管理器摘掉了，反查拿不到 realm。两张表各自只有**一个删除出口**
-  （`takeRoute` / `takeAuth`），配额递减贴在那里，三条回收路径都经由它。
+  （`takeRouteAt` / `takeAuthAt`），配额递减贴在那里，三条回收路径都经由它。
 - **后端共享接收槽位池**：`SlotArena.take` / `release`。realm 钉在 `SlotList` 上（一条后端
   连接归一个 `DirectTransport`，而 transport 的键含 realm，所以一条队列绝不混 realm），
   并在取格时抄进 `Slot`——归还只有一个入口且手里只有下标，realm 必须能从槽位自己读出来。
+  同一流的连续非空分片优先填满尚未结束的队尾。只对新占用的槽位计费，空 FIN 与需要上交的控制事件优先占用独立的无载荷槽。推送流的 `STOP_SENDING` 由 Direct 直接结束回执方向，正文仍可继续接收。
   超额时整段拒绝，清除同一流的排队分片并登记终止事件。预留的控制槽不持有业务载荷。
 - **应用消息交接队列**在锁内通过 `MessageRouter.send` 和 `pop` 记录当前积压。超过域份额返回 `RealmOverShare`，队列已满返回 `QueueFull`。原始 UDP 交接发生在解密前，`LocalPacketRouter` 只检查容量。
 
@@ -1453,7 +1462,7 @@ realm 编号可以稀疏配置；`runtime.realm_capacity` 约束 SNI 登记条�
 | 容量 | 作用域 | 占用时机 |
 | --- | --- | --- |
 | `max_inbound_exchanges_per_connection`，64 | 每条客户端连接 | 接纳 OPEN 后记录输入方向的状态 |
-| `ClientBuffers.max_partial_frames`，128 | 每条客户端连接 | 跨回调保存残帧，含未完整的 OPEN |
+| `ClientBuffers.max_partial_frames`，128 | 每条客户端连接 | 跨回调保存残帧，含未完整的 OPEN 和首字节之前的 STOP |
 | `PushBuffers.max_partial_frames`，256 | 每个 Worker 的所有后端 | 只保存主动推送的残帧，满时仍可处理完整帧和接续已有残帧 |
 
 后端推送残帧表按传输实例与流号索引，没有独立的 realm 配额。它和流式推送会话表分别计数。
@@ -1590,7 +1599,7 @@ Direct 需要至少一个副本就绪。NATS 需要连接就绪且该路由的�
   picotls 回调，约 100–200 行，目前没有需求。
 - ~~**扩缩容期间的双查**~~ **已实现**（§8.5）。三道防线：HRW 限制漂移范围、成员变更后
   30 秒内**双查**（`placement.View.candidates` / `RouteSet.targets`，新旧两个 home 各发
-  一份）、窗口关闭后**把漂移的连接赶回新 home**（`worker.rehomeDrifted`，每轮限额
+  一份）、窗口关闭后**把漂移的连接赶回新 home**（`Maintenance.rehomeDrifted`，每轮限额
   `rehome_per_tick = 16`，以免扩容变成重连风暴）。三道各解决不同的一半：双查解决视图不
   一致，重归位解决"连接长寿而 home 会漂走"——只有双查的话窗口一过那条连接就永久收不到
   推送。

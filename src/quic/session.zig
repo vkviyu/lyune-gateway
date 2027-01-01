@@ -13,7 +13,7 @@ pub fn init(cnx: quic_c.QuicCnx) TransportSession {
 }
 
 const vtable: TransportSession.VTable = .{
-    .claim_inbound_exchange = claimInboundExchange,
+    .input_ended = inputEnded,
     .write = write,
     .congested = congested,
     .update_credit = updateCredit,
@@ -33,12 +33,14 @@ fn congested(ptr: *anyopaque, id: u64, paused: bool) bool {
 }
 
 fn updateCredit(ptr: *anyopaque, id: u64, paused: bool) bool {
-    return QUICConnection.fromRaw(raw(ptr)).updateCredit(id, paused);
+    // ServerDriver flushes application writes at the end of the Worker turn.
+    return QUICConnection.fromRaw(raw(ptr)).updateCredit(id, paused) == .paused;
 }
 
-fn claimInboundExchange(_: *anyopaque, _: u64) bool {
-    // QUIC 自己维护 stream 状态并禁止 stream id 复用。
-    return true;
+extern fn lyune_stream_input_ended(cnx: quic_c.QuicCnx, id: u64) c_int;
+
+fn inputEnded(ptr: *anyopaque, id: u64) bool {
+    return lyune_stream_input_ended(raw(ptr), id) != 0;
 }
 
 fn write(ptr: *anyopaque, stream_id: u64, data: []const u8, is_fin: bool) TransportSession.Error!void {

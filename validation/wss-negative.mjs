@@ -6,13 +6,9 @@
 
 import crypto from 'node:crypto'
 import tls from 'node:tls'
-import {
-  WssValidationClient,
-  encodeEnvelope,
-  maskedFrame,
-  openBytesFrame,
-  openFrame,
-} from './wss-smoke.mjs'
+import { WssValidationClient } from './support/wss-client.mjs'
+import { encodeEnvelope, maskedFrame, openBytesFrame, openFrame } from './support/wss-codec.mjs'
+import { authenticate } from './support/im-fixture.mjs'
 
 const password = 'Wss-negative-valid-password-2026'
 const username = `wss_negative_${crypto.randomBytes(5).toString('hex')}`
@@ -92,15 +88,30 @@ const healthy = new WssValidationClient()
 
 try {
   await reuse.connect()
-  const session = await reuse.authenticate(username, password, 'register')
+  const session = await authenticate(reuse, username, password, 'register')
   await expectProtocolClose(
     reuse,
     () => reuse.sendStreamRecord(0n, openFrame(1, 1, 2, 0, { type: 'list_groups', token: session.token })),
     'reused client logical stream',
   )
 
+  // An early end consumes its ID even after it leaves the recent STOP history.
+  for (const end of ['truncated-fin', 'reset']) {
+    const early = new WssValidationClient()
+    try {
+      await early.connect()
+      for (const id of [0n, 4096n]) {
+        if (end === 'reset') early.sendControlRecord(2, id)
+        else early.sendStreamRecord(id, Buffer.from([0]))
+      }
+      await expectProtocolClose(early, () => early.sendStreamRecord(0n, openBytesFrame(0, 0, 2, 0, 'ping')), end)
+    } finally {
+      early.close()
+    }
+  }
+
   await futureServer.connect()
-  await futureServer.authenticate(username, password)
+  await authenticate(futureServer, username, password)
   await expectProtocolClose(
     futureServer,
     () => futureServer.sendStreamRecord(1n, Buffer.alloc(0), true),
@@ -181,13 +192,13 @@ try {
 
   // 所有畸形连接都只能伤到自己；最后一条全新的健康连接仍可真实认证。
   await healthy.connect()
-  await healthy.authenticate(username, password)
+  await authenticate(healthy, username, password)
 
   console.log(JSON.stringify({
     ok: true,
     username,
     rejected: [
-      'stream-reuse', 'future-server-stream', 'unmasked-frame', 'reserved-bits',
+      'stream-reuse', 'truncated-fin-reuse', 'reset-reuse', 'future-server-stream', 'unmasked-frame', 'reserved-bits',
       'non-canonical-length', 'fragmented-control', 'oversized-frame', 'bad-envelope-version',
       'origin', 'host-sni', 'path', 'subprotocol', 'websocket-version', 'oversized-http-head',
     ],

@@ -173,18 +173,21 @@ pub const ServerDriver = struct {
     /// 这正是 Worker 级放置提示的机制：客户端自选的 initial DCID 只影响"落在哪个
     /// Worker"，改不了"落在哪个节点"，也拿不到任何授权——提示不是凭据。
     fn routeInbound(self: *Self, data: []const u8, from: net.Address, ts: u64) bool {
-        const owner = packetOwner(data) orelse return false;
-
         const local = self.endpoint.owner;
+        const owner = packetOwner(data) orelse blk: {
+            // 没有内核分流时，Peer 长包头的 DCID 只提示本机 Worker，不能进入隧道。
+            if (self.listener != .peer or data.len < 6 + cluster_cid.length or
+                data[0] & 0x80 == 0 or data[5] != cluster_cid.length) return false;
+            const hint = cluster_cid.parse(data[6..][0..cluster_cid.length]) orelse return false;
+            if (hint.node_id != local.node_id or hint.worker_id >= self.packet_router.queues.len) return false;
+            break :blk hint;
+        };
         if (owner.node_id != local.node_id) {
             const sender = self.listener.sender() orelse return true;
             // 必须先登记授权再转发：owner 的响应回到本节点时要凭它放行。
             if (sender.return_path_enabled) {
                 const tracker = if (self.return_tracker) |*value| value else return true;
-                tracker.grantResponse(from, owner.node_id, owner.worker_id, ts) catch |err| {
-                    err_handler.reportError(.transport, "L4 return authorization allocation failed", err);
-                    return true;
-                };
+                tracker.grantResponse(from, owner.node_id, owner.worker_id, ts);
             }
             sender.sendRequest(owner.node_id, owner.worker_id, local.worker_id, data, from) catch |err| {
                 err_handler.reportError(.transport, "Cross-node packet forwarding failed", err);
@@ -227,10 +230,7 @@ pub const ServerDriver = struct {
                         metadata.source_node_id,
                         metadata.source_worker_id,
                         quic.c.currentTime(),
-                    ) catch |err| {
-                        err_handler.reportError(.transport, "L4 return path allocation failed", err);
-                        return;
-                    };
+                    );
                 }
                 self.processForwardedPacket(packet.payload, packet.addr_from, 0);
             },
@@ -362,6 +362,9 @@ test "l4_lb mode wires response grants and owner routes" {
     foreign[0] = 0x40;
     @memcpy(foreign[1..], &encoded);
 
+    const initial = [_]u8{ 0xc0, 0, 0, 0, 1, cluster_cid.length } ++ encoded;
+    try std.testing.expect(!driver.routeInbound(&initial, client, now));
+    try std.testing.expectEqual(0, recorder.calls);
     try std.testing.expect(driver.routeInbound(&foreign, client, now));
     try std.testing.expectEqual(@as(usize, 1), recorder.calls);
     try std.testing.expectEqual(handoff.TunnelKind.request, recorder.kind.?);
@@ -529,5 +532,18 @@ test "a local handoff identifies the listener even for identical packet and owne
         try t.expectEqualSlices(u8, &wire, packet.payload);
         try t.expect(packet.tunnel == null);
     }
+    // A Peer Initial or Handshake may select a local Worker, never a remote node.
+    var initial = [_]u8{ 0xc0, 0, 0, 0, 1, cluster_cid.length } ++ cluster_cid.encode(1, 1, @splat(7));
+    try t.expect(!public.routeInbound(&initial, from, 100));
+    try t.expect(peer.routeInbound(&initial, from, 100));
+    const packet = router.pop(1) orelse return error.MissingPacket;
+    try t.expectEqual(handoff.ListenerKind.peer, packet.listener);
+    try t.expectEqualSlices(u8, &initial, packet.payload);
+    try t.expect(packet.tunnel == null);
+    for (0..initial.len) |end| try t.expect(!peer.routeInbound(initial[0..end], from, 100));
+    initial[6 + cluster_cid.worker_offset] = 2;
+    try t.expect(!peer.routeInbound(&initial, from, 100));
+    @memcpy(initial[6..], &cluster_cid.encode(2, 1, @splat(7)));
+    try t.expect(!peer.routeInbound(&initial, from, 100));
     try t.expect(router.pop(1) == null);
 }

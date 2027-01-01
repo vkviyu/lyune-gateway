@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { WssConnection } from "./web-client/src/wss/connection.ts";
-import {
-  WssValidationClient,
-  GatewayError,
-  encodeEnvelope,
-  openBytesFrame,
-  dataFrame,
-} from "./wss-smoke.mjs";
+import { WssValidationClient, GatewayError } from "./support/wss-client.mjs";
+import { sendAndExpectPush } from "./support/im-fixture.mjs";
+import { decodeEnvelope, encodeEnvelope, openBytesFrame, dataFrame, readServerFrame } from "./support/wss-codec.mjs";
 
 function unmask(bytes) {
   let offset = 2;
@@ -413,4 +409,86 @@ test("browser: fragmented pushes are bounded and reset releases a slot", (t) => 
   h.receive(fragment(261n));
   assert.equal(h.client.pushes.size, 0);
   assert.equal(h.socket.readyState, 3);
+});
+
+test("probe: server frames split across reads retain the next frame", () => {
+  const next = Buffer.from([0x8a, 0]);
+  for (const size of [125, 126, 65535, 65536]) {
+    const header = Buffer.alloc(size < 126 ? 2 : size < 65536 ? 4 : 10);
+    header[0] = 0x82;
+    header[1] = size < 126 ? size : size < 65536 ? 126 : 127;
+    if (header.length === 4) header.writeUInt16BE(size, 2);
+    if (header.length === 10) header.writeBigUInt64BE(BigInt(size), 2);
+    const payload = Buffer.alloc(size, 42);
+    const wire = Buffer.concat([header, payload, next]);
+    for (let n = 0; n <= header.length; n++)
+      assert.equal(readServerFrame(wire.subarray(0, n)), null);
+    assert.equal(readServerFrame(wire.subarray(0, header.length + size - 1)), null);
+    const frame = readServerFrame(wire);
+    assert.equal(frame.opcode, 2);
+    assert.deepEqual(frame.payload, payload);
+    assert.deepEqual(frame.rest, next);
+  }
+});
+
+test("probe: invalid records and incomplete rejections remain protocol errors", async (t) => {
+  const empty = Buffer.alloc(0);
+  for (const wire of [
+    encodeEnvelope(1n << 62n, empty),
+    encodeEnvelope(2n, empty),
+    encodeEnvelope(0n, empty, false, 1, 1),
+    encodeEnvelope(0n, Buffer.from([1]), false, 2),
+    encodeEnvelope(0n, empty, true, 3),
+    encodeEnvelope(1n, empty, false, 4),
+    encodeEnvelope(0n, empty, false, 5),
+    encodeEnvelope(0n, empty).subarray(0, 19),
+    Buffer.concat([encodeEnvelope(0n, empty), Buffer.from([1])]),
+  ]) assert.throws(() => decodeEnvelope(wire), /WSS/);
+
+  const h = harness(t, "smoke");
+  const active = h.begin(true);
+  const rejected = assert.rejects(active.result, /missing EOF/);
+  const invalid = openBytesFrame(0, 0, 0xf0, 0, "not admitted", false);
+  h.receive(encodeEnvelope(active.streamID, invalid));
+  await rejected;
+  assert.equal(h.client.pending.size, 0);
+});
+
+test("probe: final upload cannot be sent twice and exhausted IDs never register", async (t) => {
+  const h = harness(t, "smoke");
+  h.client.nextStreamID = (1n << 62n) - 4n;
+  const active = h.begin(true);
+  assert.equal(active.send(dataFrame("last", true), true), true);
+  assert.equal(active.send(dataFrame("extra", true), true), false);
+  h.receive(encodeEnvelope(active.streamID, Buffer.alloc(0)));
+  await active.result;
+  assert.throws(() => h.begin(), /exhausted/);
+  assert.equal(h.client.pending.size, 0);
+  assert.equal(h.client.uploads.size, 0);
+});
+
+test("probe: subscribe before sending and match every push to the reply", async () => {
+  const listeners = [];
+  const receiver = (id) => ({
+    waitForPush(matches) {
+      const message = { id, text: "hello" };
+      assert.ok(!matches({ payload: { type: "typing", message } }));
+      assert.ok(!matches({ payload: { type: "message", message: { id, text: "older" } } }));
+      const event = { payload: { type: "message", message } };
+      assert.ok(matches(event));
+      return new Promise((resolve) => listeners.push(() => resolve(event)));
+    },
+  });
+  const sender = {
+    command(request) {
+      assert.deepEqual(request, { type: "send_message", group_id: 7, text: "hello" });
+      assert.equal(listeners.length, 2);
+      for (const deliver of listeners.splice(0)) deliver();
+      return { message: { id: 42 } };
+    },
+  };
+  const send = (...ids) => sendAndExpectPush(sender, 7, "hello", ...ids.map(receiver));
+  assert.equal(await send(42, 42), 42);
+  await assert.rejects(send(42, 43), /disagree/);
+  await assert.rejects(send(), /at least one/);
 });

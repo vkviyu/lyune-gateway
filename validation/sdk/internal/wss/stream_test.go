@@ -51,6 +51,9 @@ func TestFirstWriteOrderAndReservationCancellation(t *testing.T) {
 	if err := c.dispatch(protocol.WSSRecord{Type: protocol.WSSStream, StreamID: 4}); !errors.Is(err, protocol.ErrInvalidWSSRecord) {
 		t.Fatal(err)
 	}
+	// Only the read direction of d is canceled. Its STOP must wait for
+	// the first write, while b (both halves canceled) stays off the wire.
+	d.CancelRead(17)
 	done := make(chan error, 1)
 	go func() { _, err := d.Write([]byte("third")); done <- err }()
 	b.CancelRead(1)
@@ -78,6 +81,9 @@ func TestFirstWriteOrderAndReservationCancellation(t *testing.T) {
 				t.Fatalf("advanced to %d after only %d bytes", next, i+1)
 			}
 		}
+	}
+	if got := pop(t, c); got.StreamID != 8 || got.Type != protocol.WSSStop || got.Code != 17 {
+		t.Fatalf("missing deferred STOP before first write: %+v", got)
 	}
 	if got := pop(t, c); got.StreamID != 8 || string(got.Payload) != "third" {
 		t.Fatal(got)

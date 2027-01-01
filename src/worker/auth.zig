@@ -22,18 +22,18 @@
 
 const std = @import("std");
 
-const foundation = @import("../foundation/mod.zig");
-const err_handler = foundation.err;
+const completion = @import("exchange/completion.zig");
+const Target = @import("exchange/submit.zig");
 const protocol = @import("../protocol/mod.zig");
-const backend = @import("../backend/mod.zig");
 const connection = @import("connection.zig");
 const ConnectionContext = connection.ConnectionContext;
+const redirect = @import("redirect.zig");
 const lifecycle = @import("lifecycle.zig");
 const inflight = @import("inflight.zig");
 const DataPlane = @import("data_plane.zig").DataPlane;
 
 /// 只有完整、成功的认证响应才携带可用的准入信息。
-pub const Verdict = union(enum) {
+const Verdict = union(enum) {
     success: protocol.body.AuthGrant,
     failure,
     invalid,
@@ -72,9 +72,7 @@ pub fn delegateAuth(self: *DataPlane, ctx: *ConnectionContext, client_stream_id:
         self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication not configured");
         return;
     };
-    const scope = backend.ScopedRoute.scoped(ctx.realm, route);
-    const transport = self.backends.getOrInstall(scope) catch |err| {
-        std.log.warn("[AUTH] authentication route unavailable: realm={} error={}", .{ ctx.realm, err });
+    const target = Target.resolve(&self.backends, ctx.realm, route) catch {
         self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication service unavailable");
         return;
     };
@@ -94,38 +92,20 @@ pub fn delegateAuth(self: *DataPlane, ctx: *ConnectionContext, client_stream_id:
         self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication payload too large");
         return;
     };
-    const now = self.nowUs();
-    // 区分整个认证表已满和单个 realm 超额，便于排查登录失败的影响范围。
-    const admission = self.inflight.reserve(.auth, ctx.realm) catch {
-        self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication service busy");
+    const key = target.open(&self.inflight, self.nowUs(), forwarded, .{ .auth = .{
+        .ctx = ctx,
+        .stream_id = client_stream_id,
+    } }) catch |err| {
+        const message = switch (err) {
+            error.TableFull, error.Busy => "authentication service busy",
+            error.RealmOverShare => "realm authentication quota exceeded",
+            error.Unavailable => "authentication service unavailable",
+        };
+        std.log.warn("[AUTH] rejected realm={} stream={}: {}", .{ ctx.realm, client_stream_id, err });
+        self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, message);
         return;
     };
-    switch (admission) {
-        .ok => {},
-        .table_full => {
-            std.log.warn("[AUTH] pending auth table full, rejecting stream={}", .{client_stream_id});
-            self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication service busy");
-            return;
-        },
-        .realm_over_share => {
-            std.log.warn("[AUTH] realm over pending-auth share: realm={} stream={}", .{ ctx.realm, client_stream_id });
-            self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "realm authentication quota exceeded");
-            return;
-        },
-    }
-    const backend_stream_id = transport.send(forwarded) catch |err| {
-        err_handler.reportError(.session, "Failed to forward auth request", err);
-        self.replyControl(ctx.session_handle, client_stream_id, .auth_failure, "authentication service unavailable");
-        return;
-    };
-    const key: inflight.StreamKey = .{ .transport = transport.id(), .stream = backend_stream_id };
-    self.inflight.commitAuth(key, .{
-        .client = .{ .session = ctx.session_handle, .stream_id = client_stream_id },
-        .realm = ctx.realm,
-        .buffer = .empty,
-        .created_at = now,
-    });
-    std.log.info("[AUTH] delegated: client_stream={} -> backend_stream={} realm={} group=0x{x} route=0x{x}", .{ client_stream_id, backend_stream_id, ctx.realm, route.group, route.route_key });
+    std.log.info("[AUTH] delegated: client_stream={} -> backend_stream={} realm={} group=0x{x} route=0x{x}", .{ client_stream_id, key.stream, ctx.realm, route.group, route.route_key });
 }
 
 /// 累积认证服务的响应分片，收到 fin 后解码并更新连接认证状态。
@@ -136,27 +116,13 @@ pub fn collectAuthResponse(self: *DataPlane, key: inflight.StreamKey, pending: *
     appendResponse(self.allocator, &pending.buffer, data) catch |err| {
         const message = if (err == error.OutOfMemory) "authentication service busy" else "invalid auth service response";
         const entry = self.inflight.takeAuth(key).?;
-        return reject(self, .{ .key = key, .pending = entry }, message);
+        return completion.rejectAuth(self, .{ .key = key, .pending = entry }, message);
     };
     if (!is_fin) return;
 
     var entry = self.inflight.takeAuth(key).?;
     defer entry.buffer.deinit(self.allocator);
     completeAuth(self, &entry);
-}
-
-/// Discard the backend stream and release a detached authentication attempt.
-/// STOP suppresses the reply but never delays quota or buffer reclamation.
-pub fn reject(plane: *DataPlane, item: inflight.DetachedAuth, reason: ?[]const u8) void {
-    var pending = item.pending;
-    defer pending.buffer.deinit(plane.allocator);
-    defer plane.cancelBackendStream(item.key);
-    const message = reason orelse return; // Session is already closing.
-    if (!pending.response_suppressed) {
-        plane.replyControl(pending.client.session, pending.client.stream_id, .auth_failure, message);
-    }
-    const ctx = plane.conn_manager.getByHandle(pending.client.session) orelse return;
-    ctx.retireInput(pending.client.stream_id);
 }
 
 /// Authentication has exactly one response frame. Bound both the bytes and
@@ -197,26 +163,12 @@ fn completeAuth(self: *DataPlane, auth: *const inflight.PendingAuth) void {
     switch (classify(response)) {
         .success => |grant| {
             // 确定归属后才绑定身份。重定向时先写认证结果，再通知客户端重连。
-            if (redirectToHome(self, ctx, grant.dest_id, if (auth.response_suppressed) null else .{
+            if (redirect.toHome(self, ctx, grant.dest_id, if (auth.response_suppressed) null else .{
                 .stream_id = auth.client.stream_id,
                 .bytes = response,
             })) return;
 
-            // 维护扫描可能还未收回过期准入。即使重新绑定同一身份，也不能沿用过期的成员关系。
-            const now = self.nowUs();
-            if (ctx.authenticated and !ctx.isAdmitted(now)) {
-                lifecycle.revokeAdmission(self, ctx, .admission_expired);
-            } else if (ctx.authenticated and ctx.dest_id != grant.dest_id) {
-                lifecycle.revokeAdmission(self, ctx, .identity_replaced);
-            }
-            const announce_online = !ctx.authenticated;
-            ctx.authenticated = true;
-            ctx.auth_expires_at = expiryFrom(now, grant.ttl_seconds);
-            // 绑定寻址标识：这一步之后 .peer 投递才能找到这条连接。
-            // dest_id 只来自认证服务，客户端声明的任何字段都不参与；它只在本连接的
-            // realm 内唯一，realm 由 ConnectionManager 从连接上下文自己取。
-            self.conn_manager.bindDest(auth.client.session, grant.dest_id);
-            if (announce_online) lifecycle.publishOnline(self, ctx);
+            lifecycle.admit(self, ctx, grant);
             std.log.info("[AUTH] success: stream={} realm={} dest_id={} ttl={}s", .{
                 auth.client.stream_id,
                 ctx.realm,
@@ -238,75 +190,6 @@ fn completeAuth(self: *DataPlane, auth: *const inflight.PendingAuth) void {
     ctx.finishResponse(auth.client.stream_id, response);
 }
 
-const AuthResponse = struct { stream_id: u64, bytes: []const u8 };
-
-/// 认证成功和漂移巡检共用此入口。先确认目标地址可拨，再写认证结果和重定向帧。
-/// 目标地址暂不可用时留在本节点，避免客户端因失效地址反复重连。
-pub fn redirectToHome(
-    self: *DataPlane,
-    ctx: *ConnectionContext,
-    dest_id: u64,
-    pre: ?AuthResponse,
-) bool {
-    if (dest_id == 0) return false;
-    const home = self.placement.view.redirectTarget(ctx.realm, dest_id) orelse return false;
-    return sendRedirect(self, ctx, dest_id, home, pre, .rehome);
-}
-
-/// Only hint during drain. The client decides when to switch connections and
-/// keeps the original connection for in-progress exchanges until the deadline.
-pub fn hintDrain(self: *DataPlane, ctx: *ConnectionContext, candidates: []const u16) bool {
-    if (ctx.dest_id == 0) return false;
-    const placement = foundation.placement;
-    const hashed = placement.key(ctx.realm, ctx.dest_id);
-    const target = placement.homeNode(hashed, candidates) orelse return false;
-    if (target == self.placement.view.self.node_id) return false;
-    return sendRedirect(self, ctx, ctx.dest_id, .{
-        .node_id = target,
-        .worker_id = placement.homeWorker(hashed, self.placement.view.worker_count),
-    }, null, .drain);
-}
-
-fn sendRedirect(self: *DataPlane, ctx: *ConnectionContext, dest_id: u64, home: foundation.placement.Location, pre: ?AuthResponse, mode: enum { rehome, drain }) bool {
-    const view = self.coordinator.membershipView() orelse return false;
-    const member = view.lookup(home.node_id) orelse return false;
-    if (!member.isForwardable() or (mode == .drain and member.status != .alive)) return false;
-    var body_buf: [128]u8 = undefined;
-    const body = self.redirect_ports.encode(ctx.transport.kind(), home, member.address, &body_buf) orelse {
-        std.log.warn("[PLACE] cannot redirect dest_id={} to node {}: no dialable address", .{ dest_id, home.node_id });
-        return false;
-    };
-    var frame_buf: [256]u8 = undefined;
-    var encoder = protocol.codec.FrameEncoder.init(&frame_buf);
-    const redirect = encoder.encodeControlFrame(.redirect, body) catch |err| {
-        err_handler.reportError(.session, "Failed to encode redirect frame", err);
-        return false;
-    };
-    if (pre) |first| ctx.finishResponse(first.stream_id, first.bytes);
-    _ = ctx.transport.open(redirect, true) catch |err| {
-        err_handler.reportError(.session, "Failed to send redirect", err);
-        if (mode == .drain) return false;
-    };
-    std.log.info("[PLACE] redirecting dest_id={} realm={} to node {} worker {} via {s}", .{
-        dest_id, ctx.realm, home.node_id, home.worker_id, @tagName(ctx.transport.kind()),
-    });
-
-    // 带错误码关闭：重定向帧可能在关闭竞态里送不到，而错误码一定随 CONNECTION_CLOSE
-    // 到达。客户端靠它区分"换地址重连，凭据还有效"和"该重新认证"。
-    if (mode == .rehome) ctx.transport.close(@intFromEnum(protocol.frame.AppError.redirected));
-    return true;
-}
-
-/// TTL 秒数换算成绝对失效时刻；0 表示不过期。
-///
-/// 饱和加法而不是普通加法：ttl 来自后端，u32 上限对应约 136 年，正常配置下不会
-/// 溢出，但一个畸形的大值不该把失效时刻绕回到过去（那会让连接立刻不可用，
-/// 而原因极难定位）。
-fn expiryFrom(now: u64, ttl_seconds: u32) u64 {
-    if (ttl_seconds == 0) return 0;
-    return now +| (@as(u64, ttl_seconds) * std.time.us_per_s);
-}
-
 /// 校验认证服务返回的必须是一个完整的 auth_success / auth_failure 控制帧，
 /// 并在成功时解出网关自有的准入前缀（设计文档 §10.3）。
 ///
@@ -315,7 +198,7 @@ fn expiryFrom(now: u64, ttl_seconds: u32) u64 {
 ///
 /// `auth_success` 的 body 短于前缀长度一律判 invalid。宁可拒绝也不能把一个截断的
 /// 响应当成"认证通过且不可寻址且永不过期"——那会让一次网络截断变成静默降级。
-pub fn classify(data: []const u8) Verdict {
+fn classify(data: []const u8) Verdict {
     const parsed = protocol.codec.parseExactFrame(data) catch return .invalid;
     const ctrl = responseType(parsed.header) orelse return .invalid;
     return switch (ctrl) {
@@ -429,14 +312,6 @@ test "classify rejects a frame with trailing bytes" {
     // 长度不匹配必须判为 invalid：否则尾随字节里可以藏第二帧，
     // 而连接却按第一帧的结果被标记为已认证。
     try std.testing.expect(classify(padded[0 .. ok_frame.len + 1]) == .invalid);
-}
-
-test "admission expiry uses a single clock sample and saturates" {
-    const now: u64 = 42;
-    try std.testing.expectEqual(@as(u64, 0), expiryFrom(now, 0));
-    try std.testing.expectEqual(now + 60 * std.time.us_per_s, expiryFrom(now, 60));
-    try std.testing.expect(expiryFrom(now, std.math.maxInt(u32)) > now);
-    try std.testing.expectEqual(std.math.maxInt(u64), expiryFrom(std.math.maxInt(u64) - 1, 1));
 }
 
 test "auth responses must be final one-way control frames" {

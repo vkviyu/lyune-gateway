@@ -8,7 +8,7 @@
 //!
 //! 线格式里**没有**会话字段。每一跳都用它所在的那条流来标识会话：
 //!
-//! - 后端 → 网关：后端那条 QUIC 流（`inflight.StreamKey`），即 `Session.origin`
+//! - 后端 → 网关：传输实例与后端流句柄（`inflight.StreamKey`）
 //! - 网关 → 同机另一个 Worker：交接信封的 `AppMessage.session`，即 `Session.id`
 //! - 网关 → 另一个节点：对等链路上一条专属流，即 `Session.nodes[i]`
 //! - 网关 → 客户端：该连接上一条专属推送流，即 `Session.locals[i].stream_id`
@@ -83,21 +83,23 @@ pub const LocalTarget = struct {
 
 pub const WorkerSet = std.StaticBitSet(256);
 
+/// Only a handoff has no upstream transport to release on timeout.
+pub const Origin = union(enum) {
+    backend: inflight.StreamKey,
+    peer: inflight.InboundStream,
+    handoff,
+};
+
 /// 一个流式推送会话在**本 Worker** 上的全部状态。
 pub const Session = struct {
-    /// 槽位是否在用。
-    active: bool = false,
-    /// 会话号；跨 Worker 交接时放进信封（`AppMessage.session`）。
+    /// 会话号，0 表示空槽。跨 Worker 交接沿用信封中的 `AppMessage.session`。
     ///
     /// 高 8 位是创建它的 worker_id，所以它在**本节点内**唯一——信封因此不需要
     /// 再带一个"来自哪个 Worker"。
     id: u64 = 0,
     /// 会话所属隔离域。投递时不从帧里读（§12.3）。
     realm: RealmId = 0,
-    /// 本 Worker 是发起方时，喂进这个会话的那条后端推送流。
-    ///
-    /// 由对等链路或同机交接创建的会话没有它——那两种情形的入站流不是后端流。
-    origin: ?inflight.StreamKey = null,
+    origin: Origin = .handoff,
     locals: [max_local_targets]LocalTarget = undefined,
     local_len: u8 = 0,
     nodes: [max_remote_nodes]peer_link.Stream = undefined,
@@ -110,8 +112,12 @@ pub const Session = struct {
     pending_aborts: WorkerSet = .initEmpty(),
     last_active: u64 = 0,
 
+    pub fn active(self: *const Session) bool {
+        return self.id != 0;
+    }
+
     pub fn expired(self: *const Session, now: u64) bool {
-        return self.active and now -| self.last_active >= idle_timeout_us;
+        return self.active() and now -| self.last_active >= idle_timeout_us;
     }
 
     pub fn localTargets(self: *const Session) []const LocalTarget {
@@ -122,20 +128,23 @@ pub const Session = struct {
         return self.nodes[0..self.node_len];
     }
 
-    /// 附上一个本地目标；超过 `max_local_targets` 返回 false。
-    pub fn addLocal(self: *Session, target: LocalTarget) bool {
-        if (self.local_len >= max_local_targets) return false;
-        self.locals[self.local_len] = target;
-        self.local_len += 1;
-        return true;
+    pub fn hasLocalCapacity(self: *const Session) bool {
+        return self.local_len < self.locals.len;
     }
 
-    /// 附上一个对等节点上的会话流；超过 `max_remote_nodes` 返回 false。
-    pub fn addNode(self: *Session, stream: peer_link.Stream) bool {
-        if (self.node_len >= max_remote_nodes) return false;
+    pub fn hasNodeCapacity(self: *const Session) bool {
+        return self.node_len < self.nodes.len;
+    }
+
+    /// 发送方在开流前检查容量。成功开流后只能写入已确认可用的槽位。
+    pub fn addLocalAssumeCapacity(self: *Session, target: LocalTarget) void {
+        self.locals[self.local_len] = target;
+        self.local_len += 1;
+    }
+
+    pub fn addNodeAssumeCapacity(self: *Session, stream: peer_link.Stream) void {
         self.nodes[self.node_len] = stream;
         self.node_len += 1;
-        return true;
     }
 };
 
@@ -175,12 +184,12 @@ pub const Table = struct {
         return (@as(u64, self.worker_id) << 56) | self.counter;
     }
 
-    /// 占一个槽位；表满时返回 null。
-    pub fn open(self: *Table, id: u64, realm: RealmId, origin: ?inflight.StreamKey, now: u64) ?*Session {
+    /// 0 是非流式交接的标记，不能占用流式槽位。
+    pub fn open(self: *Table, id: u64, realm: RealmId, origin: Origin, now: u64) ?*Session {
+        if (id == 0) return null;
         for (self.sessions) |*session| {
-            if (session.active) continue;
+            if (session.active()) continue;
             session.* = .{
-                .active = true,
                 .id = id,
                 .realm = realm,
                 .origin = origin,
@@ -196,40 +205,25 @@ pub const Table = struct {
     pub fn findById(self: *Table, id: u64) ?*Session {
         if (id == 0 or self.live == 0) return null;
         for (self.sessions) |*session| {
-            if (session.active and session.id == id) return session;
+            if (session.id == id) return session;
         }
         return null;
     }
 
     /// 按喂进它的那条后端流定位；给下行 DATA 帧用。
-    pub fn findByOrigin(self: *Table, key: inflight.StreamKey) ?*Session {
+    pub fn findByBackend(self: *Table, key: inflight.StreamKey) ?*Session {
         if (self.live == 0) return null;
         for (self.sessions) |*session| {
-            if (!session.active) continue;
-            const origin = session.origin orelse continue;
+            if (!session.active()) continue;
+            if (session.origin != .backend) continue;
+            const origin = session.origin.backend;
             if (origin.transport == key.transport and origin.stream == key.stream) return session;
         }
         return null;
     }
 
-    /// STOP 只取消一条本地推送流。流号在不同连接（含复用后的槽位）上可以相同。
-    pub fn removeLocal(self: *Table, token: ConnToken, stream_id: u64) bool {
-        if (self.live == 0) return false;
-        for (self.sessions) |*session| {
-            if (!session.active) continue;
-            for (session.localTargets(), 0..) |target, i| {
-                if (target.stream_id != stream_id or target.token.encode() != token.encode()) continue;
-                session.local_len -= 1;
-                std.mem.copyForwards(LocalTarget, session.locals[i..session.local_len], session.locals[i + 1 .. session.local_len + 1]);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// 释放槽位。调用方负责先收尾各条流（见 egress 的 `writeSessionFrame`/`abortSession`）。
     pub fn close(self: *Table, session: *Session) void {
-        if (!session.active) return;
+        if (!session.active()) return;
         session.* = .{};
         self.live -= 1;
     }
@@ -274,18 +268,18 @@ test "a full table refuses instead of evicting a live session" {
 
     var first: ?*Session = null;
     for (0..max_sessions) |_| {
-        const session = table.open(table.nextId(), 7, null, 100).?;
+        const session = table.open(table.nextId(), 7, .handoff, 100).?;
         if (first == null) first = session;
     }
 
     // 满了之后拒绝。挤掉一个在用的会话会让那个客户端收到一段残缺的字节流，
     // 而它没有任何方式发现自己被截断了。
-    try std.testing.expect(table.open(table.nextId(), 7, null, 100) == null);
+    try std.testing.expect(table.open(table.nextId(), 7, .handoff, 100) == null);
     try std.testing.expectEqual(@as(u64, 1), table.refused);
-    try std.testing.expect(first.?.active);
+    try std.testing.expect(first.?.active());
 
     table.close(first.?);
-    try std.testing.expect(table.open(table.nextId(), 7, null, 100) != null);
+    try std.testing.expect(table.open(table.nextId(), 7, .handoff, 100) != null);
 }
 
 test "sessions are found by origin stream and by id" {
@@ -295,15 +289,23 @@ test "sessions are found by origin stream and by id" {
 
     const key: inflight.StreamKey = .{ .transport = 0xAB, .stream = 12 };
     const id = table.nextId();
-    _ = table.open(id, 5, key, 100).?;
+    _ = table.open(id, 5, .{ .backend = key }, 100).?;
 
     try std.testing.expectEqual(id, table.findById(id).?.id);
-    try std.testing.expectEqual(id, table.findByOrigin(key).?.id);
+    try std.testing.expectEqual(id, table.findByBackend(key).?.id);
 
     // 同一个句柄、不同的 transport 实例必须查不到：句柄只在单个实例内唯一，
     // 只用句柄做键会让两个后端的推送被拼进同一个会话。
-    try std.testing.expect(table.findByOrigin(.{ .transport = 0xCD, .stream = 12 }) == null);
+    try std.testing.expect(table.findByBackend(.{ .transport = 0xCD, .stream = 12 }) == null);
     try std.testing.expect(table.findById(0) == null);
+    try std.testing.expect(table.open(0, 5, .handoff, 101) == null);
+    try std.testing.expectEqual(1, table.liveCount());
+    const session = table.findById(id).?;
+    table.close(session);
+    table.close(session);
+    try std.testing.expectEqual(0, table.liveCount());
+    try std.testing.expect(!session.active());
+    try std.testing.expect(table.findById(id) == null);
 }
 
 test "an idle session becomes collectable" {
@@ -311,7 +313,7 @@ test "an idle session becomes collectable" {
     var table = try Table.init(allocator, 1);
     defer table.deinit();
 
-    const session = table.open(table.nextId(), 5, null, 1_000).?;
+    const session = table.open(table.nextId(), 5, .handoff, 1_000).?;
     try std.testing.expect(!session.expired(1_000 + idle_timeout_us - 1));
     try std.testing.expect(session.expired(1_000 + idle_timeout_us));
 
@@ -321,17 +323,17 @@ test "an idle session becomes collectable" {
 }
 
 test "local targets and node streams are bounded" {
-    var session: Session = .{ .active = true };
+    var session: Session = .{ .id = 1 };
 
     for (0..max_local_targets) |i| {
-        try std.testing.expect(session.addLocal(.{ .token = .{ .slot = @intCast(i) }, .stream_id = i }));
+        session.addLocalAssumeCapacity(.{ .token = .{ .slot = @intCast(i) }, .stream_id = i });
     }
-    try std.testing.expect(!session.addLocal(.{ .token = .{}, .stream_id = 999 }));
+    try std.testing.expect(!session.hasLocalCapacity());
     try std.testing.expectEqual(max_local_targets, session.localTargets().len);
 
     for (0..max_remote_nodes) |i| {
-        try std.testing.expect(session.addNode(.{ .node_id = @intCast(i + 1), .epoch = 0, .stream_id = 0 }));
+        session.addNodeAssumeCapacity(.{ .node_id = @intCast(i + 1), .epoch = 0, .stream_id = 0 });
     }
-    try std.testing.expect(!session.addNode(.{ .node_id = 99, .epoch = 0, .stream_id = 0 }));
+    try std.testing.expect(!session.hasNodeCapacity());
     try std.testing.expectEqual(max_remote_nodes, session.remoteNodes().len);
 }

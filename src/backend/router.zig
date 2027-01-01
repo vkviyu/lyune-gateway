@@ -108,15 +108,10 @@ pub const Router = struct {
         }
     }
 
-    /// DATA and FIN must use the original transport. Never create a new link
-    /// for a continuation, even if a new route now resolves to the same scope.
-    pub fn boundTransport(self: *const Router, scope: registry.ScopedRoute, id: usize) ?transport.BackendTransport {
-        const current = self.registry.find(scope) orelse return null;
-        return if (current.id() == id) current else null;
-    }
-
-    pub fn cancel(self: *Router, id: usize, stream: transport.StreamHandle) void {
-        if (self.registry.findById(id)) |found| found.invalidateStream(stream);
+    /// An installed transport never moves or changes identity. DATA, FIN,
+    /// cancellation and credit must all use the ID fixed by the original OPEN.
+    pub fn findById(self: *const Router, id: usize) ?transport.BackendTransport {
+        return self.registry.findById(id);
     }
 
     pub fn poolStats(self: *const Router) BackendPool.Stats {
@@ -135,24 +130,19 @@ pub const Router = struct {
     }
 
     pub const RouteStats = struct {
-        names: usize = 0,
         published: usize = 0,
         installed: usize = 0,
         ready: usize = 0,
         install_failures: u64 = 0,
     };
 
-    /// A low-frequency Worker snapshot. Read both directory lengths together.
+    /// A low-frequency snapshot of the published and installed routes.
     pub fn routeStats(self: *const Router) RouteStats {
         var stats = RouteStats{
             .installed = self.registry.bindings.count(),
             .install_failures = self.install_failures,
         };
-        if (self.routes) |routes| {
-            const published = routes.catalog.published();
-            stats.names = published.names;
-            stats.published = published.routes;
-        }
+        if (self.routes) |routes| stats.published = routes.catalog.published().routes;
         var it = self.entries();
         while (it.next()) |entry| {
             if (entry.transport.isReady()) stats.ready += 1;
@@ -168,9 +158,13 @@ pub const Router = struct {
         const due = if (self.last_maintenance_us) |last| now -| last >= maintenance_interval_us else true;
         if (due) {
             self.last_maintenance_us = now;
-            // A maintenance sweep leaves the initial readiness notification intact.
-            self.resolveRegistered(null);
-            if (self.routes) |routes| routes.nats.maintain();
+            if (self.routes) |routes| {
+                routes.direct.maintain(now);
+                routes.nats.maintain();
+            } else {
+                // Standalone registries have no factory to drive their transports.
+                self.resolveRegistered(null);
+            }
         }
         self.installPublished(due);
     }
@@ -206,7 +200,7 @@ test "a rejected registration returns its slot and preserves the live instance" 
     const StaticResolver = @import("testing.zig").StaticResolver;
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
-    var pool = try BackendPool.init(t.allocator, &loop, .{ .recv_slots = 8, .max_slots_per_conn = 8 });
+    var pool = try @import("testing.zig").testPool(&loop);
     defer pool.deinit();
     var resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
     var direct = try DirectFactory.init(t.allocator, resolver.asResolver(), &pool, 2);
@@ -225,8 +219,10 @@ test "a rejected registration returns its slot and preserves the live instance" 
     entry.route.realm += 1;
     const second = try routes.install(&router.registry, entry);
     try t.expect(first.id() != second.id());
-    try t.expect(router.boundTransport(entry.route, first.id()) == null);
-    try t.expectEqual(second.id(), router.boundTransport(entry.route, second.id()).?.id());
+    try t.expectEqual(second.id(), router.registry.find(entry.route).?.id());
+    try t.expectEqual(first.id(), router.findById(first.id()).?.id());
+    try t.expectEqual(second.id(), router.findById(second.id()).?.id());
+    try t.expect(router.findById(0) == null);
 
     var slots = [_]catalog.RouteEntry{.{ .route = .init(3, 2, 3) }};
     var publication: foundation.realm.RoutingPublication = .{};
@@ -260,7 +256,7 @@ test "reload preconnects a bounded batch, skips on-demand bindings and retries f
     var slots: [install_budget + 2]catalog.RouteEntry = undefined;
     for (&slots, 0..) |*entry, i| entry.* = .{
         .route = .init(9, 2, @intCast(i)),
-        .config = .{ .quic = .{ .endpoints = &endpoints, .client = .{ .verify_cert = false } } },
+        .config = .{ .quic = .{ .unique_endpoints = &endpoints, .client = .{ .verify_cert = false } } },
     };
     var publication: foundation.realm.RoutingPublication = .{};
     const directory = catalog.RouteCatalog{ .slots = &slots, .publication = &publication };
@@ -298,8 +294,8 @@ test "reload preconnects a bounded batch, skips on-demand bindings and retries f
         if (router.routeStats().ready == slots.len) break;
         try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
     } else return error.ConnectionTimeout;
+    try t.expectEqual(1, router.routes.?.catalog.published().names);
     try t.expectEqual(Router.RouteStats{
-        .names = 1,
         .published = slots.len,
         .installed = slots.len,
         .ready = slots.len,

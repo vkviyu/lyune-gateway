@@ -12,11 +12,11 @@ const TransportSession = client_session.TransportSession;
 const connection = @import("connection.zig");
 const ConnectionManager = connection.ConnectionManager;
 const inflight = @import("inflight.zig");
+const Datagrams = @import("datagrams.zig");
 const Egress = @import("push_state.zig").Egress;
 const RedirectPorts = @import("placement.zig").RedirectPorts;
 const Snapshot = @import("placement.zig").Snapshot;
-const peer_link = @import("peer_link.zig");
-const PeerLinks = peer_link.PeerLinks;
+const PeerLinks = @import("peer_link.zig").PeerLinks;
 
 pub const DataPlane = struct {
     const Self = @This();
@@ -37,12 +37,7 @@ pub const DataPlane = struct {
     /// One borrowed frame for control replies and delegated authentication.
     /// Both transports consume the encoded bytes before returning.
     control_scratch: []u8,
-    // Multicast forwarding still borrows the frame while local delivery rewrites
-    // each recipient's channel. These two buffers must never alias.
-    datagram_frame_buf: []u8,
-    datagram_out_buf: []u8,
-    datagrams_in: u64 = 0,
-    datagrams_dropped: u64 = 0,
+    datagrams: Datagrams,
 
     pub const Options = struct {
         now_us: *const fn () u64,
@@ -67,11 +62,7 @@ pub const DataPlane = struct {
         }, max_nodes);
         errdefer snapshot.deinit(allocator);
 
-        // 未启用集群监听的 Worker 不分配 Peer 槽。入站保留量不超过监听上限及默认链路数。
-        const peer_capacity: u16 = if (options.peer_listener_enabled)
-            @intCast(@min(options.max_connections, peer_link.default_max_links))
-        else
-            0;
+        const peer_capacity = if (options.peer_listener_enabled) foundation.config.max_peer_links else 0;
         var conn_manager = try ConnectionManager.init(allocator, options.max_connections, peer_capacity, coordinator.nodeId(), thread_id);
         errdefer conn_manager.deinit();
 
@@ -83,21 +74,8 @@ pub const DataPlane = struct {
         const control_scratch = try allocator.alloc(u8, protocol.frame.MAX_FRAME_SIZE);
         errdefer allocator.free(control_scratch);
 
-        // 一个 OPEN 帧头 + 一个单目标的组标识前缀（2 字节 count + 8 字节组标识）
-        // + 一整个 datagram 负载。按 `max_datagram_frame_size` 精确定尺：那个数就是
-        // 对端能发的上限，所以这块缓冲不可能不够。
-        const datagram_frame_buf = try allocator.alloc(
-            u8,
-            protocol.frame.OPEN_HEADER_SIZE + protocol.body.TargetList.byteSize(1) +
-                options.max_datagram_frame_size,
-        );
-        errdefer allocator.free(datagram_frame_buf);
-
-        const datagram_out_buf = try allocator.alloc(
-            u8,
-            protocol.datagram.header_size + options.max_datagram_frame_size,
-        );
-        errdefer allocator.free(datagram_out_buf);
+        const datagrams = try Datagrams.init(allocator, options.max_datagram_frame_size);
+        errdefer datagrams.deinit(allocator);
 
         return .{
             .allocator = allocator,
@@ -112,8 +90,7 @@ pub const DataPlane = struct {
             .inflight = try inflight.Tables.init(allocator),
             .egress = egress_state,
             .control_scratch = control_scratch,
-            .datagram_frame_buf = datagram_frame_buf,
-            .datagram_out_buf = datagram_out_buf,
+            .datagrams = datagrams,
         };
     }
 
@@ -121,8 +98,7 @@ pub const DataPlane = struct {
         self.inflight.deinit();
         self.egress.deinit();
         self.allocator.free(self.control_scratch);
-        self.allocator.free(self.datagram_frame_buf);
-        self.allocator.free(self.datagram_out_buf);
+        self.datagrams.deinit(self.allocator);
         self.backends.deinit();
         self.conn_manager.deinit();
         self.placement.deinit(self.allocator);
@@ -151,7 +127,7 @@ pub const DataPlane = struct {
     }
 
     pub fn cancelBackendStream(self: *Self, key: inflight.StreamKey) void {
-        self.backends.cancel(key.transport, key.stream);
+        if (self.backends.findById(key.transport)) |transport| transport.invalidateStream(key.stream);
     }
 
     /// 向客户端流回写一个控制帧（fin 结束该流）。

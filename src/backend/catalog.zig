@@ -36,7 +36,7 @@ const ScopedRoute = registry.ScopedRoute;
 /// 一条后端路由的声明。
 pub const RouteEntry = struct {
     route: ScopedRoute = .{},
-    config: backend_config.BackendConfig = .{ .quic = .{ .endpoints = &.{} } },
+    config: backend_config.BackendConfig = .{ .quic = .{ .unique_endpoints = &.{} } },
 };
 
 /// 进程级共享的后端路由目录。
@@ -44,6 +44,8 @@ pub const RouteCatalog = struct {
     /// 定容槽位。已发布的前缀只读。
     slots: []RouteEntry = &.{},
     publication: ?*RoutingPublication = null,
+    /// Writer-only capacity accounting. Workers read the published prefix.
+    direct_connections: usize = 0,
 
     pub fn published(self: *const RouteCatalog) RoutingPublication.Counts {
         return RoutingPublication.read(self.publication);
@@ -56,7 +58,7 @@ pub const RouteCatalog = struct {
 
     /// 查一条路由的声明。
     ///
-    /// 配置追加时查重。运行时只在 Worker 的 TransportRegistry 未命中时扫描。
+    /// 运行时只在 Worker 的 TransportRegistry 未命中时扫描。
     pub fn find(self: *const RouteCatalog, route: ScopedRoute) ?RouteEntry {
         for (self.entries()) |entry| {
             if (@as(u32, @bitCast(entry.route)) == @as(u32, @bitCast(route))) return entry;

@@ -2,7 +2,7 @@
 //! An exchange is complete only after both directions finish. Session close,
 //! timeout and backend failure all use one reverse sweep of the live entries.
 //! Detaching always returns realm quota. Callers own detached auth buffers
-//! and handle transport effects in responses.zig.
+//! and handle transport effects in exchange/completion.zig.
 
 const std = @import("std");
 
@@ -44,12 +44,12 @@ pub const max_requests: u32 = 16384;
 /// transport 层支持取消，不由这张兜底表表达。
 pub const request_timeout_us: u64 = 60 * std.time.us_per_s;
 
-/// 需要把后端响应写回的客户端流。
-pub const ClientStream = struct {
+/// A client or Peer input, scoped to the generation that accepted it.
+pub const InboundStream = struct {
     session: SessionHandle,
     stream_id: u64,
 
-    fn matches(self: ClientStream, session: SessionHandle, stream_id: u64) bool {
+    fn matches(self: InboundStream, session: SessionHandle, stream_id: u64) bool {
         return self.stream_id == stream_id and self.session.eql(session);
     }
 };
@@ -58,20 +58,20 @@ pub const ClientStream = struct {
 /// suppress writes without changing ownership of an unfinished upload.
 pub const Route = struct {
     /// Only gateway lifecycle notifications have no client.
-    owner: ?ClientStream,
+    owner: ?InboundStream,
     response_suppressed: bool = false,
     /// 单帧请求在 OPEN 时已提交完毕，流式请求在收到 EOF 或 FIN 后才完成。
     request_done: bool = true,
-    response_done: bool = false,
-    /// Once response bytes have been forwarded, a second OPEN would corrupt the stream.
-    response_started: bool = false,
+    /// A failure may send a gateway error only while no response bytes have
+    /// been forwarded. The response can finish before the upload.
+    response: enum { pending, streaming, finished } = .pending,
     /// 归还配额时沿用准入时的 realm。
     realm: RealmId,
     /// 最近一次成功转发完整应用帧或某方向首次结束的时刻（微秒）。
     /// 后端不回包、双方都停止活动或 fin 丢失时，条目最终由空闲超时回收。
     last_active_at: u64,
 
-    pub fn responseTarget(self: *const Route) ?ClientStream {
+    pub fn responseTarget(self: *const Route) ?InboundStream {
         return if (self.response_suppressed) null else self.owner;
     }
 };
@@ -84,7 +84,7 @@ pub const DetachedRoute = struct {
 
 /// 已转发给认证服务、等待回包的认证请求。
 pub const PendingAuth = struct {
-    client: ClientStream,
+    client: InboundStream,
     /// 发起这次认证的连接所属 realm；配额归还时从这里取。
     realm: RealmId,
     /// 累积认证服务的响应分片，收到 fin 后整体解码。
@@ -101,35 +101,28 @@ pub const DetachedAuth = struct {
     pending: PendingAuth,
 };
 
-/// 准入判定结果。
-///
-/// "表满"与"你超额"分开报，运维才能区分"整机满了"和"这家接入方超了它的公平份额"
-/// ——两者的处置完全不同（扩容 vs 找接入方）。
-pub const Admit = enum { ok, table_full, realm_over_share };
+/// 表满、单域超额和内存不足分别报告，预留失败时尚未写入后端。
+pub const ReserveError = error{ TableFull, RealmOverShare, Busy };
 
 /// 批量摘除的选择条件。两半方向不必同时完成，只有仍需客户端的路由才随会话关闭。
 pub const Filter = union(enum) {
     session: SessionHandle,
     failed: FailedStreams,
     expired_at: u64,
-
-    fn matches(self: Filter, key: StreamKey, owner: ?SessionHandle, timestamp: u64) bool {
-        return switch (self) {
-            .session => |target| if (owner) |session| session.eql(target) else false,
-            .failed => |failure| failure.matches(key),
-            .expired_at => |now| now -| timestamp >= request_timeout_us,
-        };
-    }
 };
 
-/// 两张在途表及其回收逻辑。
-///
-/// 线程私有：每个 Worker 一份，只由本 Worker 的事件循环线程访问，因此不加锁。
 pub const Paused = struct {
     request: bool = false,
     response: bool = false,
+
+    fn any(self: Paused) bool {
+        return self.request or self.response;
+    }
 };
 
+const PausedRoute = struct { key: StreamKey, state: Paused, route: Route };
+
+/// One Worker owns both tables and the subset waiting for credit.
 pub const Tables = struct {
     // A subset of live routes. No allocation or scanning for healthy streams.
     paused: std.array_hash_map.Auto(StreamKey, Paused) = .empty,
@@ -152,6 +145,8 @@ pub const Tables = struct {
     /// 到点扫描后重新计算即可。这样既不会每轮维护都扫全表，也不会因固定
     /// 扫描相位把 60 秒超时放大到接近 120 秒。
     next_expiry_at: ?u64 = null,
+    /// 回调可能在已扫描的位置新增或替换条目。此时保留原来的早提示。
+    commits: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) foundation.quota.Error!Tables {
         var route_quota = try foundation.quota.Quota.init(
@@ -196,18 +191,18 @@ pub const Tables = struct {
 
     /// 发送前完成准入和扩容；只在发送成功后计费。Worker 同步调用 send 后立即
     /// commitRoute / commitAuth，中间不得再向同一张表插入条目。发送失败无需回滚。
-    pub fn reserve(self: *Tables, kind: enum { route, auth }, realm: RealmId) !Admit {
+    pub fn reserve(self: *Tables, kind: enum { route, auth }, realm: RealmId) ReserveError!void {
         const quota = switch (kind) {
             .route => &self.route_quota,
             .auth => &self.auth_quota,
         };
-        if (quota.total >= quota.capacity) return .table_full;
-        if (!quota.allows(realm)) return .realm_over_share;
-        switch (kind) {
-            .route => try self.routes.ensureUnusedCapacity(self.allocator, 1),
-            .auth => try self.auths.ensureUnusedCapacity(self.allocator, 1),
-        }
-        return .ok;
+        if (quota.total >= quota.capacity) return error.TableFull;
+        if (!quota.allows(realm)) return error.RealmOverShare;
+        const space = switch (kind) {
+            .route => self.routes.ensureUnusedCapacity(self.allocator, 1),
+            .auth => self.auths.ensureUnusedCapacity(self.allocator, 1),
+        };
+        space catch return error.Busy;
     }
 
     pub fn commitRoute(self: *Tables, key: StreamKey, route: Route) void {
@@ -217,15 +212,54 @@ pub const Tables = struct {
         // 的成因，而且症状要几天后才显现。
         if (entry.found_existing) {
             self.route_quota.release(entry.value_ptr.realm);
-            _ = self.paused.swapRemove(key);
+            self.forgetPause(key);
         }
         entry.value_ptr.* = route;
         self.route_quota.acquire(route.realm);
-        self.noteExpiry(route.last_active_at);
+        self.recordCommit(route.last_active_at);
     }
 
     pub fn lookupRoute(self: *const Tables, key: StreamKey) ?Route {
         return self.routes.get(key);
+    }
+
+    pub fn pausedCount(self: *const Tables) usize {
+        return self.paused.count();
+    }
+
+    pub fn pauseState(self: *const Tables, key: StreamKey) Paused {
+        return self.paused.get(key) orelse .{};
+    }
+
+    /// Allocation is possible only on the first pause. A resume never adds
+    /// back an entry removed by cancellation or replacement.
+    pub fn setPaused(self: *Tables, key: StreamKey, was: Paused, state: Paused) !void {
+        if (std.meta.eql(was, state)) return;
+        if (!state.any()) return self.forgetPause(key);
+        if (was.any()) {
+            const entry = self.paused.getPtr(key) orelse return;
+            entry.* = state;
+        } else {
+            try self.paused.putNoClobber(self.allocator, key, state);
+        }
+        if ((!was.request and state.request) or (!was.response and state.response)) self.pauses +|= 1;
+    }
+
+    fn forgetPause(self: *Tables, key: StreamKey) void {
+        const i = self.paused.getIndex(key) orelse return;
+        self.paused.swapRemoveAt(i);
+        // If the just-inspected entry resumed, check its replacement next.
+        if (self.resume_cursor == i + 1) self.resume_cursor = i;
+    }
+
+    /// Return values, never pointers into an array across a transport call.
+    pub fn nextPaused(self: *Tables) ?PausedRoute {
+        if (self.paused.count() == 0) return null;
+        if (self.resume_cursor >= self.paused.count()) self.resume_cursor = 0;
+        const i = self.resume_cursor;
+        self.resume_cursor += 1;
+        const key = self.paused.keys()[i];
+        return .{ .key = key, .state = self.paused.values()[i], .route = self.lookupRoute(key).? };
     }
 
     /// 刷新普通回程映射的空闲时钟。返回 false 表示映射已经被其他回收路径删除。
@@ -240,7 +274,8 @@ pub const Tables = struct {
 
     pub fn responseProgress(self: *Tables, key: StreamKey, now: u64) void {
         const route = self.routes.getPtr(key) orelse return;
-        route.response_started = true;
+        if (route.response == .finished) return;
+        route.response = .streaming;
         route.last_active_at = now;
     }
 
@@ -252,31 +287,40 @@ pub const Tables = struct {
     pub fn finish(self: *Tables, key: StreamKey, direction: enum { request, response }, now: u64) void {
         const index = self.routes.getIndex(key) orelse return;
         const route = &self.routes.values()[index];
-        const done = switch (direction) {
-            .request => &route.request_done,
-            .response => &route.response_done,
-        };
-        if (done.*) return;
-        done.* = true;
+        switch (direction) {
+            .request => {
+                if (route.request_done) return;
+                route.request_done = true;
+            },
+            .response => {
+                if (route.response == .finished) return;
+                route.response = .finished;
+            },
+        }
         route.last_active_at = now;
-        if (route.request_done and route.response_done) _ = self.takeRouteAt(index);
+        if (route.request_done and route.response == .finished) _ = self.takeRouteAt(index);
     }
 
-    /// 客户端停止接收响应后，保留未结束的请求及其所属客户端。
-    ///
-    /// 不删除映射：后端请求仍可能已经完整提交，后续 FIN/失败仍需有正常回收路径。
-    /// 这是低频控制事件，O(n) 扫描换取热路径不维护第二张反向索引。
+    /// Active uploads already have a backend key in the input table.
+    pub fn suppressRouteResponse(self: *Tables, key: StreamKey) void {
+        const route = self.routes.getPtr(key) orelse return;
+        route.response_suppressed = true;
+    }
+
+    /// After input completion a late STOP has only the client identity.
+    /// Keep consuming the response, including any authentication decision.
+    /// True only on the first suppression of a still-open reply.
     pub fn suppressClientResponse(self: *Tables, session: SessionHandle, stream_id: u64) bool {
         for (self.routes.values()) |*route| {
-            const target = route.responseTarget() orelse continue;
-            if (!target.matches(session, stream_id)) continue;
+            const owner = route.owner orelse continue;
+            if (!owner.matches(session, stream_id)) continue;
+            if (route.response_suppressed or route.response == .finished) return false;
             route.response_suppressed = true;
             return true;
         }
-
-        // 认证结果仍需更新准入状态，STOP 仅取消返回方向。
         for (self.auths.values()) |*pending| {
             if (!pending.client.matches(session, stream_id)) continue;
+            if (pending.response_suppressed) return false;
             pending.response_suppressed = true;
             return true;
         }
@@ -301,7 +345,7 @@ pub const Tables = struct {
         }
         entry.value_ptr.* = pending;
         self.auth_quota.acquire(pending.realm);
-        self.noteExpiry(pending.created_at);
+        self.recordCommit(pending.created_at);
     }
 
     pub fn hasAuth(self: *const Tables, key: StreamKey) bool {
@@ -329,19 +373,8 @@ pub const Tables = struct {
         return @intCast(self.auths.count());
     }
 
-    /// RESET 可能晚于请求提交。只要回程仍有归属就保留其独立响应方向。
-    pub fn ownsClientStream(self: *const Tables, session: SessionHandle, stream_id: u64) bool {
-        for (self.routes.values()) |*route| {
-            const owner = route.owner orelse continue;
-            if (owner.matches(session, stream_id)) return true;
-        }
-        for (self.auths.values()) |*pending| {
-            if (pending.client.matches(session, stream_id)) return true;
-        }
-        return false;
-    }
-
-    fn noteExpiry(self: *Tables, timestamp: u64) void {
+    fn recordCommit(self: *Tables, timestamp: u64) void {
+        self.commits +%= 1;
         const deadline = timestamp +| request_timeout_us;
         if (self.next_expiry_at == null or deadline < self.next_expiry_at.?) {
             self.next_expiry_at = deadline;
@@ -354,14 +387,6 @@ pub const Tables = struct {
         return if (self.next_expiry_at) |deadline| now >= deadline else false;
     }
 
-    /// 一次到期扫描完成后重新计算最早 deadline。刷新/提前删除只会让旧提示偏早，
-    /// 因而无须在热路径维护堆或反向索引；这次 O(n) 扫描只发生在真实 deadline 到点时。
-    pub fn refreshExpiryDeadline(self: *Tables) void {
-        self.next_expiry_at = null;
-        for (self.routes.values()) |*route| self.noteExpiry(route.last_active_at);
-        for (self.auths.values()) |*pending| self.noteExpiry(pending.created_at);
-    }
-
     // ========================================================================
     // 回收
     // ========================================================================
@@ -372,7 +397,7 @@ pub const Tables = struct {
 
     fn takeRouteAt(self: *Tables, index: usize) Route {
         const route = self.routes.values()[index];
-        if (self.paused.count() > 0) _ = self.paused.swapRemove(self.routes.keys()[index]);
+        if (self.paused.count() != 0) self.forgetPause(self.routes.keys()[index]);
         self.routes.swapRemoveAt(index);
         self.route_quota.release(route.realm);
         return route;
@@ -387,6 +412,7 @@ pub const Tables = struct {
             .filter = filter,
             .route_end = self.routes.count(),
             .auth_end = self.auths.count(),
+            .commits = self.commits,
         };
     }
 
@@ -395,6 +421,32 @@ pub const Tables = struct {
         filter: Filter,
         route_end: usize,
         auth_end: usize,
+        commits: u64,
+        earliest: u64 = std.math.maxInt(u64),
+
+        fn matches(self: *Sweep, key: *const StreamKey, owner: ?InboundStream, timestamp: u64) bool {
+            switch (self.filter) {
+                .session => |target| return if (owner) |client| client.session.eql(target) else false,
+                .failed => |failure| return failure.matches(key.*),
+                .expired_at => |now| {
+                    if (now -| timestamp >= request_timeout_us) return true;
+                    self.earliest = @min(self.earliest, timestamp);
+                    return false;
+                },
+            }
+        }
+
+        /// 两张表都扫完才发布。中断扫描或回调内提交新请求时，旧提示仍然安全。
+        pub fn finish(self: *const Sweep) void {
+            if (self.filter != .expired_at) return;
+            std.debug.assert(self.route_end == 0 and self.auth_end == 0);
+            const tables = self.tables;
+            if (tables.commits != self.commits) return;
+            tables.next_expiry_at = if (tables.routes.count() == 0 and tables.auths.count() == 0)
+                null
+            else
+                self.earliest +| request_timeout_us;
+        }
 
         pub fn nextRoute(self: *Sweep) ?DetachedRoute {
             const routes = &self.tables.routes;
@@ -403,11 +455,10 @@ pub const Tables = struct {
                 self.route_end -= 1;
                 const index = self.route_end;
                 const route = &routes.values()[index];
+                if (!self.matches(&routes.keys()[index], route.owner, route.last_active_at)) continue;
                 // 已提交且不再写回客户端的请求，独立于客户端会话继续收尾。
                 if (self.filter == .session and route.response_suppressed and route.request_done) continue;
-                const session = if (route.owner) |owner| owner.session else null;
                 const key = routes.keys()[index];
-                if (!self.filter.matches(key, session, route.last_active_at)) continue;
                 return .{ .key = key, .route = self.tables.takeRouteAt(index) };
             }
             return null;
@@ -422,7 +473,7 @@ pub const Tables = struct {
                 const index = self.auth_end;
                 const pending = &auths.values()[index];
                 const key = auths.keys()[index];
-                if (!self.filter.matches(key, pending.client.session, pending.created_at)) continue;
+                if (!self.matches(&key, pending.client, pending.created_at)) continue;
                 return .{ .key = key, .pending = self.tables.takeAuthAt(index) };
             }
             return null;
@@ -447,6 +498,7 @@ pub const Tables = struct {
             var buffer = item.pending.buffer;
             buffer.deinit(self.allocator);
         }
+        cursor.finish();
     }
 };
 
@@ -487,7 +539,7 @@ test "route completion in either order is idempotent and releases quota once" {
             if (request_first) tables.finish(key, .request, 200) else tables.finish(key, .response, 200);
             const half = tables.lookupRoute(key).?;
             try std.testing.expectEqual(request_first, half.request_done);
-            try std.testing.expectEqual(!request_first, half.response_done);
+            try std.testing.expectEqual(!request_first, half.response == .finished);
             try std.testing.expectEqual(@as(u64, 200), half.last_active_at);
             try std.testing.expectEqual(@as(u32, 1), tables.routeCount());
             try std.testing.expectEqual(@as(u32, 1), tables.route_quota.count(3));
@@ -516,7 +568,7 @@ test "route completion defaults preserve the owner of a submitted request" {
     const stored = tables.lookupRoute(key).?;
     try std.testing.expectEqualDeep(route.owner, stored.responseTarget());
     try std.testing.expect(stored.request_done);
-    try std.testing.expect(!stored.response_done);
+    try std.testing.expect(stored.response != .finished);
     tables.finish(key, .request, 200);
     try std.testing.expectEqual(@as(u64, 100), tables.lookupRoute(key).?.last_active_at);
     tables.finish(key, .response, 300);
@@ -530,7 +582,7 @@ test "route completion defaults preserve the owner of a submitted request" {
     tables.finish(key, .response, 400);
     replacement.realm = 2;
     try tables.openRoute(key, replacement);
-    try std.testing.expect(!tables.lookupRoute(key).?.response_done);
+    try std.testing.expect(tables.lookupRoute(key).?.response != .finished);
     try std.testing.expectEqual(@as(u32, 0), tables.route_quota.count(1));
     try std.testing.expectEqual(@as(u32, 1), tables.route_quota.count(2));
     tables.finish(key, .request, 500);
@@ -550,7 +602,7 @@ test "half closed routes expire from the genuine transition despite duplicate FI
         if (request_first) tables.finish(key, .request, 900) else tables.finish(key, .response, 900);
         var cursor = tables.sweep(.{ .expired_at = 100 + request_timeout_us });
         try std.testing.expect(cursor.nextRoute() == null);
-        tables.refreshExpiryDeadline();
+        cursor.finish();
         try std.testing.expect(!tables.expirationDue(200 + request_timeout_us - 1));
         try std.testing.expect(tables.expirationDue(200 + request_timeout_us));
         cursor = tables.sweep(.{ .expired_at = 200 + request_timeout_us - 1 });
@@ -559,22 +611,22 @@ test "half closed routes expire from the genuine transition despite duplicate FI
         const item = cursor.nextRoute().?;
         try std.testing.expectEqual(key, item.key);
         try std.testing.expectEqual(request_first, item.route.request_done);
-        try std.testing.expectEqual(!request_first, item.route.response_done);
+        try std.testing.expectEqual(!request_first, item.route.response == .finished);
         tables.finish(key, .request, 1_000);
         tables.finish(key, .response, 1_000);
         try std.testing.expectEqual(@as(usize, 0), tables.route_quota.total);
-        tables.refreshExpiryDeadline();
+        cursor.finish();
         try std.testing.expect(tables.next_expiry_at == null);
     }
 }
 
 test "session extraction filters discard requests by ownership and submission" {
     const session = fakeSession(1);
-    const owner = ClientStream{ .session = session, .stream_id = 4 };
-    const other = ClientStream{ .session = fakeSession(2), .stream_id = 4 };
-    const reused = ClientStream{ .session = .{ .slot = session.slot, .generation = 2 }, .stream_id = 4 };
+    const owner = InboundStream{ .session = session, .stream_id = 4 };
+    const other = InboundStream{ .session = fakeSession(2), .stream_id = 4 };
+    const reused = InboundStream{ .session = .{ .slot = session.slot, .generation = 2 }, .stream_id = 4 };
     const Case = struct {
-        owner: ?ClientStream = null,
+        owner: ?InboundStream = null,
         response_suppressed: bool = false,
         request_done: bool = false,
         response_done: bool = false,
@@ -600,7 +652,7 @@ test "session extraction filters discard requests by ownership and submission" {
             .response_suppressed = case.response_suppressed,
             .owner = case.owner,
             .request_done = case.request_done,
-            .response_done = case.response_done,
+            .response = if (case.response_done) .finished else .pending,
             .realm = @intCast(i + 1),
             .last_active_at = 100,
         });
@@ -616,7 +668,7 @@ test "session extraction filters discard requests by ownership and submission" {
         total += 1;
         try std.testing.expect(item.route.owner.?.session.eql(session));
         try std.testing.expectEqual(cases[i].request_done, item.route.request_done);
-        try std.testing.expectEqual(cases[i].response_done, item.route.response_done);
+        try std.testing.expectEqual(cases[i].response_done, item.route.response == .finished);
     }
     for (cases, 0..) |case, i| {
         try std.testing.expectEqual(case.cancel, seen[i]);
@@ -937,7 +989,7 @@ test "expiration follows the earliest real deadline and returns owned entries" {
     try std.testing.expectEqual(streamKey(1), route.key);
     try std.testing.expectEqual(@as(u64, 0), route.route.responseTarget().?.stream_id);
     try std.testing.expect(cursor.nextAuth() == null);
-    tables.refreshExpiryDeadline();
+    cursor.finish();
 
     try std.testing.expect(!tables.expirationDue(200 + request_timeout_us - 1));
     try std.testing.expect(tables.expirationDue(200 + request_timeout_us));
@@ -945,7 +997,7 @@ test "expiration follows the earliest real deadline and returns owned entries" {
     var auth = cursor.nextAuth().?;
     try std.testing.expectEqual(streamKey(2), auth.key);
     auth.pending.buffer.deinit(std.testing.allocator);
-    tables.refreshExpiryDeadline();
+    cursor.finish();
     try std.testing.expect(tables.next_expiry_at == null);
 }
 
@@ -961,7 +1013,7 @@ test "route activity can move a stale earliest deadline later" {
     try std.testing.expect(tables.expirationDue(100 + request_timeout_us));
     var cursor = tables.sweep(.{ .expired_at = 100 + request_timeout_us });
     try std.testing.expect(cursor.nextRoute() == null);
-    tables.refreshExpiryDeadline();
+    cursor.finish();
     try std.testing.expect(!tables.expirationDue(900 + request_timeout_us - 1));
     try std.testing.expect(tables.expirationDue(900 + request_timeout_us));
 }
@@ -1002,9 +1054,9 @@ test "a realm over its fair share is refused while others still get in" {
     const above_watermark = max_requests * foundation.quota.default_watermark_percent / 100 + 1;
     var i: u64 = 0;
     while (i < above_watermark) : (i += 1) {
-        try std.testing.expectEqual(Admit.ok, try tables.reserve(.route, high));
+        try tables.reserve(.route, high);
         tables.commitRoute(streamKey(i), clientRoute(cnx, i, high, 0));
-        try std.testing.expectEqual(Admit.ok, try tables.reserve(.auth, high));
+        try tables.reserve(.auth, high);
         tables.commitAuth(streamKey(i), .{
             .client = .{ .session = cnx, .stream_id = i },
             .realm = high,
@@ -1015,20 +1067,20 @@ test "a realm over its fair share is refused while others still get in" {
 
     // realm 2 进来，活跃变 2，份额腰斩。高编号已经超了，realm 2 照常放行
     // ——这就是"只拒超额的那个"。
-    try std.testing.expectEqual(Admit.ok, try tables.reserve(.route, 2));
+    try tables.reserve(.route, 2);
     tables.commitRoute(streamKey(above_watermark), clientRoute(cnx, 0, 2, 0));
-    try std.testing.expectEqual(Admit.realm_over_share, try tables.reserve(.route, high));
-    try std.testing.expectEqual(Admit.ok, try tables.reserve(.route, 2));
+    try std.testing.expectError(error.RealmOverShare, tables.reserve(.route, high));
+    try tables.reserve(.route, 2);
 
-    try std.testing.expectEqual(Admit.ok, try tables.reserve(.auth, 2));
+    try tables.reserve(.auth, 2);
     tables.commitAuth(streamKey(above_watermark), .{
         .client = .{ .session = cnx, .stream_id = 0 },
         .realm = 2,
         .buffer = .{ .items = &.{}, .capacity = 0 },
         .created_at = 0,
     });
-    try std.testing.expectEqual(Admit.realm_over_share, try tables.reserve(.auth, high));
-    try std.testing.expectEqual(Admit.ok, try tables.reserve(.auth, 2));
+    try std.testing.expectError(error.RealmOverShare, tables.reserve(.auth, high));
+    try tables.reserve(.auth, 2);
     try std.testing.expectEqual(above_watermark, tables.route_quota.count(high));
     try std.testing.expectEqual(above_watermark, tables.auth_quota.count(high));
 
@@ -1145,6 +1197,8 @@ test "a nested cancellation can shrink both tables between sweep steps" {
         var buffer = item.pending.buffer;
         buffer.deinit(std.testing.allocator);
     }
+    cursor.finish();
+    try std.testing.expect(tables.next_expiry_at == null);
     try std.testing.expectEqual(0, tables.route_quota.total);
     try std.testing.expectEqual(0, tables.auth_quota.total);
 }
@@ -1153,8 +1207,8 @@ test "reserve leaves quota untouched and committing both tables needs no allocat
     var tables = try Tables.init(std.testing.allocator);
     defer tables.deinit();
 
-    try std.testing.expectEqual(Admit.ok, try tables.reserve(.route, 1));
-    try std.testing.expectEqual(Admit.ok, try tables.reserve(.auth, 2));
+    try tables.reserve(.route, 1);
+    try tables.reserve(.auth, 2);
     try std.testing.expectEqual(0, tables.route_quota.total);
     try std.testing.expectEqual(0, tables.auth_quota.total);
     try std.testing.expect(tables.next_expiry_at == null);
@@ -1172,4 +1226,93 @@ test "reserve leaves quota untouched and committing both tables needs no allocat
     try std.testing.expectEqual(1, tables.route_quota.count(1));
     try std.testing.expectEqual(1, tables.auth_quota.count(2));
     try std.testing.expectEqual(10 + request_timeout_us, tables.next_expiry_at.?);
+}
+
+test "late progress cannot reopen a completed response or postpone expiry" {
+    const t = std.testing;
+    var tables = try Tables.init(t.allocator);
+    defer tables.deinit();
+    const key = streamKey(8);
+    var route = clientRoute(fakeSession(1), 4, 7, 0);
+    route.request_done = false;
+    try tables.openRoute(key, route);
+    tables.responseProgress(key, 1);
+    tables.finish(key, .response, 2);
+    tables.responseProgress(key, 3);
+    const stored = tables.lookupRoute(key).?;
+    try t.expectEqual(.finished, stored.response);
+    try t.expectEqual(2, stored.last_active_at);
+    try t.expect(stored.owner.?.matches(fakeSession(1), 4));
+    tables.finish(key, .request, 4);
+    try t.expect(tables.lookupRoute(key) == null);
+}
+
+test "paused route rotation follows moved entries and drops canceled or reused keys" {
+    const t = std.testing;
+    var tables = try Tables.init(t.allocator);
+    defer tables.deinit();
+    const n = 300;
+    for (0..n) |i| {
+        const key = streamKey(i);
+        try tables.openRoute(key, clientRoute(fakeSession(1), i, 7, 0));
+        try tables.setPaused(key, .{}, .{ .response = true });
+    }
+    var seen = [_]bool{false} ** n;
+    for (0..n) |i| {
+        const entry = tables.nextPaused().?;
+        const index: usize = @intCast(entry.key.stream);
+        try t.expect(!seen[index]);
+        seen[index] = true;
+        if (i % 2 == 0) try tables.setPaused(entry.key, entry.state, .{});
+    }
+    try t.expectEqual(n / 2, tables.pausedCount());
+    const canceled = tables.nextPaused().?;
+    tables.closeRoute(canceled.key);
+    const reused = tables.nextPaused().?;
+    try tables.openRoute(reused.key, clientRoute(fakeSession(2), 0, 7, 1));
+    try t.expect(!tables.pauseState(reused.key).any());
+    try t.expectEqual(n / 2 - 2, tables.pausedCount());
+    try t.expectEqual(n, tables.pauses);
+}
+
+test "an aborted sweep and a replacement in an already visited slot cannot delay expiry" {
+    const t = std.testing;
+    var tables = try Tables.init(t.allocator);
+    defer tables.deinit();
+    const session = fakeSession(1);
+    try tables.openRoute(streamKey(1), clientRoute(session, 4, 1, 400));
+    try tables.openRoute(streamKey(2), clientRoute(session, 8, 1, 0));
+    try tables.openRoute(streamKey(3), clientRoute(session, 12, 1, 900));
+    var cursor = tables.sweep(.{ .expired_at = request_timeout_us });
+    try t.expectEqual(streamKey(2), cursor.nextRoute().?.key);
+    try t.expect(tables.expirationDue(request_timeout_us));
+
+    // The callback replaces a survivor already seen by the reverse cursor.
+    tables.commitRoute(streamKey(3), clientRoute(session, 12, 1, 100));
+    try t.expect(cursor.nextRoute() == null and cursor.nextAuth() == null);
+    cursor.finish();
+    try t.expect(tables.expirationDue(request_timeout_us + 100));
+    tables.purge(.{ .expired_at = request_timeout_us + 100 });
+    try t.expect(tables.lookupRoute(streamKey(3)) == null);
+    try t.expectEqual(request_timeout_us + 400, tables.next_expiry_at.?);
+}
+
+test "expiry keeps the earliest surviving auth deadline and saturates timestamps" {
+    const t = std.testing;
+    var tables = try Tables.init(t.allocator);
+    defer tables.deinit();
+    const session = fakeSession(1);
+    try tables.openRoute(streamKey(1), clientRoute(session, 4, 1, std.math.maxInt(u64)));
+    try tables.trackAuth(streamKey(2), .{
+        .client = .{ .session = session, .stream_id = 8 },
+        .realm = 1,
+        .buffer = .empty,
+        .created_at = 200,
+    });
+    try tables.openRoute(streamKey(3), clientRoute(session, 12, 1, 100));
+    tables.purge(.{ .expired_at = request_timeout_us + 100 });
+    try t.expectEqual(request_timeout_us + 200, tables.next_expiry_at.?);
+    tables.purge(.{ .expired_at = request_timeout_us + 200 });
+    try t.expectEqual(std.math.maxInt(u64), tables.next_expiry_at.?);
+    try t.expectEqual(1, tables.routeCount());
 }

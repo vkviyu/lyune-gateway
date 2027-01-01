@@ -12,10 +12,10 @@
 - libxev 恢复固定提交 `9ce8e8e6ff89e583258a7f8e7adeeeaeae8611bf`，不采用上述 PR 适配；移除本次新增的 `translate-c` 依赖；
 - `.zigversion` 修正为 `0.16.0`，与当时的根包、BoringSSL 构建包装和文档一致（当前网关已迁移至 OpenSSL）；不恢复此前过时的 `0.15.2` 标记；
 - 保留迁移前已获准的 realm 全编号配额修复、`gateway_ctx` 清理及相关回归；
-- 不创建 tag 或 release，也不启动远程 Linux 验证。
+- 迁移评估期间没有创建 tag 或 release，也没有启动远程 Linux 验证。
 
 当前命令与回归结果见 [README](../README.md#构建与测试) 和 [实现状态](status.md#2-已验证范围)。0.17 尝试中的测试与 Linux 交叉编译结果不作为当前 0.16 基线的运行验收证据。
 
 ## 后续门禁
 
-先完成 [源码逐行审计](code_audit.md)，处理确认的缺陷并做 Mac 回归，再由项目所有者确认进入远程 Linux 测试。工具链升级是单独决策，未来重新评估依赖支持情况后再做，不自动恢复本次迁移。
+当前在 Zig 0.16.0 上进行 [源码逐行审计](code_audit.md)、Mac 回归和 [Linux 实机验证](validation.md#linux-实机验证)。工具链升级是单独决策，未来重新评估依赖支持情况后再做，不自动恢复本次迁移。

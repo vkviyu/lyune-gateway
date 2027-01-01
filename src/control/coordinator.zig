@@ -143,8 +143,8 @@ pub const Coordinator = struct {
         // 队列容量必须大于 0，且 return_path_timeout_ms 必须大于 0
         if (config.handoff_queue_capacity == 0 or config.return_path_capacity == 0 or config.return_path_timeout_ms == 0) return error.InvalidQueueCapacity;
         if (config.message_queue_capacity == 0) return error.InvalidQueueCapacity;
-        // return_path_capacity 超过 u32 的最大值或 return_path_timeout_ms 超过 u64 的最大值时，返回错误
-        if (config.return_path_capacity > std.math.maxInt(u32) or config.return_path_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms) return error.InvalidReturnPathConfig;
+        if (config.return_path_capacity > foundation.config.GatewayConfig.Cluster.max_return_path_capacity or
+            config.return_path_timeout_ms > std.math.maxInt(u64) / std.time.us_per_ms) return error.InvalidReturnPathConfig;
 
         var packet_router = try migration.LocalPacketRouter.init(
             io,
@@ -177,8 +177,7 @@ pub const Coordinator = struct {
                 .seed = seed,
                 .secret = config.secret,
                 .previous_secret = config.previous_secret,
-                .seeds = config.seeds,
-            });
+            }, config.seeds);
         }
         errdefer if (membership_runner) |*runner| runner.deinit();
 

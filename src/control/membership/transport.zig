@@ -1,12 +1,5 @@
-//! gossip 网络发送层
-//!
-//! Transport 是 SWIM 运行器的出站抽象（vtable + 类型擦除，风格同 foundation.resolver）：
-//!   - 生产实现：UdpTransport，独立 UDP socket（对应配置的 advertise_address）；
-//!   - 测试实现：sim.zig 的虚拟网络（不经过本接口，直接搬运 outbox，语义等价）。
-//!
-//! 注意分层：swim.zig 纯状态机不持有 Transport——它只往 outbox 写帧；
-//! 由 runner.zig 的独立协议线程负责：
-//!   收包 → swim.handleMessage → swim.tick → 把 outbox 经 Transport 发出。
+//! SWIM 的纯状态机只写 outbox，Runner 在协议线程中使用非阻塞 UDP 收发。
+//! 仿真网络直接搬运 outbox，不依赖 socket。
 
 const std = @import("std");
 const foundation = @import("../../foundation/mod.zig");
@@ -19,33 +12,6 @@ pub const SendError = error{
     WouldBlock,
     /// 其余系统级发送失败的归并。gossip 是尽力而为语义，调用方计数后继续即可。
     SendFailed,
-};
-
-/// 出站发送接口（类型擦除）。实现方不得阻塞：gossip 线程同时负责协议时钟。
-pub const Transport = struct {
-    ptr: *anyopaque,
-    vtable: *const VTable,
-
-    /// Transport 实现的非阻塞发送函数表；ptr 与实现对象均由调用方持有。
-    pub const VTable = struct {
-        send: *const fn (ptr: *anyopaque, to: net.Address, payload: []const u8) SendError!void,
-    };
-
-    /// 从任意带 send(to, payload) 方法的实现类型构造接口实例。
-    pub fn init(comptime T: type, impl: *T) Transport {
-        const gen = struct {
-            fn send(ptr: *anyopaque, to: net.Address, payload: []const u8) SendError!void {
-                const self: *T = @ptrCast(@alignCast(ptr));
-                return self.send(to, payload);
-            }
-        };
-        return .{ .ptr = impl, .vtable = &.{ .send = gen.send } };
-    }
-
-    /// 通过借用的实现发送一帧，不复制 payload，也不接管其生命周期。
-    pub fn send(self: Transport, to: net.Address, payload: []const u8) SendError!void {
-        return self.vtable.send(self.ptr, to, payload);
-    }
 };
 
 /// 基于非阻塞 UDP socket 的生产实现。
@@ -94,11 +60,6 @@ pub const UdpTransport = struct {
         }
         return .{ .len = @intCast(rc), .from = try net.fromSockAddrStorage(&storage) };
     }
-
-    /// 类型擦除的接口实例。
-    pub fn transport(self: *UdpTransport) Transport {
-        return Transport.init(UdpTransport, self);
-    }
 };
 
 test "udp transport loopback roundtrip" {
@@ -108,7 +69,7 @@ test "udp transport loopback roundtrip" {
     defer b.deinit();
 
     const b_addr = try b.localAddress();
-    try a.transport().send(b_addr, "swim-frame");
+    try a.send(b_addr, "swim-frame");
 
     // 非阻塞收包：本机环回通常立刻可读，保守起见带上限重试。
     var buf: [64]u8 = undefined;

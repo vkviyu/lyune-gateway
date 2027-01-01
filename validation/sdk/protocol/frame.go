@@ -18,11 +18,11 @@ var ErrMessageTooLarge = errors.New("message exceeds aggregate byte limit")
 
 const (
 	// ALPN is the protocol identifier negotiated during the QUIC TLS handshake.
-	ALPN                        = "lyune/2"
-	OpenHeaderSize              = 8
-	DataHeaderSize              = 4
-	ControlSessionOnline  uint8 = 0x33
-	ControlSessionOffline uint8 = 0x34
+	ALPN = "lyune/2"
+
+	// OPEN carries routing information. DATA inherits it from the OPEN frame.
+	OpenHeaderSize = 8
+	DataHeaderSize = 4
 
 	// MaxBodySize is the largest frame body representable by the 16-bit length
 	// field. Split larger payloads across an OPEN frame and subsequent DATA frames.
@@ -93,6 +93,18 @@ const (
 	// ControlRedirect directs the client to reconnect to another gateway node and
 	// authenticate there for cluster affinity.
 	ControlRedirect uint8 = 0x23
+
+	// Channel bindings belong to one client connection.
+	ControlBindChannel   uint8 = 0x24
+	ControlUnbindChannel uint8 = 0x25
+
+	// The gateway publishes presence events to a backend.
+	ControlSessionOnline  uint8 = 0x33
+	ControlSessionOffline uint8 = 0x34
+
+	// Only a backend can change the membership of a group.
+	ControlJoinGroup  uint8 = 0x40
+	ControlLeaveGroup uint8 = 0x41
 
 	// ControlGatewayError rejects an exchange and carries the reason in the body.
 	// Reasons include missing admission, an unknown route, an exhausted quota or an

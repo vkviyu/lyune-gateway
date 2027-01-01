@@ -138,8 +138,8 @@ test "separate routes share waiting limits and never send a stale generation" {
     _ = try second.sendStreamImpl(b, part, false);
     second.lost();
     try t.expectEqual(1, pending);
-    try t.expectEqual(.unavailable, (try second.receiveImpl()).?.kind);
-    try t.expect(try second.receiveImpl() == null);
+    try t.expectEqual(.unavailable, second.receiveImpl().?.event.kind);
+    try t.expect(second.receiveImpl() == null);
     try t.expectEqual(0, pending);
     try t.expectEqual(0, ch.waiting.messages);
     ch.client.inbound.session = "ffffffffffffffffffffffffffffffff".*;
@@ -164,10 +164,10 @@ test "one-way completion is local and an over-budget OPEN has no side effects" {
     try t.expectEqual(0, pending);
     ch.client.config.max_pending_bytes = @intCast(open.len);
     const id = try tr.sendStreamImpl(null, open, true);
-    const event = (try tr.receiveImpl()).?;
+    const event = tr.receiveImpl().?.event;
     try t.expectEqual(id, event.stream_id);
     try t.expect(event.is_fin and event.data.len == 0);
-    try t.expect(try tr.receiveImpl() == null);
+    try t.expect(tr.receiveImpl() == null);
     try t.expectEqual(0, ch.active);
     try t.expectEqual(0, pending);
 }
@@ -207,6 +207,36 @@ fn trackPush(tr: *Transport, serial: usize, seen_ms: i64) !u64 {
     return handle;
 }
 
+test "rejected NATS push releases its own quota even during a pending sweep" {
+    const t = std.testing;
+    var pending: usize = 0;
+    var ch = testChannel(&pending);
+    defer ch.client.deinit();
+    var tr = testTransport(&ch);
+    defer tr.deinit();
+    const transport = tr.asTransport();
+    const rejected = try trackPush(&tr, 1, 100);
+    const other = try trackPush(&tr, 2, 100);
+    tr.maintain(200);
+    transport.invalidateStream(rejected);
+    transport.invalidateStream(rejected);
+    try t.expectEqual(1, ch.active);
+    try t.expectEqual(1, tr.pushes.streams.count());
+    const event = tr.receiveImpl().?.event;
+    try t.expectEqual(other, event.stream_id);
+    try t.expectEqual(.stream_reset, event.kind);
+    tr.releaseRecvImpl(event);
+    try t.expect(tr.receiveImpl() == null);
+    try t.expectEqual(0, pending);
+    try t.expectEqual(0, ch.active);
+
+    const next = try trackPush(&tr, 1, 201);
+    transport.invalidateStream(rejected);
+    try t.expectEqual(1, ch.active);
+    transport.invalidateStream(next);
+    try t.expectEqual(0, ch.active);
+}
+
 test "expiry visits mixed push ages exactly once and keeps fresh streams" {
     const t = std.testing;
     var pending: usize = 0;
@@ -219,7 +249,8 @@ test "expiry visits mixed push ages exactly once and keeps fresh streams" {
     tr.maintain(200);
     try t.expectEqual(1, pending);
     var count: usize = 0;
-    while (try tr.receiveImpl()) |recv| {
+    while (tr.receiveImpl()) |result| {
+        const recv = result.event;
         defer tr.releaseRecvImpl(recv);
         try t.expectEqual(.stream_reset, recv.kind);
         try t.expect(recv.peer_initiated);
@@ -230,7 +261,7 @@ test "expiry visits mixed push ages exactly once and keeps fresh streams" {
     for (tr.pushes.streams.values()) |stream| try t.expectEqual(101, stream.seen_ms);
     try t.expectEqual(0, pending);
     tr.maintain(201);
-    while (try tr.receiveImpl()) |recv| tr.releaseRecvImpl(recv);
+    while (tr.receiveImpl()) |result| tr.releaseRecvImpl(result.event);
     try t.expectEqual(0, ch.active);
     try t.expectEqual(0, pending);
 }
@@ -272,7 +303,8 @@ fn exerciseReconnect(reconnect_first: bool) !void {
     try t.expectEqual(0, probe.count);
     try t.expectError(error.ConnectionFailed, tr.sendStreamImpl(null, open, true));
     var seen = std.StaticBitSet(count).initEmpty();
-    while (try tr.receiveImpl()) |event| {
+    while (tr.receiveImpl()) |result| {
+        const event = result.event;
         defer tr.releaseRecvImpl(event);
         try t.expectEqual(0, probe.count);
         const index: usize = @intCast((event.stream_id >> 1) - 1);
@@ -337,8 +369,8 @@ fn checkOneWayAdmission(allocator: std.mem.Allocator) !void {
         return err;
     };
     try t.expectEqual(1, ch.client.stats().outgoing);
-    try t.expectEqual(id, (try tr.receiveImpl()).?.stream_id);
-    try t.expect(try tr.receiveImpl() == null);
+    try t.expectEqual(id, tr.receiveImpl().?.event.stream_id);
+    try t.expect(tr.receiveImpl() == null);
 }
 
 test "a rejected one-way OPEN cannot leave a publication in the writer queue" {
@@ -372,7 +404,8 @@ test "cancelled notifications do not consume the next batch of local FINs" {
         } else try live.putNoClobber(t.allocator, id, {});
     }
     try t.expectEqual(live.count(), tr.completed.count());
-    while (try tr.receiveImpl()) |event| {
+    while (tr.receiveImpl()) |result| {
+        const event = result.event;
         defer tr.releaseRecvImpl(event);
         try t.expect(live.remove(event.stream_id));
         try t.expect(event.is_fin and event.data.len == 0);
@@ -380,4 +413,43 @@ test "cancelled notifications do not consume the next batch of local FINs" {
     try t.expectEqual(0, live.count());
     try t.expectEqual(0, pending);
     try t.expectEqual(0, ch.active);
+}
+
+test "a queued push tail wins over its broker idle sweep" {
+    defer @import("client.zig").shutdownLibrary();
+    const t = std.testing;
+    var pending: usize = 0;
+    var ch = testChannel(&pending);
+    defer ch.client.deinit();
+    var tr = testTransport(&ch);
+    defer tr.deinit();
+    const handle = try trackPush(&tr, 1, 0);
+    var buf: [32]u8 = undefined;
+    var encoder = protocol.codec.FrameEncoder.init(&buf);
+    const tail = try encoder.encodeData(.last(), "tail");
+    const Message = @import("client.zig").Message;
+    const msg = try t.allocator.create(Message);
+    {
+        errdefer t.allocator.destroy(msg);
+        msg.* = .{
+            .owner = &ch.client,
+            .payload = try @TypeOf(msg.payload).forTest(tail),
+            .address = .{ .route = tr.token, .destination = .{ .push = tr.pushes.streams.keys()[0] } },
+        };
+    }
+    ch.client.rx.add(tail.len);
+    tr.enqueue(msg);
+    tr.maintain(100);
+    const event = tr.receiveImpl().?.event;
+    {
+        defer tr.releaseRecvImpl(event);
+        try t.expectEqual(.data, event.kind);
+        try t.expectEqual(handle, event.stream_id);
+        try t.expect(event.is_fin);
+        try t.expectEqualSlices(u8, tail, event.data);
+    }
+    try t.expect(tr.receiveImpl() == null);
+    try t.expectEqual(0, pending);
+    try t.expectEqual(0, ch.active);
+    try t.expectEqual(0, ch.client.rx.messages);
 }

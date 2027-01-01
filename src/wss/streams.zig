@@ -8,9 +8,12 @@ pub const Streams = struct {
     client: ?u64 = null,
     server: ?u64 = null,
 
+    pub fn claimed(self: *const Streams, id: u64) bool {
+        return id <= (self.client orelse return false);
+    }
+
     pub fn claim(self: *Streams, id: u64) bool {
-        if (StreamType.fromStreamId(id) != .client_bidi) return false;
-        if (self.client) |previous| if (id <= previous) return false;
+        if (StreamType.fromStreamId(id) != .client_bidi or self.claimed(id)) return false;
         self.client = id;
         return true;
     }

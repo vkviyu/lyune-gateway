@@ -178,7 +178,11 @@ func upload(ctx context.Context, c *client.Client, meta []byte, content io.Reade
 
 ## 低级流与频道数据报
 
-需要自行读写帧时，通过 `c.OpenBidiStream(ctx)` 开流。申请成功后及时写完 OPEN 或取消两个方向。WSS 按流号顺序提交完整 OPEN，各流的 DATA 可以交错。`c.AcceptStream(ctx)` 用于手动接收主动流，请勿与 `OnPush`、`OnPushStream` 或 `OnControl` 同时使用。低级流的 context 只约束申请或接收操作，后续可用 `SetReadDeadline` 和 `SetWriteDeadline` 分设读写截止时间，或用 `SetDeadline` 同时设置。需要中止某个方向时调用 `CancelRead` 或 `CancelWrite`。读完推送需用 `Close` 返回空 FIN。
+需要自行读写帧时，通过 `c.OpenBidiStream(ctx)` 开流。申请成功后及时写完 OPEN 或取消两个方向。WSS 按流号顺序提交完整 OPEN，各流的 DATA 可以交错。首次写入前调用 `CancelRead` 仍可上传，SDK 会在发送第一段数据之前发送 STOP。若预留后直接取消两个方向，则不发送任何记录。`c.AcceptStream(ctx)` 用于手动接收主动流，请勿与 `OnPush`、`OnPushStream` 或 `OnControl` 同时使用。低级流的 context 只约束申请或接收操作，后续可用 `SetReadDeadline` 和 `SetWriteDeadline` 分设读写截止时间，或用 `SetDeadline` 同时设置。需要中止某个方向时调用 `CancelRead` 或 `CancelWrite`。读完推送需用 `Close` 返回空 FIN。
+
+低级流接口 `ExchangeOnStream`、`ExchangeStreamBody` 和 `SendNoResponseOnStream` 与 `Stream.RecvFrame` 共用[响应读取逻辑](../validation/sdk/client/stream.go)。需要响应时，直接收到空 FIN 会返回 `io.ErrUnexpectedEOF`。单向请求可以空 FIN 成功。拒绝帧必须带应用 EOF，随后读到传输 FIN 才能作为完整的网关拒绝处理。`ExchangeOnStream` 和 `ExchangeStreamBody` 保留原始响应头，业务接口和单向发送接口将完整拒绝转为 `*GatewayError`。
+
+`ExchangeStreamBody` 的聚合上限为 `client.DefaultMessageLimit`（8 MiB），超过时返回 `protocol.ErrMessageTooLarge`，不交付部分响应。该函数不读取 `Client` 的 `MaxMessageBytes` 设置。大响应可用 `RequestTo` 增量写入，或通过 `RequestStream` 逐帧消费。
 
 `client.DialConn` 专用于 QUIC，按目的地址选择 udp4 或 udp6，拨号失败或会话结束后释放 UDP 套接字。WSS 上 `c.Conn()` 返回 `nil`，`c.ActiveConn()` 返回 `client.ErrNotQUIC`。WSS 信封编解码见 [protocol/wss.go](../validation/sdk/protocol/wss.go)。
 
@@ -251,6 +255,8 @@ app.HandleStream(1, 4, func(ctx context.Context, x *backend.Exchange) error {
 | `JoinGroup`、`LeaveGroup` | 传入组 ID 和连接 token 列表，异步更新网关成员关系 |
 | `KickOff`、`KickOffWithReport` | 传入认证上下文中的 128 位连接 token。后者返回未命中的 token。离线事件代表准入已撤销，QUIC 关闭期间原 token 仍可能被定位，直到连接槽位释放 |
 | `SendFrames` | 调用者提供完整 OPEN/DATA 序列。报告位设在 OPEN 上，回报为终结 DATA。流式推送在 OPEN 阶段结算目标 |
+
+`Peer.SendFrames` 在提交前逐帧校验。`Frame.ValidatePushOpen` 检查目的地、响应模式和列表长度，直接返回目标数。用户或群列表后面可以附带业务负载，连接控制的令牌列表必须恰好占满剩余字节。`JoinGroup` 和 `LeaveGroup` 不支持回报。仅单帧组播可以设置 `FlagUnreliable`。Direct 回报须以单个 DATA 的 EOF 和传输 FIN 结束，两者可以分开到达。
 
 **控制消息的节点范围**。后端应随连接令牌保存所属网关的 `Peer` 回程。向多个节点的连接发送 `JoinGroup`、`LeaveGroup` 或 `KickOff` 时，按所属节点分批调用对应的 `Peer`。网关只在本节点的 Worker 间转交这三种控制消息。无回报调用成功仅表示控制帧已提交。`KickOffWithReport` 可查询网关未受理的令牌，跨 Worker 入队后仍需等待目标 Worker 执行。详见[下行控制契约](protocol_design.md#72-下行)。
 

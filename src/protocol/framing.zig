@@ -42,16 +42,14 @@ pub const Spill = std.ArrayList(u8);
 
 /// 把 data 切成完整帧逐个交给 onFrame，未构成整帧的尾部留在 spill 里。
 ///
-/// onFrame 返回 false 表示"这条流不用再往下处理了"（例如刚处理完 disconnect
+/// 接收方实现 onFrame(frame) !bool。错误向上传播，返回 false 表示"这条流不用再往下处理了"（例如刚处理完 disconnect
 /// 控制帧），drain 立即停止并丢弃本次剩余字节。
 ///
 /// 调用约定：onFrame 期间不得释放 spill 或它所属的连接上下文。解出的帧指向
 /// spill 或 data 内部，提前释放会让后续迭代读到已释放内存。需要关闭连接时
 /// 应当置位标志并返回 false，等本函数返回后再真正关闭。
 pub fn drainFrames(
-    comptime Ctx: type,
-    ctx: *Ctx,
-    comptime onFrame: fn (*Ctx, codec.Frame) bool,
+    sink: anytype,
     spill: *Spill,
     allocator: std.mem.Allocator,
     data: []const u8,
@@ -62,20 +60,20 @@ pub fn drainFrames(
     // 慢路径：先把上次留下的残帧补齐，补齐后它是唯一需要拷贝的帧。
     if (spill.items.len > 0) {
         const pending = try completePending(spill, allocator, data, max_frame_size) orelse return;
-        const keep_going = onFrame(ctx, .{
+        const keep_going = sink.onFrame(.{
             .header = pending.header,
             .body = spill.items[pending.header.headerSize()..],
             .bytes = spill.items,
         });
         spill.clearRetainingCapacity();
-        if (!keep_going) return;
+        if (!try keep_going) return;
         rest = data[pending.consumed..];
     }
 
     // 快路径：就地扫描，完整帧直接交出去，不复制。
     var scanner = codec.FrameScanner{ .data = rest, .max_frame_size = max_frame_size };
     while (try scanner.next()) |parsed| {
-        if (!onFrame(ctx, parsed)) return;
+        if (!try sink.onFrame(parsed)) return;
     }
 
     const leftover = scanner.remainder();
@@ -103,41 +101,21 @@ fn completePending(
     data: []const u8,
     max_frame_size: usize,
 ) !?Completed {
-    const frame_type = try FrameType.decode(spill.items[0]);
-    if (frame_type == .datagram) return error.DatagramOnStream;
-    const header_size = frame_type.headerSize();
+    var rest = data;
+    const kind = try FrameType.decodeStream(spill.items[0]);
+    if (!try fillTo(spill, allocator, &rest, kind.headerSize())) return null;
+    const header = try FrameHeader.decodeBounded(spill.items, max_frame_size);
+    if (!try fillTo(spill, allocator, &rest, header.frameSize())) return null;
+    return .{ .consumed = data.len - rest.len, .header = header };
+}
 
-    var consumed: usize = 0;
-
-    // 帧头还没齐：先补到 header_size，否则算不出这一帧有多长。
-    if (spill.items.len < header_size) {
-        // 取「还差多少字节」与「这次一共来了多少字节」的较小值：
-        //   - data 不够补齐帧头 -> take = data.len，全部吃进来，下一行返回 null 等下次
-        //   - data 有余 -> take = 缺口，只补到帧头刚好齐，多余字节留给后面的步骤
-        // 两个方向都不能省：前者会切片越界，后者会破坏"spill 恰好一帧"的不变量。
-        const take = @min(header_size - spill.items.len, data.len);
-        try spill.appendSlice(allocator, data[0..take]);
-        consumed += take;
-        if (spill.items.len < header_size) return null;
-    }
-
-    // 帧头齐了就能定长。这里顺带完成保留位与目的地校验，非法帧不会先被攒起来。
-    const header = try codec.parseHeader(spill.items[0..header_size]);
-    const total = header.frameSize();
-    if (total > max_frame_size) return error.FrameTooLarge;
-
-    if (spill.items.len < total) {
-        // 同一个取法换到正文阶段：「还差多少才够一整帧」对「data 里还剩多少没吃」。
-        //
-        // 这里绝不能多取。补齐后 spill.items 会被整体当成一帧交给上层并原样转发给
-        // 后端（见 drainFrames），多一个字节就成了"一帧 + 尾随字节"，也就是帧走私。
-        const take = @min(total - spill.items.len, data.len - consumed);
-        try spill.appendSlice(allocator, data[consumed..][0..take]);
-        consumed += take;
-        if (spill.items.len < total) return null;
-    }
-
-    return .{ .consumed = consumed, .header = header };
+/// Only take the missing prefix. Leave following frames on the caller's slice.
+fn fillTo(spill: *Spill, allocator: std.mem.Allocator, rest: *[]const u8, size: usize) !bool {
+    if (spill.items.len >= size) return true;
+    const n = @min(size - spill.items.len, rest.len);
+    try spill.appendSlice(allocator, rest.*[0..n]);
+    rest.* = rest.*[n..];
+    return spill.items.len == size;
 }
 
 // ============================================================================
@@ -163,12 +141,10 @@ const Collector = struct {
         self.frames.deinit(self.allocator);
     }
 
-    fn onFrame(self: *Collector, parsed: codec.Frame) bool {
-        const copy = self.allocator.dupe(u8, parsed.bytes) catch return false;
-        self.frames.append(self.allocator, copy) catch {
-            self.allocator.free(copy);
-            return false;
-        };
+    pub fn onFrame(self: *Collector, parsed: codec.Frame) !bool {
+        const copy = try self.allocator.dupe(u8, parsed.bytes);
+        errdefer self.allocator.free(copy);
+        try self.frames.append(self.allocator, copy);
         if (self.stop_after) |limit| return self.frames.items.len < limit;
         return true;
     }
@@ -186,11 +162,31 @@ test "aligned frames are dispatched without touching the spill buffer" {
     var spill: Spill = .{ .items = &.{}, .capacity = 0 };
     defer spill.deinit(allocator);
 
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, one, codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, one, codec.MAX_FRAME_SIZE);
 
     try std.testing.expectEqual(@as(usize, 1), collector.frames.items.len);
     // 帧边界对齐时不应该有任何堆分配：这是热路径的性能前提。
     try std.testing.expectEqual(@as(usize, 0), spill.capacity);
+}
+
+test "sink errors propagate and a rejected frame is never retained for replay" {
+    const Reject = struct {
+        pub fn onFrame(_: *@This(), _: codec.Frame) error{Rejected}!bool {
+            return error.Rejected;
+        }
+    };
+    const t = std.testing;
+    var sink = Reject{};
+    var buf: [32]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const bytes = try encoder.encodeData(.last(), "payload");
+    var spill: Spill = .empty;
+    defer spill.deinit(t.allocator);
+    for (0..bytes.len) |split| {
+        try drainFrames(&sink, &spill, t.allocator, bytes[0..split], codec.MAX_FRAME_SIZE);
+        try t.expectError(error.Rejected, drainFrames(&sink, &spill, t.allocator, bytes[split..], codec.MAX_FRAME_SIZE));
+        try t.expectEqual(0, spill.items.len);
+    }
 }
 
 test "a frame split across callbacks is reassembled exactly once" {
@@ -207,7 +203,7 @@ test "a frame split across callbacks is reassembled exactly once" {
 
     // 逐字节喂入，最坏情况：连帧头都被切成 8 段。
     for (one) |byte| {
-        try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, &.{byte}, codec.MAX_FRAME_SIZE);
+        try drainFrames(&collector, &spill, allocator, &.{byte}, codec.MAX_FRAME_SIZE);
     }
 
     try std.testing.expectEqual(@as(usize, 1), collector.frames.items.len);
@@ -229,10 +225,10 @@ test "a straddling DATA frame is reassembled with the shorter header" {
     defer spill.deinit(allocator);
 
     // 切在帧头中间：此时 spill 里只有 2 个字节，长度信息还没到齐。
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, one[0..2], codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, one[0..2], codec.MAX_FRAME_SIZE);
     try std.testing.expectEqual(@as(usize, 0), collector.frames.items.len);
 
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, one[2..], codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, one[2..], codec.MAX_FRAME_SIZE);
     try std.testing.expectEqual(@as(usize, 1), collector.frames.items.len);
     try std.testing.expectEqualSlices(u8, one, collector.frames.items[0]);
 }
@@ -258,10 +254,10 @@ test "frames following a straddling frame stay on the zero-copy path" {
 
     // 第一次只给出第一帧的一部分，第二次给出剩余部分 + 完整的第二帧。
     const split = first_len - 3;
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, stream[0..split], codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, stream[0..split], codec.MAX_FRAME_SIZE);
     try std.testing.expectEqual(@as(usize, 0), collector.frames.items.len);
 
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, stream[split..total], codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, stream[split..total], codec.MAX_FRAME_SIZE);
     try std.testing.expectEqual(@as(usize, 2), collector.frames.items.len);
     // spill 只承载过那个跨界帧；第二帧是直接从入参切片上就地扫描出来的。
     try std.testing.expectEqual(@as(usize, 0), spill.items.len);
@@ -279,7 +275,7 @@ test "malformed header aborts the stream instead of resyncing" {
     const garbage: [OPEN_HEADER_SIZE]u8 = @splat(0x5A);
     try std.testing.expectError(
         error.UnknownFrameType,
-        drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, &garbage, codec.MAX_FRAME_SIZE),
+        drainFrames(&collector, &spill, allocator, &garbage, codec.MAX_FRAME_SIZE),
     );
 }
 
@@ -293,13 +289,13 @@ test "a violation inside the spill is caught while completing the frame" {
     defer spill.deinit(allocator);
 
     // 先喂一个合法的 DATA 首字节，让它进 spill。
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, &.{0x01}, codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, &.{0x01}, codec.MAX_FRAME_SIZE);
     try std.testing.expectEqual(@as(usize, 1), spill.items.len);
 
     // 再喂一个把保留位置满的 flags 字节：补齐帧头后必须当场判违规。
     try std.testing.expectError(
         error.ReservedBitsSet,
-        drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, &.{ 0xFF, 0x00, 0x00 }, codec.MAX_FRAME_SIZE),
+        drainFrames(&collector, &spill, allocator, &.{ 0xFF, 0x00, 0x00 }, codec.MAX_FRAME_SIZE),
     );
 }
 
@@ -318,8 +314,34 @@ test "an oversized frame is rejected from its header alone" {
     // 上限压到比这一帧还小：必须在帧头阶段就拒绝，而不是先把 Body 攒起来。
     try std.testing.expectError(
         error.FrameTooLarge,
-        drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, one, OPEN_HEADER_SIZE + 4),
+        drainFrames(&collector, &spill, allocator, one, OPEN_HEADER_SIZE + 4),
     );
+}
+
+test "stream size and type checks agree across all header splits" {
+    const t = std.testing;
+    var collector = Collector.init(t.allocator);
+    defer collector.deinit();
+    var spill: Spill = .empty;
+    defer spill.deinit(t.allocator);
+    var buf: [64]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    for ([_]bool{ true, false }) |open| {
+        const bytes = if (open)
+            try encoder.encodeOpen(.service, RouteId.init(1, 1), .required, .last(), "body")
+        else
+            try encoder.encodeData(.last(), "body");
+        const size = if (open) OPEN_HEADER_SIZE else DATA_HEADER_SIZE;
+        for (0..size) |i| {
+            spill.clearRetainingCapacity();
+            try drainFrames(&collector, &spill, t.allocator, bytes[0..i], bytes.len - 1);
+            try t.expectError(error.FrameTooLarge, drainFrames(&collector, &spill, t.allocator, bytes[i..size], bytes.len - 1));
+            try t.expect(spill.items.len <= size);
+        }
+    }
+    spill.clearRetainingCapacity();
+    try t.expectError(error.DatagramOnStream, drainFrames(&collector, &spill, t.allocator, &.{@intFromEnum(FrameType.datagram)}, codec.MAX_FRAME_SIZE));
+    try t.expectEqual(0, collector.frames.items.len);
 }
 
 test "onFrame can stop the drain and leave the rest unprocessed" {
@@ -342,6 +364,6 @@ test "onFrame can stop the drain and leave the rest unprocessed" {
     var spill: Spill = .{ .items = &.{}, .capacity = 0 };
     defer spill.deinit(allocator);
 
-    try drainFrames(Collector, &collector, Collector.onFrame, &spill, allocator, stream[0..total], codec.MAX_FRAME_SIZE);
+    try drainFrames(&collector, &spill, allocator, stream[0..total], codec.MAX_FRAME_SIZE);
     try std.testing.expectEqual(@as(usize, 1), collector.frames.items.len);
 }

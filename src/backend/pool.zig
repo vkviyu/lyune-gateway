@@ -14,15 +14,11 @@ const SlotArena = @import("receive.zig").SlotArena;
 
 /// 池的容量配置。
 pub const Config = struct {
-    /// 本 Worker 允许的后端连接总数上限。
-    ///
-    /// 它同时是 cnx 索引的容量。超限时建连明确失败，而不是让索引退化成线性扫描。
-    max_conns: usize = 512,
-    /// 共享接收池的槽位总数。
-    ///
-    /// 默认 4096 × 2 KiB = **8 MiB，整个 Worker 一共**。对比早先的"每条连接 2 MiB"，
-    /// 600 条连接是 1.2 GiB → 8 MiB。
-    recv_slots: usize = 4096,
+    /// 启动和热加载共用连接上限，测试可单独指定更小的池。
+    pub const default_max_conns: usize = 512;
+    max_conns: usize = default_max_conns,
+    /// 由 runtime.backend_receive_slots_per_worker 指定，默认值只在配置层维护。
+    recv_slots: usize,
     /// 单条连接最多能占用的槽位数。
     ///
     /// 没有它，一个卡住不取的后端会把共享池吃干，把所有其他后端的响应一起拖死
@@ -173,12 +169,12 @@ pub const BackendPool = struct {
         return client;
     }
 
-    /// 分配一个 Worker 内唯一的连接 id。
-    pub fn allocConnId(self: *BackendPool) Error!u16 {
-        if (self.next_conn_id == std.math.maxInt(u16)) return Error.TooManyConnections;
-        const id = self.next_conn_id;
-        self.next_conn_id += 1;
-        return id;
+    /// 每条直连路由一次领取连续的编号。失败不消耗任何编号。
+    pub fn reserveConnIds(self: *BackendPool, count: usize) Error!u16 {
+        const first = self.next_conn_id;
+        if (count > std.math.maxInt(u16) - first) return Error.TooManyConnections;
+        self.next_conn_id += @intCast(count);
+        return first;
     }
 
     /// 把一条已建立的 QUIC 连接登记到索引上。

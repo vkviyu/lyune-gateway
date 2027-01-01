@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/sequence"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
@@ -94,6 +95,54 @@ func TestPeerValidatesBeforeDispatch(t *testing.T) {
 	cancel()
 	if err := peer.Push(ctx, many, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestPushBodiesCheckedBeforeDispatch(t *testing.T) {
+	peer := NewPeer("test", func(context.Context, []*protocol.Frame) (*protocol.Frame, error) {
+		t.Fatal("malformed push reached the transport")
+		return nil, nil
+	})
+	for _, tc := range []struct {
+		kind       protocol.DestKind
+		group, key uint8
+		body       []byte
+	}{
+		{protocol.DestPeer, 0, 0, nil},
+		{protocol.DestMulticast, 0, 0, []byte{0, 1, 9}},
+		{protocol.DestGateway, 1, protocol.ControlKickOff, []byte{0, 0}},
+		{protocol.DestGateway, 0, protocol.ControlKickOff, []byte{0, 0, 1}},
+		{protocol.DestGateway, 0, protocol.ControlJoinGroup, make([]byte, 9)},
+		{protocol.DestGateway, 0, protocol.ControlLeaveGroup, make([]byte, 11)},
+	} {
+		f, err := protocol.NewOpen(tc.kind, tc.group, tc.key, protocol.ResponseNone, protocol.FlagEOF, tc.body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peer.SendFrames(t.Context(), f); err == nil {
+			t.Fatalf("accepted invalid push %+v", tc)
+		}
+	}
+}
+
+func TestDirectReportEndsAtTransportFIN(t *testing.T) {
+	f, err := protocol.NewData(protocol.FlagEOF, []byte{0, 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := protocol.MarshalFrame(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDeliveryReport(bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDeliveryReport(bytes.NewReader(append(data, 0))); !errors.Is(err, sequence.ErrTrailingBytes) {
+		t.Fatalf("accepted bytes after report: %v", err)
+	}
+	data[1] = 0
+	if _, err := readDeliveryReport(bytes.NewReader(data)); err == nil {
+		t.Fatal("accepted unfinished report")
 	}
 }
 

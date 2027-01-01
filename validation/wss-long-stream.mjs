@@ -4,12 +4,9 @@
 // 持续超过 120 秒；它的静默 sibling 在 60 秒回收且 75 秒迟到 DATA 不得误伤活跃流。
 
 import crypto from "node:crypto";
-import {
-  WssValidationClient,
-  dataFrame,
-  decodeFrames,
-  openBytesFrame,
-} from "./wss-smoke.mjs";
+import { WssValidationClient } from "./support/wss-client.mjs";
+import { dataFrame, decodeFrames, openBytesFrame } from "./support/wss-codec.mjs";
+import { authenticate } from "./support/im-fixture.mjs";
 
 const client = new WssValidationClient();
 const password = "Wss-long-valid-password-2026";
@@ -19,7 +16,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 try {
   await client.connect();
-  const session = await client.authenticate(username, password, "register");
+  const session = await authenticate(client, username, password, "register");
   const started = Date.now();
   const activeChunks = [];
 

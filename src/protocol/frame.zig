@@ -81,6 +81,13 @@ pub const FrameType = enum(u8) {
         };
     }
 
+    /// Datagram headers encode a channel in place of the stream flags.
+    pub fn decodeStream(byte: u8) FrameError!FrameType {
+        const kind = try decode(byte);
+        if (kind == .datagram) return error.DatagramOnStream;
+        return kind;
+    }
+
     /// 白名单解码；未定义取值一律拒绝。
     pub fn decode(byte: u8) FrameError!FrameType {
         return switch (byte) {
@@ -434,10 +441,7 @@ pub const FrameHeader = struct {
     pub fn decode(buf: []const u8) FrameError!FrameHeader {
         if (buf.len < 1) return error.BufferTooSmall;
 
-        const frame_type = try FrameType.decode(buf[0]);
-        // datagram 不经过分帧路径：它没有 body_len 字段，2 字节头的第 2 个字节
-        // 是通道号。出现在流上说明对端把两条通路搞混了。
-        if (frame_type == .datagram) return error.DatagramOnStream;
+        const frame_type = try FrameType.decodeStream(buf[0]);
         if (buf.len < frame_type.headerSize()) return error.BufferTooSmall;
 
         const flags = try Flags.decode(buf[1]);
@@ -457,6 +461,13 @@ pub const FrameHeader = struct {
             header.group = buf[6];
             header.route_key = buf[7];
         }
+        return header;
+    }
+
+    /// The size limit includes the header and is checked before buffering a body.
+    pub fn decodeBounded(buf: []const u8, limit: usize) FrameError!FrameHeader {
+        const header = try decode(buf);
+        if (header.frameSize() > limit) return error.FrameTooLarge;
         return header;
     }
 
@@ -495,6 +506,31 @@ pub const FrameHeader = struct {
         return @enumFromInt(self.route_key);
     }
 
+    /// 下行推送的 OPEN 契约。回报由 report 单独请求，不能要求普通业务响应。
+    /// 不可靠投递只有一份负载，不能用它开启可靠的多帧会话。
+    pub fn isPushOpen(self: FrameHeader) bool {
+        if (!self.isOpen() or self.response_mode != .none) return false;
+        if (self.flags.unreliable) return self.dest_kind == .multicast and self.isLast();
+        return switch (self.dest_kind) {
+            .service => false,
+            .peer, .multicast => true,
+            .gateway => self.isLast() and switch (self.controlType() orelse return false) {
+                .kick_off => true,
+                .join_group, .leave_group => !self.flags.report,
+                else => false,
+            },
+        };
+    }
+
+    /// Return a peer-delivery header without modifying the borrowed input.
+    pub fn withRealmHint(self: FrameHeader, realm: u16) ?FrameHeader {
+        if (self.realmHint() == null) return null;
+        var header = self;
+        header.group = @truncate(realm >> 8);
+        header.route_key = @truncate(realm);
+        return header;
+    }
+
     /// `.peer` / `.multicast` 的 OPEN 上，`group + route_key` 那两字节承载的隔离域。
     ///
     /// 这两字节在这两种目的地下本来就是保留的（`hasRouteKey()` 为 false），而
@@ -504,8 +540,7 @@ pub const FrameHeader = struct {
     /// 是保留字节，网关不读它：客户端连接的 realm 由 SNI 定（§12.3），后端连接的
     /// realm 由注册表键定。允许它们自称 realm 就等于把隔离边界交给帧内容。
     pub fn realmHint(self: FrameHeader) ?u16 {
-        if (self.frame_type != .open) return null;
-        if (self.dest_kind.hasRouteKey()) return null;
+        if (!self.isPushOpen() or self.dest_kind.hasRouteKey()) return null;
         return (@as(u16, self.group) << 8) | self.route_key;
     }
 };
@@ -689,6 +724,23 @@ test "peer and multicast reuse the reserved route bytes as a realm hint" {
     try std.testing.expectEqual(@as(?u16, null), FrameHeader.initControl(.heartbeat, 0).realmHint());
     // DATA 上不重复目的地，因此也没有 realm 提示。
     try std.testing.expectEqual(@as(?u16, null), FrameHeader.initData(.{}, 0).realmHint());
+}
+
+test "only push OPENs carrying delivery targets can cross a peer link" {
+    const t = std.testing;
+    const multicast = FrameHeader.initOpen(.multicast, .{}, .none, .{ .unreliable = true, .eof = true, .report = true }, 0);
+    try t.expect(multicast.isPushOpen());
+    try t.expectEqual(42, multicast.withRealmHint(42).?.realmHint().?);
+    try t.expect(FrameHeader.initOpen(.multicast, .{}, .none, .{ .unreliable = true }, 0).realmHint() == null);
+    try t.expect(FrameHeader.initOpen(.peer, .{}, .required, .last(), 0).realmHint() == null);
+    for (0..256) |byte| {
+        const ctrl: ControlType = @enumFromInt(byte);
+        var h = FrameHeader.initControl(ctrl, 0);
+        try t.expectEqual(ctrl == .kick_off or ctrl == .join_group or ctrl == .leave_group, h.isPushOpen());
+        try t.expect(h.withRealmHint(7) == null);
+        h.flags.report = true;
+        try t.expectEqual(ctrl == .kick_off, h.isPushOpen());
+    }
 }
 
 test "client control permissions cover all 256 wire values and reject unknown codes" {

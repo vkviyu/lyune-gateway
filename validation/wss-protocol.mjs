@@ -5,12 +5,9 @@
 // 关联、无响应模式和方向取消都与 Raw QUIC 保持相同的业务可观察语义。
 
 import crypto from 'node:crypto'
-import {
-  WssValidationClient,
-  dataFrame,
-  decodeFrames,
-  openBytesFrame,
-} from './wss-smoke.mjs'
+import { WssValidationClient } from './support/wss-client.mjs'
+import { dataFrame, decodeFrames, openBytesFrame } from './support/wss-codec.mjs'
+import { authenticate } from './support/im-fixture.mjs'
 
 const client = new WssValidationClient()
 const password = 'Wss-protocol-valid-password-2026'
@@ -46,7 +43,7 @@ try {
   const pingBody = `wss-ping-${crypto.randomBytes(3).toString('hex')}`
   assertPong(await client.exchange(openBytesFrame(0, 0, 0x02, 0, pingBody)), pingBody)
 
-  const session = await client.authenticate(username, password, 'register')
+  const session = await authenticate(client, username, password, 'register')
 
   // M3：单帧 service echo。
   const single = await client.exchange(openBytesFrame(1, 1, 0, 0, 'single'))

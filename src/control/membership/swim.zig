@@ -167,7 +167,11 @@ pub const Swim = struct {
         };
         // 生产端每次启动注入新种子。重启后的首次 join 和探测不再总从 1 开始，
         // 模拟器仍可用固定种子重现完全相同的发送序列。
-        if (config.secret.len != 0) self.seq_counter = self.rng.random().int(u32);
+        if (config.secret.len != 0) {
+            self.seq_counter = self.rng.random().int(u32);
+            // 静态种子占用 0。为以同一地址快速重启的进程选新起点，保留上半区用于反驳。
+            self.incarnation = self.rng.random().intRangeAtMost(u32, 2, std.math.maxInt(u31));
+        }
         // 把自己的 alive 事件放进传播队列：新节点向种子发起首次探测时，
         // 对方就能从搭载事件里学到我们的 node_id 与地址（最小化的接入通告）。
         try self.queueGossip(self.selfEvent(.alive));
@@ -200,18 +204,18 @@ pub const Swim = struct {
     pub fn leave(self: *Swim) !void {
         if (self.has_left) return;
         self.has_left = true;
-        self.incarnation +%= 1;
+        self.incarnation +|= 1;
         const event = self.selfEvent(.left);
         try self.queueGossip(event);
-        // 用一次控制消息立即把 left 带给当前成员，而不是等待下一轮探测。
+        // 逐个通知不消耗 gossip 的重传预算，最后一个成员也必须收到 left。
+        const notice = gossip.Packet{ .kind = .ack, .sender = self.config.node_id, .seq = 0, .target = 0, .events = &.{event} };
         var it = self.table.iterator();
         while (it.next()) |member| {
-            if (member.status != .left) try self.send(.ack, self.config.node_id, 0, 0, member.address);
+            if (member.status != .left) try self.emit(member.address, notice);
         }
     }
 
-    /// 注入静态种子成员（配置的 seeds 列表）。incarnation 从 0 起，
-    /// 与对方节点的初始 incarnation 一致，保证怀疑/反驳的比较基准对齐。
+    /// 静态种子只有地址，首次收到对方声明后才能知道它的 incarnation。
     pub fn addPeer(self: *Swim, node_id: NodeId, address: net.Address) !void {
         if (node_id == self.config.node_id) return error.InvalidNodeId;
         const member: membership.Member = .{
@@ -277,31 +281,24 @@ pub const Swim = struct {
 
     /// 推进在途探测：直接超时 → 发起间接探测；周期结束仍无应答 → 断言 suspect。
     fn driveProbe(self: *Swim, now_ms: u64) !void {
-        if (self.probe == null) return;
-        const probe = &self.probe.?;
-
-        if (!probe.indirect_sent and now_ms >= probe.direct_deadline) {
-            probe.indirect_sent = true;
-            try self.sendIndirectProbes(probe.target, probe.seq);
+        const probe = self.probe orelse return;
+        if (now_ms < probe.period_deadline) {
+            if (probe.indirect_sent or now_ms < probe.direct_deadline) return;
+            self.probe.?.indirect_sent = true;
+            return self.sendIndirectProbes(probe.target, probe.seq);
         }
 
-        if (now_ms >= probe.period_deadline) {
-            const target = probe.target;
-            // 注意：置空后 probe 指针即失效，后续只使用局部拷贝的 target。
-            self.probe = null;
-            self.penalizeHealth();
-            const member = self.table.get(target) orelse return;
-            if (member.status == .alive) {
-                // 直接与间接探测全部失败：本地断言 suspect，等待对方反驳或超时判死。
-                try self.applyEvent(now_ms, .{
-                    .node_id = member.node_id,
-                    .status = .suspect,
-                    .incarnation = member.incarnation,
-                    .address = member.address,
-                });
-                try self.sendBuddyNotification(member);
-            }
-        }
+        self.probe = null;
+        self.penalizeHealth();
+        const member = self.table.get(probe.target) orelse return;
+        if (member.status != .alive) return;
+        try self.applyEvent(now_ms, .{
+            .node_id = member.node_id,
+            .status = .suspect,
+            .incarnation = member.incarnation,
+            .address = member.address,
+        });
+        try self.sendBuddyNotification(member);
     }
 
     /// 0 留给无在途请求的 buddy 通知和 left 广播。
@@ -472,6 +469,11 @@ pub const Swim = struct {
         };
         _ = try self.table.upsert(member);
 
+        // 探测只属于发起时的那一代，不能让旧超时怀疑刚重启的节点。
+        if (self.probe) |probe| {
+            if (probe.target == member.node_id and
+                (!member.isForwardable() or member.incarnation != current.?.incarnation)) self.probe = null;
+        }
         self.suspicions[event.node_id] = if (event.status == .suspect)
             Suspicion.start(now_ms, self.suspicionTimeout(), source orelse self.config.node_id)
         else
@@ -486,26 +488,17 @@ pub const Swim = struct {
     }
 
     fn handleSelfEvent(self: *Swim, event: codec.Event) !void {
-        if (self.has_left) return;
-        if (event.status == .suspect or event.status == .dead or event.status == .left) self.penalizeHealth();
-        switch (event.status) {
-            .alive => {
-                // 比自己 incarnation 还高的 alive 断言：说明存在 node_id 冲突的克隆节点。
-                // 纯状态机无法终止进程，这里抬高自己的 incarnation 重申身份；
-                // 运行器（后续步骤）应监控此计数并按设计文档 §4.2 fail-fast。
-                if (event.incarnation > self.incarnation) {
-                    self.incarnation = event.incarnation + 1;
-                    try self.queueGossip(self.selfEvent(.alive));
-                }
-            },
-            .suspect, .dead, .left => {
-                if (event.incarnation >= self.incarnation) {
-                    self.incarnation = event.incarnation + 1;
-                    self.stats.refutations += 1;
-                    try self.queueGossip(self.selfEvent(.alive));
-                }
-            },
-        }
+        if (self.has_left or event.incarnation < self.incarnation) return;
+        const same = event.incarnation == self.incarnation;
+        if (same and event.status == .alive) return;
+        if (same and (event.status == .suspect or event.status == .dead)) self.penalizeHealth();
+
+        // 对本进程的怀疑只前进一步。重启后种子可能仍持有更高的旧值，
+        // 此时跳过一步，让 Peer 能把重新加入与普通反驳区分开。
+        const step: u32 = if (same) 1 else 2;
+        self.incarnation = event.incarnation +| step;
+        if (event.status != .alive) self.stats.refutations += 1;
+        try self.queueGossip(self.selfEvent(.alive));
     }
 
     // ========================================================================

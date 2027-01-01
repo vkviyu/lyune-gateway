@@ -13,16 +13,14 @@
 //!   - nats：每个具名中继后端共享一条 Core NATS 连接，按路由独立管理流和回程。
 
 pub const transport = @import("transport.zig");
-pub const registry = @import("registry.zig");
+const registry = @import("registry.zig");
 pub const pool = @import("pool.zig");
-pub const catalog = @import("catalog.zig");
-pub const factory = @import("factory.zig");
-pub const direct = @import("direct.zig");
+const catalog = @import("catalog.zig");
+const config = @import("config.zig");
 
 pub const Routes = @import("router.zig").Routes;
-pub const shutdownRelay = @import("nats/broker.zig").shutdownLibrary;
+pub const shutdownRelay = @import("nats/client.zig").shutdownLibrary;
 pub const Router = @import("router.zig").Router;
-pub const StreamHandle = transport.StreamHandle;
 pub const BackendTransport = transport.BackendTransport;
 pub const TransportError = transport.TransportError;
 pub const TransportRegistry = registry.TransportRegistry;
@@ -33,11 +31,9 @@ pub const BackendPool = pool.BackendPool;
 pub const RouteCatalog = catalog.RouteCatalog;
 pub const RouteEntry = catalog.RouteEntry;
 pub const NatsFactory = @import("nats/factory.zig");
-pub const DirectFactory = factory.DirectFactory;
-pub const DirectTransport = direct.DirectTransport;
-pub const DirectConfig = direct.DirectConfig;
-pub const BackendConfig = @import("config.zig").BackendConfig;
-pub const NatsConfig = @import("config.zig").NatsConfig;
+pub const DirectFactory = @import("factory.zig").DirectFactory;
+pub const Endpoint = config.Endpoint;
+pub const BackendConfig = config.BackendConfig;
 
 test {
     @import("std").testing.refAllDecls(@This());

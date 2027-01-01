@@ -1,4 +1,4 @@
-//! Push entry points. responses.drain handles service and auth responses.
+//! Backend pushes and Worker handoffs. Peer streams enter through ingress/dispatch.
 //! Only a backend origin can request a report. Cross-node arrivals can take
 //! one intra-node hop, and worker handoffs terminate locally.
 //! ## 一次性推送与流式推送
@@ -32,19 +32,13 @@ const TransportRecv = backend.transport.TransportRecv;
 const push_session = @import("push_session.zig");
 const inflight = @import("inflight.zig");
 const DataPlane = @import("data_plane.zig").DataPlane;
-const RouteSet = @import("delivery/routes.zig").RouteSet;
 const streaming = @import("delivery/streaming.zig");
 const fanout = @import("delivery/fanout.zig");
 const backend_control = @import("delivery/control.zig");
 
-pub const beginPeerSession = streaming.beginPeerSession;
-pub const continuePeerSession = streaming.continuePeerSession;
-pub const abortSessionById = streaming.abortSessionById;
-pub const fanOutUnreliable = fanout.fanOutUnreliable;
-
 /// 别的 Worker 转投过来的一条应用消息：只做本地投递，绝不再转投。
 ///
-/// 由 worker.messageCallback 在本 Worker 线程内调用。不再转投这一点是**防环的全部
+/// 由 worker.drainMessages 在本 Worker 线程内调用。不再转投这一点是**防环的全部
 /// 机制**——不需要帧里带跳数或"已路由"标记，因为这条队列只由别的 Worker 的选路
 /// 决策喂进来，而选路只会指向终点。
 ///
@@ -59,7 +53,7 @@ pub fn deliverHandoff(self: *DataPlane, realm: RealmId, session_id: u64, bytes: 
         std.log.warn("[ROUTE] malformed handed-off app message: {}", .{err});
         return;
     };
-    if (!parsed.header.isOpen() or !parsed.header.isLast()) {
+    if (!parsed.header.isPushOpen() or !parsed.header.isLast()) {
         std.log.warn("[ROUTE] handed-off app message must be a single OPEN with eof", .{});
         return;
     }
@@ -70,39 +64,8 @@ pub fn deliverHandoff(self: *DataPlane, realm: RealmId, session_id: u64, bytes: 
             fanout.deliverLocal(self, realm, list, parsed);
         },
         .gateway => backend_control.applyHandoff(self, realm, parsed),
-        // 转投的只可能是投递指令。`.service` 到了这里说明选路侧出了 bug。
-        .service => std.log.warn("[ROUTE] a .service frame was handed off, which should be impossible", .{}),
+        .service => unreachable,
     }
-}
-
-/// 对等网关节点送进来的一次投递（设计文档 §8.5 的跨节点那一半）。
-///
-/// 由 ingress 在校验过"这条连接是对等节点、帧是带 eof 的 `.peer`/`.multicast` OPEN"
-/// 之后调用。与 `deliverHandoff` 的唯一区别是**允许一次节点内转投**：
-///
-/// ```
-/// 节点 A ──跨节点一跳──> 节点 B 的任意 Worker ──节点内一跳──> 每个 Worker 查本地索引
-/// ```
-///
-/// 中间那一跳跑不掉：连接实际落在哪个 Worker 由节点内的 UDP/TCP reuseport 决定，
-/// 与节点级 HRW 无关。WSS 认证后也不能把一条已建好的 TLS 连接迁到另一个 Worker。
-/// 节点内转投过去的帧走 `deliverHandoff`，那条路**不再转投**——所以总跳数仍被结构性
-/// 地限死在 2，不需要跳数字段。
-///
-/// 一律不回报：后端那条双向流在**节点 A** 上，本节点没有它的句柄。
-pub fn deliverFromPeer(self: *DataPlane, realm: RealmId, parsed: codec.Frame) void {
-    const kind = parsed.header.dest_kind;
-    if (kind != .peer and kind != .multicast) return;
-    const list = body.TargetList.decode(parsed.body) catch |err| {
-        std.log.warn("[PEER] malformed target list from peer node: {}", .{err});
-        return;
-    };
-    const routes = if (list.count > 0 or kind == .multicast) RouteSet.localWorkers(self.placement.view) else RouteSet{};
-    const sent = routes.send(self, realm, parsed.bytes, null);
-    fanout.deliverLocal(self, realm, list, parsed);
-    std.log.info("[PEER] realm={} kind={s} targets={} routed={}", .{
-        realm, @tagName(kind), list.count, sent.count(),
-    });
 }
 
 /// 一条推送流的分帧分派上下文。
@@ -116,7 +79,7 @@ const PushDispatcher = struct {
     fin: bool,
     state: enum { reading, completed, rejected } = .reading,
 
-    fn onFrame(self: *PushDispatcher, parsed: codec.Frame) bool {
+    pub fn onFrame(self: *PushDispatcher, parsed: codec.Frame) !bool {
         if (parsed.header.isLast() and !self.fin) {
             self.worker.egress.awaitFin(self.key, self.worker.nowUs()) catch |err| {
                 std.log.warn("[PUSH] cannot track backend_stream={} until FIN: {}", .{ self.key.stream, err });
@@ -155,14 +118,15 @@ pub fn handlePush(self: *DataPlane, transport: BackendTransport, realm: RealmId,
         .fin = event.is_fin,
     };
 
-    pushes.drain(key, event.data, self.nowUs, PushDispatcher, &dispatcher, PushDispatcher.onFrame) catch |err| {
+    pushes.drain(key, event.data, self.nowUs, &dispatcher) catch |err| {
         std.log.warn("[PUSH] failed to drain backend_stream={}: {}", .{ event.stream_id, err });
         return rejectBackendPush(self, transport, key);
     };
 
-    if (dispatcher.state == .rejected) return rejectBackendPush(self, transport, key);
-    // FIN before EOF discards both an incomplete OPEN and a truncated streaming push.
-    if (event.is_fin and dispatcher.state != .completed) abortBackendPush(self, key);
+    // A truncated OPEN or DATA must not receive a successful empty FIN.
+    if (dispatcher.state == .rejected or (event.is_fin and dispatcher.state != .completed)) {
+        rejectBackendPush(self, transport, key);
+    }
 }
 
 fn rejectBackendPush(self: *DataPlane, transport: BackendTransport, key: inflight.StreamKey) void {
@@ -175,7 +139,7 @@ fn rejectBackendPush(self: *DataPlane, transport: BackendTransport, key: infligh
 pub fn abortBackendPush(self: *DataPlane, key: inflight.StreamKey) void {
     _ = self.egress.waiting_fin.swapRemove(key);
     self.egress.pushes.drop(key);
-    if (self.egress.sessions.findByOrigin(key)) |session| streaming.abortSession(self, session);
+    if (self.egress.sessions.findByBackend(key)) |session| streaming.abortSession(self, session);
 }
 
 /// A failed connection will send no further FIN/RESET. An incomplete OPEN
@@ -191,9 +155,8 @@ pub fn abortFailedPushes(self: *DataPlane, failed: inflight.FailedStreams) void 
     const sessions = &self.egress.sessions;
     if (sessions.liveCount() == 0) return;
     for (sessions.sessions) |*session| {
-        if (!session.active) continue;
-        const origin = session.origin orelse continue;
-        if (failed.matches(origin)) streaming.abortSession(self, session);
+        if (!session.active() or session.origin != .backend) continue;
+        if (failed.matches(session.origin.backend)) streaming.abortSession(self, session);
     }
 }
 
@@ -219,9 +182,15 @@ pub fn purgeExpiredSessions(self: *DataPlane, now: u64) void {
     if (sessions.liveCount() == 0) return;
     for (sessions.sessions) |*session| {
         if (!session.expired(now)) continue;
-        if (session.origin) |key| {
-            pushes.drop(key);
-            self.cancelBackendStream(key);
+        switch (session.origin) {
+            .backend => |key| {
+                pushes.drop(key);
+                self.cancelBackendStream(key);
+            },
+            .peer => |input| if (self.conn_manager.getByHandle(input.session)) |ctx| {
+                ctx.discardInput(input.stream_id);
+            },
+            .handoff => {},
         }
         streaming.abortSession(self, session);
     }
@@ -241,7 +210,7 @@ fn dispatchPush(
     // 先看这条后端流上有没有在进行中的流式会话：DATA 帧上没有目的地，去向只能从
     // 会话里查。这也顺带消掉了帧走私——后续帧即使伪造 8 字节的 OPEN 帧头，
     // 也改不了已经冻结的成员集合。
-    if (self.egress.sessions.findByOrigin(key)) |session| {
+    if (self.egress.sessions.findByBackend(key)) |session| {
         if (header.isOpen()) {
             std.log.warn("[PUSH] a second OPEN on a live push session: backend_stream={}", .{backend_stream});
             return false;
@@ -250,23 +219,11 @@ fn dispatchPush(
         return true;
     }
 
-    if (!header.isOpen()) {
-        // 推送流的首帧必须是 OPEN。走到这里说明后端在一条网关从未见过 OPEN 的流上
-        // 发了 DATA，或者在 eof 之后继续发。
-        std.log.warn("[PUSH] non-OPEN frame on backend_stream={}", .{backend_stream});
+    if (!header.isPushOpen()) {
+        std.log.warn("[PUSH] invalid push OPEN on backend_stream={}", .{backend_stream});
         return false;
     }
-
-    switch (header.dest_kind) {
-        .peer, .multicast => {},
-        .gateway => return backend_control.dispatch(self, transport, realm, backend_stream, parsed),
-        // 下行寻址 `.service` 没有意义：网关不是后端的客户端，后端要调别的服务
-        // 应该自己发起，不该借这条隧道。
-        .service => {
-            std.log.warn("[PUSH] backend addressed a service on the downlink: backend_stream={}", .{backend_stream});
-            return false;
-        },
-    }
+    if (header.dest_kind == .gateway) return backend_control.dispatch(self, transport, realm, backend_stream, parsed);
 
     // OPEN 没带 eof = 流式推送：冻结成员集合，后续 DATA 沿会话续传（§5.3）。
     if (!header.isLast()) return streaming.openStreamingPush(self, transport, realm, key, parsed);

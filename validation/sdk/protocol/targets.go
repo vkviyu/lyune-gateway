@@ -7,11 +7,49 @@ import (
 )
 
 const (
+	groupIDSize     = 8
 	targetCountSize = 2
 	targetIDSize    = 8
 )
 
 func targetPrefixSize(count int) int { return targetCountSize + count*targetIDSize }
+
+// ValidatePushOpen checks a backend push or control and returns its target
+// count without allocating a slice of IDs. Only deliveries carry a payload
+// after the list. Group membership changes include an eight-byte group ID.
+func (f *Frame) ValidatePushOpen() (int, error) {
+	if err := f.Validate(); err != nil {
+		return 0, err
+	}
+	h := f.Header
+	if h.Type != FrameOpen || h.Response != ResponseNone {
+		return 0, errors.New("expected push OPEN with no application response")
+	}
+	if h.Flags&FlagUnreliable != 0 && (h.DestKind != DestMulticast || !h.Flags.IsEOF()) {
+		return 0, errors.New("unreliable delivery requires a single multicast frame")
+	}
+	switch h.DestKind {
+	case DestPeer, DestMulticast:
+		return targetCount(f.Body)
+	case DestGateway:
+		if h.Group != 0 || !h.Flags.IsEOF() {
+			return 0, errors.New("expected a single backend control with group zero")
+		}
+		switch h.RouteKey {
+		case ControlKickOff:
+			return tokenCount(f.Body)
+		case ControlJoinGroup, ControlLeaveGroup:
+			if h.Flags&FlagReport != 0 {
+				return 0, errors.New("group membership changes do not support reports")
+			}
+			if len(f.Body) < groupIDSize {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return tokenCount(f.Body[groupIDSize:])
+		}
+	}
+	return 0, errors.New("unsupported push destination or control")
+}
 
 // BuildTargetList creates the prefix carried by a backend-originated peer
 // or multicast OPEN frame and appends the payload unchanged.
@@ -37,20 +75,39 @@ func BuildTargetList(targets []uint64, payload []byte) ([]byte, error) {
 // that many big-endian uint64 destination IDs. The returned payload is the slice of
 // body following the IDs.
 func ParseTargetList(body []byte) (targets []uint64, payload []byte, err error) {
-	if len(body) < targetCountSize {
-		return nil, nil, io.ErrUnexpectedEOF
+	count, err := targetCount(body)
+	if err != nil {
+		return nil, nil, err
 	}
-	count := int(binary.BigEndian.Uint16(body[:targetCountSize]))
 	prefix := targetPrefixSize(count)
-	if len(body) < prefix {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
 	targets = make([]uint64, count)
 	for index := range targets {
 		offset := targetPrefixSize(index)
 		targets[index] = binary.BigEndian.Uint64(body[offset : offset+targetIDSize])
 	}
 	return targets, body[prefix:], nil
+}
+
+func targetCount(body []byte) (int, error) {
+	if len(body) < targetCountSize {
+		return 0, io.ErrUnexpectedEOF
+	}
+	count := int(binary.BigEndian.Uint16(body))
+	if len(body) < targetPrefixSize(count) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return count, nil
+}
+
+// BuildGroupBinding encodes a backend-authorized room membership change.
+// Membership belongs to a connection token, even for a multi-device user.
+func BuildGroupBinding(group uint64, members []ConnToken) ([]byte, error) {
+	body, err := buildTokenList(groupIDSize, members)
+	if err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint64(body, group)
+	return body, nil
 }
 
 // BuildTokenList encodes a connection-scoped control or diagnostic list.
@@ -71,18 +128,27 @@ func buildTokenList(offset int, tokens []ConnToken) ([]byte, error) {
 	return b, nil
 }
 
+func tokenCount(b []byte) (int, error) {
+	if len(b) < 2 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	n := int(binary.BigEndian.Uint16(b))
+	size := 2 + n*len(ConnToken{})
+	if len(b) < size {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if len(b) != size {
+		return 0, errors.New("trailing bytes after token list")
+	}
+	return n, nil
+}
+
 // ParseTokenList requires an exact list with no trailing application data.
 func ParseTokenList(b []byte) ([]ConnToken, error) {
 	const width = len(ConnToken{})
-	if len(b) < 2 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	n := int(binary.BigEndian.Uint16(b))
-	if len(b) < 2+n*width {
-		return nil, io.ErrUnexpectedEOF
-	}
-	if len(b) != 2+n*width {
-		return nil, errors.New("trailing bytes after token list")
+	n, err := tokenCount(b)
+	if err != nil {
+		return nil, err
 	}
 	tokens := make([]ConnToken, n)
 	for i := range tokens {

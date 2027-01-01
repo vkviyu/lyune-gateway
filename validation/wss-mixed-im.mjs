@@ -4,7 +4,8 @@
 // 进入同一 SQLite 群，覆盖 WSS↔WSS、WSS↔Raw 的持久消息与 Gateway .peer 推送。
 
 import crypto from 'node:crypto'
-import { WssValidationClient } from './wss-smoke.mjs'
+import { WssValidationClient } from './support/wss-client.mjs'
+import { authenticate, sendAndExpectPush } from './support/im-fixture.mjs'
 
 const agentBase = 'http://127.0.0.1:8787'
 const password = 'Wss-mixed-valid-password-2026'
@@ -23,50 +24,42 @@ async function agent(path, init) {
   return result
 }
 
-async function rawCommand(sessionID, request) {
-  return agent('/api/im/command', {
-    method: 'POST',
-    body: JSON.stringify({ session_id: sessionID, ...request }),
-  })
-}
-
-async function waitRawPush(sessionID, predicate, after = 0) {
-  const deadline = Date.now() + 8000
-  while (Date.now() < deadline) {
-    const result = await agent(`/api/im/events?session_id=${encodeURIComponent(sessionID)}&after=${after}&timeout_ms=1000`)
-    for (const event of result.events) {
-      after = Math.max(after, event.seq)
-      if (predicate(event)) return event
-    }
+// Keep one cursor per Raw session, including the two latency runs.
+function rawMember(sessionID) {
+  let after = 0
+  return {
+    command(request) {
+      return agent('/api/im/command', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionID, ...request }),
+      })
+    },
+    async waitForPush(predicate) {
+      const deadline = Date.now() + 8000
+      while (Date.now() < deadline) {
+        const result = await agent(`/api/im/events?session_id=${encodeURIComponent(sessionID)}&after=${after}&timeout_ms=1000`)
+        for (const event of result.events) {
+          after = Math.max(after, event.seq)
+          if (predicate(event)) return event
+        }
+      }
+      throw new Error('Raw QUIC push timeout')
+    },
   }
-  throw new Error('Raw QUIC push timeout')
 }
 
 // Include the local agent HTTP bridge, the SQLite write, the sender's
 // response and the pushes seen by all three group members. The cursor avoids
 // replaying an increasingly large window when timing the Raw client.
-async function measureLatency(groupID, sessionID, token) {
-  let cursor = 0
+async function measureLatency(groupID, raw, session) {
   for (const fromRaw of [true, false]) {
     const elapsed = []
     const direction = fromRaw ? 'Raw-WSS' : 'WSS-Raw'
     for (let i = 0; i < 100; i++) {
       const text = `latency-${direction}-${i}-${suffix}`
-      const matches = (event) => event.payload?.message?.text === text
-      const command = { type: 'send_message', group_id: groupID, text }
       const start = performance.now()
-      const [raw, a, b, reply] = await Promise.all([
-        waitRawPush(sessionID, matches, cursor),
-        wssA.waitForPush(matches),
-        wssB.waitForPush(matches),
-        fromRaw ? rawCommand(sessionID, command) : wssA.command(token, command),
-      ])
+      await sendAndExpectPush(fromRaw ? raw : session, groupID, text, raw, wssA, wssB)
       elapsed.push(performance.now() - start)
-      cursor = raw.seq
-      const id = reply.message?.id
-      if (!id || [raw, a, b].some((event) => event.payload.message.id !== id)) {
-        throw new Error(`${direction} response and pushes disagree for ${text}`)
-      }
     }
     elapsed.sort((a, b) => a - b)
     const percentile = (q) => Number(elapsed[Math.ceil(q * elapsed.length / 100) - 1].toFixed(3))
@@ -84,8 +77,8 @@ const wssB = new WssValidationClient()
 try {
   await Promise.all([wssA.connect(), wssB.connect()])
   const [wssASession, wssBSession] = await Promise.all([
-    wssA.authenticate(wssAUsername, password, 'register'),
-    wssB.authenticate(wssBUsername, password, 'register'),
+    authenticate(wssA, wssAUsername, password, 'register'),
+    authenticate(wssB, wssBUsername, password, 'register'),
   ])
   rawSession = await agent('/api/im/auth', {
     method: 'POST',
@@ -99,85 +92,42 @@ try {
     }),
   })
 
-  const created = await wssA.command(wssASession.token, { type: 'create_group', name: `WSS mixed ${suffix}` })
-  const group = created.group
-  if (!group?.id || !group.invite_code) throw new Error('WSS create_group returned no group')
+  const raw = rawMember(rawSession.session_id)
+  const group = await wssASession.createGroup(`WSS mixed ${suffix}`)
 
   const [wssDenied, rawDenied] = await Promise.all([
-    wssB.command(wssBSession.token, { type: 'history', group_id: group.id }).then(
+    wssBSession.command({ type: 'history', group_id: group.id }).then(
       () => false,
       () => true,
     ),
-    rawCommand(rawSession.session_id, { type: 'history', group_id: group.id }),
+    raw.command({ type: 'history', group_id: group.id }),
   ])
   if (!wssDenied) throw new Error('second WSS user read history before joining')
   if (rawDenied.ok !== false) throw new Error('Raw user read history before joining')
 
-  const [wssJoined, rawJoined] = await Promise.all([
-    wssB.command(wssBSession.token, { type: 'join_group', invite_code: group.invite_code }),
-    rawCommand(rawSession.session_id, { type: 'join_group', invite_code: group.invite_code }),
+  const [, rawJoined] = await Promise.all([
+    wssBSession.joinGroup(group),
+    raw.command({ type: 'join_group', invite_code: group.invite_code }),
   ])
-  if (wssJoined.group?.id !== group.id) throw new Error('second WSS user failed to join WSS-created group')
   if (!rawJoined.ok || rawJoined.group?.id !== group.id) throw new Error('Raw user failed to join WSS-created group')
 
-  const wssAText = `WSS-A-to-all-${suffix}`
-  const rawPushPromise = waitRawPush(
-    rawSession.session_id,
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === wssAText,
-  )
-  const wssBPushPromise = wssB.waitForPush(
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === wssAText,
-  )
-  const wssASend = await wssA.command(wssASession.token, { type: 'send_message', group_id: group.id, text: wssAText })
-  const [rawPushFromA, wssBPushFromA] = await Promise.all([rawPushPromise, wssBPushPromise])
-  if (!wssASend.message?.id ||
-      rawPushFromA.payload.message?.id !== wssASend.message.id ||
-      wssBPushFromA.payload.message?.id !== wssASend.message.id) {
-    throw new Error('WSS A -> WSS B/Raw persisted response and pushes disagree')
-  }
-
-  const wssBText = `WSS-B-to-all-${suffix}`
-  const rawPushFromBPromise = waitRawPush(
-    rawSession.session_id,
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === wssBText,
-  )
-  const wssAPushFromBPromise = wssA.waitForPush(
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === wssBText,
-  )
-  const wssBSend = await wssB.command(wssBSession.token, { type: 'send_message', group_id: group.id, text: wssBText })
-  const [rawPushFromB, wssAPushFromB] = await Promise.all([rawPushFromBPromise, wssAPushFromBPromise])
-  if (!wssBSend.message?.id ||
-      rawPushFromB.payload.message?.id !== wssBSend.message.id ||
-      wssAPushFromB.payload.message?.id !== wssBSend.message.id) {
-    throw new Error('WSS B -> WSS A/Raw persisted response and pushes disagree')
-  }
-
-  const rawText = `QUIC-to-all-${suffix}`
-  const wssAPushFromRawPromise = wssA.waitForPush(
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === rawText,
-  )
-  const wssBPushFromRawPromise = wssB.waitForPush(
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === rawText,
-  )
-  const rawSend = await rawCommand(rawSession.session_id, { type: 'send_message', group_id: group.id, text: rawText })
-  const [wssAPushFromRaw, wssBPushFromRaw] = await Promise.all([wssAPushFromRawPromise, wssBPushFromRawPromise])
-  if (!rawSend.message?.id ||
-      wssAPushFromRaw.payload.message?.id !== rawSend.message.id ||
-      wssBPushFromRaw.payload.message?.id !== rawSend.message.id) {
-    throw new Error('Raw QUIC -> both WSS persisted response and pushes disagree')
-  }
+  const messages = [
+    await sendAndExpectPush(wssASession, group.id, 'WSS-A-to-all-' + suffix, raw, wssB),
+    await sendAndExpectPush(wssBSession, group.id, 'WSS-B-to-all-' + suffix, raw, wssA),
+    await sendAndExpectPush(raw, group.id, 'QUIC-to-all-' + suffix, wssA, wssB),
+  ]
 
   // response_mode=none 也必须在 WSS 上得到空 FIN，而不是应用响应或悬挂。
-  await wssB.command(wssBSession.token, { type: 'typing', group_id: group.id })
+  await wssBSession.command({ type: 'typing', group_id: group.id })
 
-  const history = await wssA.command(wssASession.token, { type: 'history', group_id: group.id })
+  const history = await wssASession.command({ type: 'history', group_id: group.id })
   const ids = new Set((history.messages ?? []).map((message) => message.id))
-  if (!ids.has(wssASend.message.id) || !ids.has(wssBSend.message.id) || !ids.has(rawSend.message.id)) {
+  if (messages.some((id) => !ids.has(id))) {
     throw new Error('SQLite history is missing a mixed-transport message')
   }
 
   if (process.argv.includes('--latency')) {
-    await measureLatency(group.id, rawSession.session_id, wssASession.token)
+    await measureLatency(group.id, raw, wssASession)
   }
 
   console.log(JSON.stringify({
@@ -188,7 +138,7 @@ try {
       { username: wssBUsername, dest_id: wssBSession.destID.toString() },
     ],
     raw_quic: { username: rawUsername, dest_id: rawSession.dest_id },
-    messages: [wssASend.message.id, wssBSend.message.id, rawSend.message.id],
+    messages,
     response_none: 'empty-fin',
     history: 'consistent',
   }))

@@ -241,6 +241,13 @@ fn IdList(comptime Value: type) type {
             return .{ .count = count, .entries = input[2..end] };
         }
 
+        /// 控制指令的令牌列表占满剩余 body，不能像业务推送一样携带额外负载。
+        pub fn decodeExact(input: []const u8) FrameError!Self {
+            const list = try decode(input);
+            if (list.prefixLen() != input.len) return error.FrameLengthMismatch;
+            return list;
+        }
+
         pub fn get(self: Self, i: usize) Id {
             return std.mem.readInt(Id, self.entries[i * width ..][0..width], .big);
         }
@@ -296,7 +303,7 @@ pub const GroupBinding = struct {
         if (body.len < SIZE) return error.BufferTooSmall;
         return .{
             .group_id = std.mem.readInt(u64, body[0..8], .big),
-            .members = try TokenList.decode(body[SIZE..]),
+            .members = try TokenList.decodeExact(body[SIZE..]),
         };
     }
 

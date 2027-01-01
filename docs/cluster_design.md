@@ -3,8 +3,7 @@
 > 状态：核心代码闭环已完成。§10.2 第 1–7 步均已落地：SWIM + anti-entropy +
 > Lifeguard、HMAC 双密钥、真实 UDP runner，以及 membership、CID、forward tunnel 三套 v1
 > 线路格式和 reuseport 分类、Coordinator/start-drain-stop 运行时装配。现有测试覆盖确定性分区愈合、
-> 真实双节点 gossip 和真实 UDP 隧道注入。第 8 步中的 Linux cBPF 实机验证与多进程长时间
-> soak 仍待执行，不能由 macOS 单元测试替代；当前先暂停 Linux 阶段并进行源码审计。
+> 真实双节点 gossip 和真实 UDP 隧道注入。[Linux 实机验证](validation.md#linux-实机验证)覆盖了四 Worker cBPF 分流与同机多进程恢复。跨主机故障注入和长期运行仍待执行。
 >
 > 本文档是多节点集群能力的设计与实现说明，覆盖架构决策、协议细节、故障模型、测试策略与实施状态。
 
@@ -142,11 +141,10 @@ SWIM 将成员变化写入成员表，Worker 从表中刷新选址快照。[Tabl
 3. 全部失败 → 将 M 标记为 `suspect`，随 gossip 传播；
 4. `suspect` 状态持续 `suspicion_timeout`（默认 `protocol_period × log(N) × 倍率`）后仍无反驳 → 标记 `dead`。
 
-**反驳机制（incarnation）**：节点收到关于自己的 `suspect`/`dead` 消息时，递增自身 incarnation
-并广播 `alive`。任何成员消息的新旧比较规则：incarnation 高者胜；同 incarnation 时
+**代次与反驳**。静态种子的 `incarnation` 为 0。启用认证的节点每次启动时从 2 到 2³¹ − 1 随机选取初值。收到同代的怀疑、判死或退出声明后，仍在运行的节点递增一次并广播 `alive`。若其他成员保留的旧值更高，重新加入的节点采用该值加二。加法在 32 位上限饱和。合并时先比较代次，同代再比较状态，优先级为
 `left > dead > suspect > alive`。主动离开优先于同一代次的超时判死。新的 suspect 代次独立计算超时和确认来源，同一来源不能重复缩短超时。实现见 [events.zig](../src/control/membership/events.zig) 和 [状态机测试](../src/control/membership/swim_test.zig)。
 
-**信息传播（piggyback gossip）**：成员变更事件不单独发包，搭载在 ping/ack 消息尾部，
+**信息传播（piggyback gossip）**。常规成员变更搭载在 ping/ack 消息尾部，
 每条事件最多重传 `retransmit_mult × log(N)` 次。消息编码复用 `protocol/codec.zig` 的风格，
 定长头 + TLV 事件列表，单包不超过 1400 字节（避免分片）。
 
@@ -181,7 +179,7 @@ SWIM 将成员变化写入成员表，Worker 从表中刷新选址快照。[Tabl
 
 gossip 协议线程独立于 Worker（协议状态机单线程执行，负载与数据面无关），
 归 `Coordinator` 持有与生命周期管理，与现有 `NodeState` 状态机集成：
-停机时第一个 Worker 向 SWIM 线程请求一次 `left` 广播。其他 Worker 轮询同一结果，等待期间仍处理 I/O。首次发送结束后，全节点进入 `draining`。发送失败或 2 秒内未完成时记录警告并继续本地排空，此时其他节点可能需要通过故障检测收敛。
+停机时第一个 Worker 向 SWIM 线程请求一次 `left` 广播。SWIM 向每个尚未标记为 `left` 的已知成员直接发送带退出事件的报文。直接通知独立于后续 gossip 的重传次数。其他 Worker 轮询同一结果，等待期间仍处理 I/O。首次发送结束后，全节点进入 `draining`。发送失败或 2 秒内未完成时记录警告并继续本地排空，此时其他节点可能需要通过故障检测收敛。
 
 ## 6. 迷路包转发隧道
 
@@ -233,7 +231,9 @@ magic(2) | version(1) | target_worker_id(1) | address_family(1) | client_port(2)
 会在 `validate()` 中被拒绝，而不是静默忽略 —— 否则运维会以为回程已启用。
 
 `l4_lb` 的两张表均为 Worker 本地、有界且启动时预分配，默认每 Worker 4096 项；每个已认证 request 刷新时间，
-response 不延长授权，超过 QUIC `idle_timeout_ms` 后惰性删除，满表时先清理过期项再淘汰最旧项。入口只接受与已有授权中
+response 不延长授权。查询时立即删除并拒绝超过 `listeners.quic.idle_timeout_ms` 的记录，恰好到达超时时间仍然有效。
+更新已有地址和有空位时插入新地址都无需扫描。满表插入新地址时最多遍历一次，优先回收最多 64 条过期记录。没有过期项时才淘汰最旧项。
+每张表累计删除达到本表容量时原地整理一次哈希表，避免持续切换地址令未命中查询退化成全表探测。入口只接受与已有授权中
 owner 节点和 Worker 完全匹配的响应，未建立路径的 response 不会被当作任意 UDP 发包请求。实现见
 `src/reactor/return_path.zig`。
 
@@ -252,13 +252,23 @@ suspect 状态仍然转发（宁可多转一跳，不误杀活节点的连接）
 
 ### Peer 容量与预热
 
-启用 Peer 监听时，每 Worker 独立预留 `min(max_connections, 64)` 个入站槽。Peer 不占客户端槽位或默认 realm 会话配额，不签发业务令牌。出站链路由维护任务按成员视图轮转，每轮最多预热一个新节点。已有链路和退避中的槽位达到有效容量的一半时停止主动预热，保留按需建连的空间。停机请求后停止新增拨号。未就绪时仍拒绝当前消息，业务层可按投递回报决定补偿。
+启用 Peer 监听时，每个 Worker 的入站和出站各有 [64 条链路](../src/foundation/config.zig) 的预算。客户端的 `listeners.quic.max_connections` 只限制业务接入。Peer 不占客户端槽位或默认 realm 会话配额，不签发业务令牌。对端被强制终止时，旧入站连接可能保留到 QUIC 空闲超时。槽位耗尽时拒绝新连接，等待释放后重试，不驱逐在用链路。
+
+[出站 Peer](../src/worker/peer_link.zig) 在 Initial 的目标 CID 中写入对端节点号、本机 Worker 编号和随机尾部，优先与对端同编号的 Worker 建连。[Peer 监听器](../src/reactor/server.zig) 收到长包头时，仅在 CID 指向本节点且 Worker 编号有效时按提示在本机交接。越界或没有提示时由收包 Worker 处理。提示不参与身份认证、跨节点转发和回程授权。两端 Worker 数量不同时，接收侧可能分布不均。
+
+出站链路由维护任务按成员视图轮转，每轮最多预热一个新节点。已有链路和退避中的槽位达到有效容量的一半时停止主动预热，保留按需建连的空间。停机请求后停止新增拨号。未就绪时仍拒绝当前消息，业务层可按投递回报决定补偿。
+
+出站端在 mTLS 握手后读取服务端签发的 CID，核对实际节点号与目标节点号。无法识别或不一致时关闭连接并按原退避策略重试，可避免错误路由将广播送回本机。此检查只用于发现连错节点，集群准入仍由双向证书验证决定。
+
+出站 Peer 确认目标后按协商的 QUIC 空闲超时保活。节点不再可转发时停止保活，已有流仍可排空。代次增加一次时保留连接，跳过一个或多个代次时主动重拨。此规则也适用于代次仍为 0 的旧版节点，以便逐台升级。旧流不能写入新连接，也不会自动重放。
+
+代次跳变只能提示重启。错过多次反驳也可能触发重拨，随机初值也不能保证两次启动必然可区分。业务仍需处理连接尚未就绪和传输中断。
 
 ## 7. 优雅下线（drain）与故障模型
 
 ### 7.1 drain 流程
 
-1. 各 Worker 的维护回调轮询 [Coordinator.pollDrain](../src/control/coordinator.zig)。启用 SWIM 时，所有 Worker 共用一次 `left` 广播请求。等待期间继续处理 I/O。
+1. 各 Worker 在维护到期的那一轮事件循环返回后通过 `pollShutdown` 轮询 [Coordinator.pollDrain](../src/control/coordinator.zig)。启用 SWIM 时，所有 Worker 共用一次 `left` 广播请求。等待期间继续处理 I/O。
 2. 首轮发送完成、失败或 2 秒超时后，节点进入排空状态并停止新连接准入。发送失败或超时会记录警告。广播完成也不保证其他节点的成员视图已收敛。
 3. 每个 [Worker](../src/worker/worker.zig) 继续处理存量连接，包括转发到达的包。按预算扫描一轮连接，在其他 `alive` 节点中通过 HRW 选出目标，按接入类型发送一次 `redirect` 提示。未绑定用户、没有可用目标或端口时跳过。发送提示不会主动关闭连接。客户端清空或经过 `min(idle_timeout_ms, 60000)` 毫秒后，该 Worker 停止事件循环。
 4. Worker 退出后，进程收尾路径可用 `beginDrain()` 补做尚未启动的排空，再调用 `stop()` 停止集群服务。
@@ -346,6 +356,8 @@ membership、CID 与 forward tunnel 的 v1
 
 节点编号范围与并发限制独立。[PeerLinks](../src/worker/peer_link.zig) 每个 Worker 默认最多保留 64 条对等链路，[单次流式推送](../src/worker/push_session.zig) 最多保留 8 个远端节点的流。调大 `max_nodes` 不会增加这两个上限。
 
+Peer 收到 STOP 后立即重置该流的发送方向。迟到的 DATA 写入失败只淘汰这条流，连接仍就绪时其他推送可以继续。接收端对静默满 60 秒的流式推送回收输入、残帧及下游会话。一次性投递若与传输 FIN 同批到达，无需登记。若单独等待 FIN，就与流式推送共用每连接 64 个输入位置，位置不足时在投递前拒绝。维护回调结束后，Worker 检查 Peer 监听器是否有待发送的终止信号。
+
 ## 10. 模块划分与实施顺序
 
 ### 10.1 代码布局
@@ -379,8 +391,7 @@ I/O 在 transport 层。这是模拟测试可行的前提，也是协议逻辑�
 5. [已完成] CID v1 布局、picoquic CID 签发长度与 BPF 偏移更新；
 6. [已完成] 带 HMAC/目标绑定/滑动窗口防重放的转发隧道及 Worker 注入；
 7. [已完成] `Coordinator` start/drain/stop、配置装配与单机零 socket/线程退化；
-8. [部分完成] 文档与真实 UDP loopback 测试已完成；Linux cBPF 实机测试、两个完整网关进程的
-   QUIC 跨节点转发和长时间 netem soak 仍属于未来生产采用前的验证。
+8. [部分完成] 已完成 Linux cBPF 实机测试、UDP 回环和多进程 Peer 投递。跨主机 QUIC 转发、网络故障注入和长期运行仍待验证。
 
 ## 11. 后续演进
 

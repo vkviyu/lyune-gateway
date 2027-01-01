@@ -31,8 +31,7 @@ pub fn feed(self: *Incoming, allocator: Allocator, queue: *events.Queue, id: u64
     }
     const one_way = mode == .none and StreamType.fromStreamId(id) == .client_bidi;
     var sink = Sink{ .incoming = self, .allocator = allocator, .queue = queue, .id = id, .one_way = one_way };
-    try protocol.framing.drainFrames(Sink, &sink, Sink.receive, &self.spill, allocator, bytes, frame.MAX_FRAME_SIZE);
-    if (sink.failure) |err| return err;
+    try protocol.framing.drainFrames(&sink, &self.spill, allocator, bytes, frame.MAX_FRAME_SIZE);
     if (!fin) return;
     if (self.spill.items.len != 0) return error.TruncatedExchange;
     var last = self.head orelse {
@@ -61,17 +60,8 @@ const Sink = struct {
     queue: *events.Queue,
     id: u64,
     one_way: bool,
-    failure: ?anyerror = null,
 
-    fn receive(self: *Sink, parsed: codec.Frame) bool {
-        self.accept(parsed) catch |err| {
-            self.failure = err;
-            return false;
-        };
-        return true;
-    }
-
-    fn accept(self: *Sink, parsed: codec.Frame) !void {
+    pub fn onFrame(self: *Sink, parsed: codec.Frame) !bool {
         const state = self.incoming;
         if (state.eof) return error.UnexpectedFrame;
         var payload = parsed.body;
@@ -91,9 +81,11 @@ const Sink = struct {
             try reserveEvent(self.queue, payload.len);
             event.kind = if (event.kind == .push) .push_chunk else .chunk;
             event.data = payload;
-            return self.queue.push(self.allocator, event);
+            try self.queue.push(self.allocator, event);
+        } else {
+            try state.body.appendSlice(self.allocator, payload);
         }
-        try state.body.appendSlice(self.allocator, payload);
+        return true;
     }
 };
 

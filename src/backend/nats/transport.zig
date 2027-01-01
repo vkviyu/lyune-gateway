@@ -151,17 +151,16 @@ fn disconnectOne(self: *Transport) ?Recv {
     return failure(entry.key, req.failureKind());
 }
 
-pub fn receiveImpl(self: *Transport) Error!?Recv {
+pub fn receiveImpl(self: *Transport) ?api.Receive {
     if (self.draining) {
-        if (self.disconnectOne()) |failure_event| return failure_event;
+        if (self.disconnectOne()) |failure_event| return .{ .event = failure_event };
     }
-    if (self.pushes.expireOne(self.channel)) |reset| return reset;
     while (true) {
         // A binding or STOP may have completed a one-way upload.
         if (self.completed.count() != 0) {
             const id = self.completed.keys()[self.completed.count() - 1];
             self.remove(id, .local);
-            return .{ .stream_id = id, .data = &.{}, .is_fin = true };
+            return .{ .event = .{ .stream_id = id, .data = &.{}, .is_fin = true } };
         }
         const msg = self.inbox.pop() orelse break;
         const result = switch (msg.address.destination) {
@@ -171,10 +170,13 @@ pub fn receiveImpl(self: *Transport) Error!?Recv {
         if (result) |value| {
             var event = value;
             event.token = @intFromPtr(msg);
-            return event;
+            return .{ .event = event };
         }
         msg.release();
     }
+    // A maintenance timer and the inbox wakeup can run in either order in
+    // one I/O turn. Consume queued DATA before expiring the push it belongs to.
+    if (self.pushes.expireOne(self.channel)) |reset| return .{ .event = reset };
     self.mark(false);
     return null;
 }
@@ -257,7 +259,9 @@ fn remove(self: *Transport, id: u64, removal: Removal) void {
 }
 
 pub fn invalidateStreamImpl(self: *Transport, stream: api.StreamHandle) void {
-    self.remove(std.math.cast(u64, stream) orelse return, .cancel);
+    const id = std.math.cast(u64, stream) orelse return;
+    if (Channel.isPush(id)) return self.pushes.invalidate(self.channel, id);
+    self.remove(id, .cancel);
 }
 
 pub fn deinit(self: *Transport) void {

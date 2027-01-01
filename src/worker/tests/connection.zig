@@ -32,6 +32,29 @@ fn findSession(manager: *ConnectionManager, transport: *const TransportSession) 
     return manager.getByHandle(handle);
 }
 
+test "business access honors required authentication without treating anonymous clients as admitted" {
+    const t = std.testing;
+    var manager = try testManager(1);
+    defer manager.deinit();
+    const ctx = try manager.addSession(testTransport(0x1000), test_realm);
+    try t.expect(ctx.allowsBusiness(10));
+    try t.expect(!ctx.isAdmitted(10));
+    try t.expect(ctx.canUseBindings(10));
+    ctx.auth_policy.required = true;
+    try t.expect(!ctx.allowsBusiness(10));
+    try t.expect(!ctx.canUseBindings(10));
+    ctx.authenticated = true;
+    try t.expect(ctx.allowsBusiness(10));
+    ctx.auth_expires_at = 11;
+    try t.expect(ctx.allowsBusiness(10));
+    try t.expect(!ctx.allowsBusiness(11));
+    ctx.auth_policy.required = false;
+    try t.expect(ctx.allowsBusiness(11));
+    try t.expect(!ctx.isAdmitted(11));
+    try t.expect(ctx.canUseBindings(10));
+    try t.expect(!ctx.canUseBindings(11));
+}
+
 test "connection pool reuses slots and refuses overflow" {
     var manager = try testManager(2);
     defer manager.deinit();

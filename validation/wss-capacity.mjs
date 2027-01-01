@@ -4,7 +4,7 @@
 // 保持 64 次 TLS+Upgrade，确认第 65 条被明确拒绝；随后全部关闭，供 lsof/metrics
 // 验证 accepted FD 和 ConnectionManager 槽位都能归零。
 
-import { WssValidationClient } from './wss-smoke.mjs'
+import { WssValidationClient } from './support/wss-client.mjs'
 
 const capacity = 64
 const clients = Array.from({ length: capacity }, () => new WssValidationClient())

@@ -24,8 +24,7 @@ type StreamOptions struct {
 type Stream struct {
 	ctx            context.Context
 	wire           RequestStream
-	noResponse     bool
-	started        bool // owned by the reader
+	response       responseState // owned by the reader
 	mu             sync.Mutex
 	sent, received bool
 	stop           func() bool
@@ -70,7 +69,10 @@ func (c *Client) RequestTo(ctx context.Context, group, routeKey uint8, body []by
 }
 
 func startStream(ctx context.Context, wire RequestStream, open *protocol.Frame) (*Stream, error) {
-	s := &Stream{ctx: ctx, wire: wire, noResponse: open.Header.Response == protocol.ResponseNone}
+	s := &Stream{ctx: ctx, wire: wire}
+	if open.Header.Response == protocol.ResponseNone {
+		s.response = expectEmpty
+	}
 	// Cancellation may precede registration, so the callback must not access stop.
 	s.stop = context.AfterFunc(ctx, s.abort)
 	if err := s.sendFrame(open); err != nil && !RemoteStreamError(err) {
@@ -209,14 +211,12 @@ func (s *Stream) RecvFrame() (*protocol.Frame, error) {
 	if done {
 		return nil, io.EOF
 	}
-	f, err := s.readFrame()
-	if err == nil && f.Header.Flags.IsEOF() {
-		err = sequence.Finish(s.wire)
+	f, err := s.response.next(s.wire)
+	if s.response == responseDone {
+		s.finish(false)
 	}
 	if err != nil {
-		if err == io.EOF {
-			s.finish(false)
-		} else {
+		if err != io.EOF {
 			s.Close()
 		}
 		if s.ctx.Err() != nil {
@@ -224,31 +224,12 @@ func (s *Stream) RecvFrame() (*protocol.Frame, error) {
 		}
 		return nil, err
 	}
-	if f.Header.Flags.IsEOF() {
-		s.finish(false)
-	}
-	return f, nil
-}
-
-func (s *Stream) readFrame() (*protocol.Frame, error) {
-	if s.started {
-		return sequence.ReadData(s.wire)
-	}
-	f, err := sequence.ReadOpen(s.wire)
-	if err == io.EOF && !s.noResponse {
-		return nil, io.ErrUnexpectedEOF
-	}
-	if err != nil {
-		return nil, err
-	}
-	s.started = true
-	if f.Header.DestKind == protocol.DestGateway && f.Header.RouteKey == protocol.ControlGatewayError {
+	if gatewayRejection(f) {
+		s.Close()
 		return nil, &GatewayError{Reason: string(f.Body)}
 	}
-	if s.noResponse {
-		return nil, errUnexpectedResponse
-	}
-	if f.Header.DestKind != protocol.DestService {
+	if f.Header.Type == protocol.FrameOpen && f.Header.DestKind != protocol.DestService {
+		s.Close()
 		return nil, errors.New("gateway returned an invalid service response")
 	}
 	return f, nil

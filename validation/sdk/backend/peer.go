@@ -65,40 +65,28 @@ func (p *Peer) SendFrames(ctx context.Context, frames ...*protocol.Frame) (*prot
 }
 
 func validatePush(frames []*protocol.Frame) error {
-	if len(frames) == 0 || frames[0] == nil {
+	if len(frames) == 0 {
 		return errors.New("push requires OPEN")
 	}
-	h := frames[0].Header
-	if h.Type != protocol.FrameOpen || h.Response != protocol.ResponseNone ||
-		(h.DestKind != protocol.DestPeer && h.DestKind != protocol.DestMulticast && h.DestKind != protocol.DestGateway) {
-		return errors.New("invalid push OPEN")
+	targets, err := frames[0].ValidatePushOpen()
+	if err != nil {
+		return err
 	}
-	for i, f := range frames {
-		if f == nil || (i > 0 && f.Header.Type != protocol.FrameData) || f.Header.Flags.IsEOF() != (i == len(frames)-1) {
-			return errors.New("push requires OPEN, optional DATA and one final EOF")
-		}
+	if len(frames) > 1 && targets > MaxStreamTargets {
+		return ErrTooManyStreamTargets
+	}
+	last := len(frames) - 1
+	if frames[0].Header.Flags.IsEOF() != (last == 0) {
+		return errors.New("push OPEN must set EOF only for a single-frame push")
+	}
+	for i := 1; i <= last; i++ {
+		f := frames[i]
 		if err := f.Validate(); err != nil {
 			return err
 		}
-	}
-	if h.DestKind == protocol.DestGateway {
-		if len(frames) != 1 || (h.RouteKey != protocol.ControlKickOff && h.RouteKey != protocol.ControlJoinGroup && h.RouteKey != protocol.ControlLeaveGroup) {
-			return errors.New("expected a single backend control")
+		if f.Header.Type != protocol.FrameData || f.Header.Flags.IsEOF() != (i == last) {
+			return errors.New("push requires DATA with EOF on the final frame only")
 		}
-		if h.Flags&protocol.FlagReport != 0 && h.RouteKey != protocol.ControlKickOff {
-			return errors.New("group membership changes do not support reports")
-		}
-	} else if len(frames) > 1 {
-		targets, _, err := protocol.ParseTargetList(frames[0].Body)
-		if err != nil {
-			return err
-		}
-		if len(targets) > MaxStreamTargets {
-			return ErrTooManyStreamTargets
-		}
-	}
-	if h.Flags&protocol.FlagUnreliable != 0 && (h.DestKind != protocol.DestMulticast || len(frames) != 1) {
-		return errors.New("unreliable delivery requires a single multicast frame")
 	}
 	return nil
 }

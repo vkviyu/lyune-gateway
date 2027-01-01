@@ -133,17 +133,15 @@ pub const SlotArena = struct {
         return self.enqueueEvent(list, stream_id, data, is_fin, .data);
     }
 
-    /// STOP 与 RESET 优先使用普通槽位。池满时借用预留元数据，仍按原顺序交付。
     pub fn enqueueControl(self: *SlotArena, list: *SlotList, stream_id: StreamHandle, kind: RecvKind) bool {
         std.debug.assert(kind != .data);
-        return self.enqueueEvent(list, stream_id, &.{}, true, kind) or self.enqueueReserved(list, stream_id, kind);
+        return self.enqueueEvent(list, stream_id, &.{}, true, kind);
     }
 
     /// 同流的未消费分片已无法拼出完整字节流，先归还，再发一条明确的失败通知。
-    /// 优先把空出的数据槽留给其他流。即使预留用尽，也尝试使用刚归还的容量。
     pub fn rejectStream(self: *SlotArena, list: *SlotList, handle: StreamHandle) bool {
         self.dropStream(list, handle);
-        return self.enqueueReserved(list, handle, .unavailable) or self.enqueueEvent(list, handle, &.{}, true, .unavailable);
+        return self.enqueueControl(list, handle, .unavailable);
     }
 
     fn enqueueReserved(self: *SlotArena, list: *SlotList, handle: StreamHandle, kind: RecvKind) bool {
@@ -172,6 +170,14 @@ pub const SlotArena = struct {
         list.count -= 1;
     }
 
+    /// QUIC can release many fragments when a gap closes. Only the pending
+    /// tail is writable. Never cross another stream, a FIN or a control event.
+    fn tailRoom(self: *const SlotArena, list: *const SlotList, id: StreamHandle) usize {
+        const tail = &self.slots[list.tail orelse return 0];
+        if (tail.kind != .data or tail.is_fin or tail.stream_id != id) return 0;
+        return slot_bytes - tail.len;
+    }
+
     fn enqueueEvent(
         self: *SlotArena,
         list: *SlotList,
@@ -180,12 +186,27 @@ pub const SlotArena = struct {
         is_fin: bool,
         kind: RecvKind,
     ) bool {
-        const chunks = @max((data.len + slot_bytes - 1) / slot_bytes, 1);
-        if (chunks > self.free_count) return false;
-        if (list.count - list.reserved + chunks > self.max_per_conn) return false;
-        if (!self.quota.allows(list.realm)) return false;
+        // 空 FIN 和控制事件只需元数据。STOP 可能比响应正文先到，
+        // 优先用预留槽，避免占掉已向对端公布的接收窗口。
+        if (is_fin and data.len == 0 and self.enqueueReserved(list, stream_id, kind)) return true;
+        const prefix = if (data.len == 0) 0 else @min(data.len, self.tailRoom(list, stream_id));
+        const chunks = if (data.len == 0) 1 else (data.len - prefix + slot_bytes - 1) / slot_bytes;
+        if (chunks != 0) {
+            if (chunks > self.free_count) return false;
+            if (list.count - list.reserved + chunks > self.max_per_conn) return false;
+            if (!self.quota.allows(list.realm)) return false;
+        }
 
-        var offset: usize = 0;
+        // Preflight the entire fragment before changing even a byte of the tail.
+        if (prefix != 0) {
+            const index = list.tail.?;
+            const tail = &self.slots[index];
+            @memcpy(self.slotBytes(index)[tail.len..][0..prefix], data[0..prefix]);
+            tail.len += @intCast(prefix);
+            tail.is_fin = is_fin and chunks == 0;
+        }
+
+        var offset = prefix;
         var remaining = chunks;
         while (remaining > 0) : (remaining -= 1) {
             const end = @min(offset + slot_bytes, data.len);
@@ -301,8 +322,8 @@ fn testArena(slots: usize, per_conn: usize) !SlotArena {
     return SlotArena.init(std.testing.allocator, slots, per_conn);
 }
 
-test "queued STOP lookup matches only the exact handle in its FIFO without consuming it" {
-    var pool = try testArena(8, 8);
+test "a full data pool preserves separate FIN, RESET and exact STOP lookup in FIFO order" {
+    var pool = try testArena(1, 1);
     defer pool.deinit(std.testing.allocator);
     var list: SlotList = .{};
     var other: SlotList = .{};
@@ -313,7 +334,9 @@ test "queued STOP lookup matches only the exact handle in its FIFO without consu
     const handle: StreamHandle = (@as(StreamHandle, 7) << 80) | (@as(StreamHandle, 3) << 64) | 0x1_0000_0004;
     try std.testing.expect(!pool.hasQueuedStop(&list, handle));
     try std.testing.expect(pool.enqueue(&list, handle, "response", false));
+    try std.testing.expect(!pool.enqueue(&list, handle + 4, "overflow", true));
     try std.testing.expect(pool.enqueue(&list, handle, &.{}, true));
+    try std.testing.expectEqual(1, pool.control_used);
     try std.testing.expect(pool.enqueueControl(&list, handle, .stream_reset));
     try std.testing.expect(!pool.hasQueuedStop(&list, handle));
     try std.testing.expect(pool.enqueueControl(&other, handle, .stop_sending));
@@ -335,7 +358,7 @@ test "queued STOP lookup matches only the exact handle in its FIFO without consu
     pool.release(data.index);
     const fin = pool.pop(&list).?;
     try std.testing.expectEqual(RecvKind.data, fin.kind);
-    try std.testing.expect(fin.is_fin);
+    try std.testing.expect(fin.is_fin and fin.data.len == 0);
     pool.release(fin.index);
     const reset = pool.pop(&list).?;
     try std.testing.expectEqual(RecvKind.stream_reset, reset.kind);
@@ -362,24 +385,29 @@ test "the shared arena keeps each connection's byte order" {
     try std.testing.expect(arena.enqueue(&b, 4, "b1", false));
     try std.testing.expect(arena.enqueue(&a, 0, "a2", true));
 
-    const a1 = arena.popIndex(&a).?;
-    try std.testing.expectEqualStrings("a1", arena.slotBytes(a1)[0..arena.slots[a1].len]);
-    const a2 = arena.popIndex(&a).?;
-    try std.testing.expectEqualStrings("a2", arena.slotBytes(a2)[0..arena.slots[a2].len]);
-    try std.testing.expect(arena.slots[a2].is_fin);
+    const joined = arena.pop(&a).?;
+    defer arena.release(joined.index);
+    try std.testing.expectEqualStrings("a1a2", joined.data);
+    try std.testing.expect(joined.is_fin);
     try std.testing.expect(arena.popIndex(&a) == null);
 
-    const b1 = arena.popIndex(&b).?;
-    try std.testing.expectEqualStrings("b1", arena.slotBytes(b1)[0..arena.slots[b1].len]);
+    const b1 = arena.pop(&b).?;
+    defer arena.release(b1.index);
+    try std.testing.expectEqualStrings("b1", b1.data);
 }
 
-test "stream control stays ordered and distinct from an empty FIN" {
-    var arena = try testArena(8, 8);
+test "an early STOP leaves the only data slot available for the response" {
+    var arena = try testArena(1, 1);
     defer arena.deinit(std.testing.allocator);
 
     var list: SlotList = .{};
+    try std.testing.expect(arena.enqueueControl(&list, 4, .stop_sending));
     try std.testing.expect(arena.enqueue(&list, 4, "partial", false));
     try std.testing.expect(arena.enqueueControl(&list, 4, .stream_reset));
+
+    const stop = arena.pop(&list).?;
+    try std.testing.expectEqual(RecvKind.stop_sending, stop.kind);
+    arena.release(stop.index);
 
     const data_index = arena.popIndex(&list).?;
     defer arena.release(data_index);
@@ -415,6 +443,66 @@ test "a fragment larger than one slot is split, and fin lands only on the last p
     try std.testing.expect(arena.slots[second].is_fin);
 }
 
+test "a fragmented burst fits its byte budget without losing stream order or FIN" {
+    const t = std.testing;
+    var arena = try testArena(1024, 256);
+    defer arena.deinit(t.allocator);
+    var list: SlotList = .{ .realm = 12 };
+    // One gap closing can release many queued QUIC fragments per stream.
+    // 336 fragments occupy 224 slots once consecutive bytes share a tail.
+    const streams = 28;
+    const fragments = 12;
+    const size = 1294;
+    var payload: [fragments * size]u8 = undefined;
+    for (0..streams) |i| {
+        for (&payload, 0..) |*b, j| b.* = @truncate(i + j);
+        for (0..fragments) |part| {
+            try t.expect(arena.enqueue(&list, i * 4, payload[part * size ..][0..size], part + 1 == fragments));
+        }
+    }
+    try t.expectEqual(224, list.count);
+    try t.expectEqual(224, arena.quota.count(list.realm));
+    for (0..streams) |i| {
+        for (&payload, 0..) |*b, j| b.* = @truncate(i + j);
+        var offset: usize = 0;
+        while (offset < payload.len) {
+            const event = arena.pop(&list) orelse return error.MissingData;
+            defer arena.release(event.index);
+            try t.expectEqual(i * 4, event.stream_id);
+            const end = @min(offset + slot_bytes, payload.len);
+            try t.expectEqualSlices(u8, payload[offset..end], event.data);
+            try t.expectEqual(end == payload.len, event.is_fin);
+            offset = end;
+        }
+    }
+    try t.expectEqual(0, arena.used());
+    try t.expectEqual(0, arena.quota.total);
+}
+
+test "a rejected append never changes a partial tail, a borrowed slot or a prior FIN" {
+    const t = std.testing;
+    var arena = try testArena(2, 2);
+    defer arena.deinit(t.allocator);
+    var list: SlotList = .{};
+    const handle: StreamHandle = (@as(StreamHandle, 11) << 64) | 4;
+    try t.expect(arena.enqueue(&list, handle, "borrowed", false));
+    const borrowed = arena.pop(&list).?;
+    try t.expect(arena.enqueue(&list, handle, "head", false));
+    const large = [_]u8{'x'} ** (slot_bytes - 3);
+    try t.expect(!arena.enqueue(&list, handle, &large, true));
+    try t.expect(!arena.enqueue(&list, 4, "other generation", true));
+    try t.expect(arena.enqueue(&list, handle, "tail", true));
+    try t.expect(!arena.enqueue(&list, handle, "after FIN", false));
+    try t.expectEqualStrings("borrowed", borrowed.data);
+    arena.release(borrowed.index);
+    const event = arena.pop(&list).?;
+    try t.expectEqualStrings("headtail", event.data);
+    try t.expect(event.is_fin);
+    arena.release(event.index);
+    try t.expectEqual(0, arena.used());
+    try t.expectEqual(0, arena.quota.total);
+}
+
 test "one stalled connection cannot eat the shared pool" {
     // 这是"共享定容池"必须配公平上限的理由：没有它，一个不取响应的后端会把
     // 所有其他后端的响应一起拖死。
@@ -422,8 +510,9 @@ test "one stalled connection cannot eat the shared pool" {
     defer arena.deinit(std.testing.allocator);
 
     var greedy: SlotList = .{};
-    try std.testing.expect(arena.enqueue(&greedy, 0, "1", false));
-    try std.testing.expect(arena.enqueue(&greedy, 0, "2", false));
+    const full = [_]u8{1} ** slot_bytes;
+    try std.testing.expect(arena.enqueue(&greedy, 0, &full, false));
+    try std.testing.expect(arena.enqueue(&greedy, 0, &full, false));
     // 到达本连接上限：拒绝，即使共享池还有 62 个空槽。
     try std.testing.expect(!arena.enqueue(&greedy, 0, "3", false));
 
@@ -520,7 +609,7 @@ test "released slots come back to the shared pool" {
 
     var list: SlotList = .{};
     var i: usize = 0;
-    while (i < 4) : (i += 1) try std.testing.expect(arena.enqueue(&list, 0, "x", false));
+    while (i < 4) : (i += 1) try std.testing.expect(arena.enqueue(&list, i * 4, "x", false));
     try std.testing.expectEqual(@as(usize, 0), arena.free_count);
     try std.testing.expect(!arena.enqueue(&list, 0, "y", false));
 
@@ -542,7 +631,7 @@ test "one realm cannot eat the shared pool by opening more connections" {
     var greedy: [8]SlotList = @splat(.{ .realm = high });
     for (&greedy) |*list| {
         var i: usize = 0;
-        while (i < 10) : (i += 1) try std.testing.expect(arena.enqueue(list, 0, "x", false));
+        while (i < 10) : (i += 1) try std.testing.expect(arena.enqueue(list, i * 4, "x", false));
     }
     try std.testing.expectEqual(@as(u32, 80), arena.quota.count(high));
 
@@ -555,7 +644,7 @@ test "one realm cannot eat the shared pool by opening more connections" {
     try std.testing.expect(!arena.enqueue(&extra, 0, "z", false));
     try std.testing.expectEqual(@as(usize, 19), arena.free_count);
     // 而 realm 2 照常放行——只拒超额的那个。
-    try std.testing.expect(arena.enqueue(&newcomer, 0, "y2", false));
+    try std.testing.expect(arena.enqueue(&newcomer, 4, "y2", false));
 
     for (&greedy) |*list| arena.drop(list);
     while (arena.popIndex(&newcomer)) |index| arena.release(index);
@@ -577,8 +666,8 @@ test "realm slot counters return to zero after a full churn cycle" {
         var b: SlotList = .{ .realm = 2 };
         var i: usize = 0;
         while (i < 4) : (i += 1) {
-            try std.testing.expect(arena.enqueue(&a, 0, "a", false));
-            try std.testing.expect(arena.enqueue(&b, 0, "b", false));
+            try std.testing.expect(arena.enqueue(&a, i * 4, "a", false));
+            try std.testing.expect(arena.enqueue(&b, i * 4, "b", false));
         }
 
         // 路径一：正常消费完逐格归还。

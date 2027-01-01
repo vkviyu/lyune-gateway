@@ -338,6 +338,12 @@ pub const ConnectionManager = struct {
             return &self.manager.slots[slot].ctx;
         }
 
+        /// 准入失效立即停止投递。解绑仍交给维护扫描，避免边遍历边修改索引。
+        pub fn nextRecipient(self: *Connections, now: u64) ?*ConnectionContext {
+            while (self.next()) |ctx| if (ctx.canUseBindings(now)) return ctx;
+            return null;
+        }
+
         pub fn count(self: Connections) usize {
             var it = self;
             var n: usize = 0;

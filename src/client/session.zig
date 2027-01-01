@@ -49,9 +49,9 @@ pub const Session = struct {
 
     pub fn begin(self: *Session, mode: frame.ResponseMode, incremental: bool, final: bool) !u64 {
         const id = self.next_id;
-        if (id >= StreamType.limit) return error.StreamIdExhausted;
+        const next = try StreamType.following(id);
         _ = try self.add(id, mode, incremental, if (final) .finished else .open);
-        self.next_id += 4;
+        self.next_id = next;
         return id;
     }
 

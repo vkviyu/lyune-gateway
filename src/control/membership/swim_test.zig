@@ -101,6 +101,10 @@ test "suspicion about self is refuted with higher incarnation" {
         if (event.node_id == 2 and event.status == .alive and event.incarnation == 1) found_refutation = true;
     }
     try testing.expect(found_refutation);
+
+    // 另一成员晚到的旧怀疑不能再次拉长下一轮探测。
+    try node.handleMessage(1, peerAddress(3), buildMessage(.ping, 3, 8, 0, &suspect_self, &buf));
+    try testing.expectEqual(@as(u8, 2), node.health_multiplier);
 }
 
 test "ping_req relay: forward probe and relay ack back" {
@@ -155,7 +159,8 @@ test "stale events are rejected by incarnation rules" {
     try node.addPeer(2, peerAddress(2));
 
     var buf: [codec.max_message_size]u8 = undefined;
-    // 先接受 incarnation 2 的 alive。
+    // 正在探测旧进程时，收到新进程的 alive。旧探测不能怀疑新进程。
+    try node.tick(0);
     const fresh = [_]codec.Event{.{ .node_id = 2, .status = .alive, .incarnation = 2, .address = peerAddress(2) }};
     try node.handleMessage(0, peerAddress(2), buildMessage(.ping, 2, 1, 0, &fresh, &buf));
     try testing.expectEqual(@as(u32, 2), node.view().get(2).?.incarnation);
@@ -166,9 +171,13 @@ test "stale events are rejected by incarnation rules" {
     try testing.expectEqual(membership.NodeStatus.alive, node.view().get(2).?.status);
     try testing.expectEqual(@as(u32, 2), node.view().get(2).?.incarnation);
 
+    try node.tick(1000);
+    try testing.expectEqual(membership.NodeStatus.alive, node.view().get(2).?.status);
+    try testing.expectEqual(@as(u8, 1), node.health_multiplier);
+
     // 同 incarnation 的 suspect 可以覆盖 alive（SWIM 规则）。
     const same_inc = [_]codec.Event{.{ .node_id = 2, .status = .suspect, .incarnation = 2, .address = peerAddress(2) }};
-    try node.handleMessage(2, peerAddress(3), buildMessage(.ping, 3, 3, 0, &same_inc, &buf));
+    try node.handleMessage(1001, peerAddress(3), buildMessage(.ping, 3, 3, 0, &same_inc, &buf));
     try testing.expectEqual(membership.NodeStatus.suspect, node.view().get(2).?.status);
 }
 
@@ -177,7 +186,7 @@ test "join and leave use authenticated lifecycle events" {
     var node = try Swim.init(testing.allocator, .{
         .node_id = 1,
         .address = peerAddress(1),
-        .max_nodes = 16,
+        .max_nodes = 34,
         .seed = 42,
         .secret = secret,
     });
@@ -188,16 +197,18 @@ test "join and leave use authenticated lifecycle events" {
     try testing.expectEqual(codec.MessageType.sync, request.type);
     try testing.expect((request.flags & codec.sync_request_flag) != 0);
     node.clearOutgoing();
-    try node.addPeer(2, peerAddress(2));
+    // 32 peers exceed the retransmission budget for a single gossip event.
+    for (2..34) |i| try node.addPeer(@intCast(i), peerAddress(@intCast(i)));
     try node.leave();
-    try testing.expect(node.incarnation > 0);
-    try testing.expect(node.pendingOutgoing().len > 0);
-    const left_message = codec.decodeAuthenticated(node.pendingOutgoing()[0].bytes(), secret) catch unreachable;
-    var found_left = false;
-    for (left_message.events()) |event| {
-        if (event.node_id == 1 and event.status == .left and event.incarnation == node.incarnation) found_left = true;
+    try testing.expectEqual(32, node.pendingOutgoing().len);
+    for (node.pendingOutgoing()) |*out| {
+        const packet = try codec.decodeAuthenticated(out.bytes(), secret);
+        const events = packet.events();
+        try testing.expectEqual(1, events.len);
+        try testing.expectEqual(1, events[0].node_id);
+        try testing.expectEqual(membership.NodeStatus.left, events[0].status);
+        try testing.expectEqual(node.incarnation, events[0].incarnation);
     }
-    try testing.expect(found_left);
 }
 
 test "self-claiming sender from another address is counted instead of fail-fast" {
@@ -350,7 +361,8 @@ test "a restarted peer can join the same seed and request a fresh sync" {
     defer seed.deinit();
     var config = testConfig(2);
     config.secret = seed_config.secret;
-    for ([_]u64{ 42, 71 }, 0..) |startup_seed, now| {
+    var previous: u32 = 0;
+    for ([_]u64{ 42, 71, 11, 23 }, 0..) |startup_seed, now| {
         config.seed = startup_seed;
         var joining = try Swim.init(testing.allocator, config);
         defer joining.deinit();
@@ -360,6 +372,14 @@ test "a restarted peer can join the same seed and request a fresh sync" {
         try testing.expectEqual(1, seed.pendingOutgoing().len);
         try joining.handleMessage(now, seed_config.address, seed.pendingOutgoing()[0].bytes());
         try testing.expectEqual(1, joining.stats.sync_chunks_received);
+        // A returning process must differ from a routine suspicion refutation (+1).
+        try testing.expect(joining.incarnation > previous + 1);
+        previous = joining.incarnation;
+        seed.clearOutgoing();
+        joining.clearOutgoing();
+        try joining.joinSeed(seed_config.address);
+        try seed.handleMessage(now, config.address, joining.pendingOutgoing()[0].bytes());
+        try testing.expectEqual(previous, seed.view().get(2).?.incarnation);
         seed.clearOutgoing();
     }
     try testing.expectEqual(0, seed.stats.auth_failures);

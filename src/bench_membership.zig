@@ -115,8 +115,7 @@ fn round(io: std.Io, seed: u64, departure: Departure) !struct { join: u64, depar
             .seed = seed * size + i + 1,
             .secret = "membership-benchmark",
             .params = .{ .protocol_period_ms = 50, .probe_timeout_ms = 20, .sync_interval_ms = 200 },
-            .seeds = if (i == 0) &.{} else &seeds,
-        });
+        }, if (i == 0) &.{} else &seeds);
         initialized += 1;
         if (i == 0) seeds[0] = .{ .node_id = 1, .address = runner.localAddress() };
     }

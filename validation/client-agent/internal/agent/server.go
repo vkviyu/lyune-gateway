@@ -48,17 +48,17 @@ func New(cfg agentconfig.Config) *Server {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/status", s.handleStatus)
-	mux.HandleFunc("/api/connect", s.handleConnect)
-	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
-	mux.HandleFunc("/api/exchange", s.handleExchange)
-	mux.HandleFunc("/api/im/auth", s.handleIMAuth)
-	mux.HandleFunc("/api/im/status", s.handleIMStatus)
-	mux.HandleFunc("/api/im/command", s.handleIMCommand)
-	mux.HandleFunc("/api/im/exchange", s.handleIMExchange)
-	mux.HandleFunc("/api/im/events", s.handleIMEvents)
-	mux.HandleFunc("/api/im/logout", s.handleIMLogout)
-	mux.HandleFunc("/api/im/violate-server-stream", s.handleIMViolateServerStream)
+	mux.HandleFunc("/api/status", requireMethod(http.MethodGet, s.handleStatus))
+	mux.HandleFunc("/api/connect", postJSON(s.handleConnect))
+	mux.HandleFunc("/api/disconnect", requireMethod(http.MethodPost, s.handleDisconnect))
+	mux.HandleFunc("/api/exchange", postJSON(s.handleExchange))
+	mux.HandleFunc("/api/im/auth", postJSON(s.handleIMAuth))
+	mux.HandleFunc("/api/im/status", requireMethod(http.MethodGet, s.handleIMStatus))
+	mux.HandleFunc("/api/im/command", postJSON(s.handleIMCommand))
+	mux.HandleFunc("/api/im/exchange", postJSON(s.handleIMExchange))
+	mux.HandleFunc("/api/im/events", requireMethod(http.MethodGet, s.handleIMEvents))
+	mux.HandleFunc("/api/im/logout", postJSON(s.handleIMLogout))
+	mux.HandleFunc("/api/im/violate-server-stream", postJSON(s.handleIMViolateServerStream))
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "alpn": protocol.ALPN})
 	})
@@ -75,10 +75,6 @@ func (s *Server) DiagnosticConn() (*quic.Conn, error) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
-		return
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, s.statusLocked())
@@ -92,16 +88,7 @@ func (s *Server) dialConfig(address, serverName string, insecure bool) client.Di
 	}
 }
 
-func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request connectRequest
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request, request connectRequest) {
 	cfg := s.dialConfig(request.Address, request.ServerName, request.InsecureSkipVerify)
 	cli, err := client.Dial(r.Context(), cfg, client.Options{})
 	if err != nil {
@@ -122,10 +109,6 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
 	s.mu.Lock()
 	if s.diagnostic != nil {
 		s.diagnostic.Close("validation UI disconnect")
@@ -135,30 +118,32 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, statusResponse{Connected: false})
 }
 
-func (s *Server) handleExchange(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request ExchangeRequest
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+func (s *Server) handleExchange(w http.ResponseWriter, r *http.Request, request ExchangeRequest) {
+	s.serveExchange(w, r, request, nil)
+}
+
+// A non-nil ID always selects IM, including a missing or empty session_id.
+func (s *Server) serveExchange(w http.ResponseWriter, r *http.Request, request ExchangeRequest, imSessionID *string) {
 	if err := PrepareExchangeRequest(&request); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-
-	conn, err := s.DiagnosticConn()
-	if err != nil {
-		writeError(w, http.StatusConflict, err)
-		return
+	var conn *quic.Conn
+	if imSessionID != nil {
+		appSession := s.requireIMSession(w, *imSessionID)
+		if appSession == nil {
+			return
+		}
+		conn = appSession.cli.Conn()
+	} else {
+		var err error
+		conn, err = s.DiagnosticConn()
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 	}
-	writeExchangeResponse(w, RunExchanges(r.Context(), conn, request))
-}
-
-func writeExchangeResponse(w http.ResponseWriter, response ExchangeResponse) {
+	response := RunExchanges(r.Context(), conn, request)
 	status := http.StatusOK
 	if response.Failed > 0 {
 		status = http.StatusBadGateway
@@ -190,14 +175,33 @@ func (s *Server) statusLocked() statusResponse {
 	}
 }
 
-func decodeJSON(r *http.Request, target any) error {
-	defer r.Body.Close()
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
+// Preserve exact method matching (including HEAD) and the JSON error format.
+func requireMethod(method string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+			return
+		}
+		next(w, r)
 	}
-	return nil
+}
+
+func postJSON[T any](next func(http.ResponseWriter, *http.Request, T)) http.HandlerFunc {
+	return requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
+		var request *T
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		decoder.DisallowUnknownFields()
+		err := decoder.Decode(&request)
+		if err == nil && (request == nil || decoder.Decode(&struct{}{}) != io.EOF) {
+			err = errors.New("expected a single JSON object of at most 1 MiB")
+		}
+		_ = r.Body.Close()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
+			return
+		}
+		next(w, r, *request)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -208,10 +212,6 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 func writeError(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
-}
-
-func methodNotAllowed(w http.ResponseWriter) {
-	writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 }
 
 func localCORS(next http.Handler, allowedOrigins []string) http.Handler {

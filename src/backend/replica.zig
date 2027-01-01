@@ -42,6 +42,11 @@ pub const Handle = packed struct(StreamHandle) {
         return @bitCast(raw);
     }
 
+    /// 网关作为 QUIC 客户端，后端主动开的流号为奇数，封装句柄保留其低位。
+    pub fn isPeerInitiated(id: StreamHandle) bool {
+        return id & 1 != 0;
+    }
+
     pub fn selector(key: u32) backend_mod.StreamSelector {
         return .{ .mask = @as(StreamHandle, std.math.maxInt(u32)) << 64, .value = @as(StreamHandle, key) << 64 };
     }
@@ -303,15 +308,27 @@ pub const Replica = struct {
 
     pub fn nextBidiStreamId(self: *Replica) error{StreamIdExhausted}!u64 {
         const stream_id = self.next_bidi_stream_id;
-        if (stream_id > std.math.maxInt(u62)) return error.StreamIdExhausted;
-        self.next_bidi_stream_id += 4;
+        self.next_bidi_stream_id = try quic.StreamType.following(stream_id);
         return stream_id;
     }
 
+    /// Queued receives may outlive the connection that produced them.
+    pub fn connectionFor(self: *const Replica, handle: Handle) ?QUICConnection {
+        if (!self.isReady() or self.generation != handle.generation or handle.stream >= quic.StreamType.limit) return null;
+        return .fromRaw(self.cnx orelse return null);
+    }
+
+    /// A push with no report still owes the backend a transport FIN. A
+    /// report sent at OPEN, a rejected input or an earlier STOP takes priority.
+    pub fn finishPush(self: *Replica, handle: Handle, reset: bool) void {
+        if (quic.StreamType.fromStreamId(handle.stream) != .server_bidi) return;
+        var conn = self.connectionFor(handle) orelse return;
+        if (!conn.finishSendIfOpen(handle.stream, if (reset) .reset else .fin)) return;
+        if (self.client) |client| client.flush();
+    }
+
     pub fn discard(self: *Replica, handle: Handle) void {
-        if (self.generation != handle.generation or handle.stream > std.math.maxInt(u62) or !self.isReady()) return;
-        const raw = self.cnx orelse return;
-        var conn = QUICConnection.fromRaw(raw);
+        var conn = self.connectionFor(handle) orelse return;
         conn.discardStream(handle.stream);
         if (self.client) |client| client.flush();
     }
@@ -350,9 +367,10 @@ pub const Replica = struct {
     }
 
     fn hookConnected(ctx: *anyopaque, conn: *QUICConnection) void {
-        _ = conn;
         const self: *Replica = @ptrCast(@alignCast(ctx));
         if (self.state != .connecting) return;
+        // 后端保留这条回程主动推送，业务静默时也需要保持连接。
+        conn.setKeepAlive(true);
         self.connected();
         self.route.readiness.finished(null);
     }
@@ -378,6 +396,8 @@ pub const Replica = struct {
         if (self.state != .ready) return;
         if (data.len == 0 and !is_fin) return;
 
+        // 推送没有请求提交阶段。回调内禁止自动扩窗，归还接收槽时再补额度。
+        if (!is_fin and Handle.isPeerInitiated(stream_id)) _ = conn.updateCredit(stream_id, true);
         if (self.enqueueRecv(stream_id, data, is_fin)) return;
 
         // 先登记失败，随后立即禁止 picoquic 继续递交该流，避免后续分片被当作新推送。
@@ -392,6 +412,12 @@ pub const Replica = struct {
         const self: *Replica = @ptrCast(@alignCast(ctx));
         if (self.state != .ready) return;
 
+        if (event == .stop_sending) {
+            conn.closeStream(stream_id);
+            // 推送的 STOP 只拒绝回执，入队会把同一段正文拆成两个槽。
+            // 只有网关发起的流才需要通知 Worker 停止客户端上传。
+            if (Handle.isPeerInitiated(stream_id)) return;
+        }
         const kind: backend_mod.RecvKind = switch (event) {
             .stream_reset => .stream_reset,
             .stop_sending => .stop_sending,
@@ -402,10 +428,6 @@ pub const Replica = struct {
             Handle.encode(self.id, self.generation, stream_id),
             kind,
         )) return self.controlOverflow();
-
-        // 后端用 STOP_SENDING 终止网关→后端这一方向；按 QUIC 约定立即 RESET_STREAM，
-        // 同时仍把事件排给 Worker，让对应客户端交换得到明确失败而非等待超时。
-        if (event == .stop_sending) conn.closeStream(stream_id);
     }
 
     /// 仅当普通槽位和应急通知都不能入队时，才用不依赖队列的连接故障通知兜底。

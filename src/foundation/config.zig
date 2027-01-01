@@ -8,6 +8,8 @@ pub const transport = @import("transport_config.zig");
 /// 所有承载完整应用帧的队列共用这个容量下限。
 pub const max_application_frame_size = protocol.frame.MAX_FRAME_SIZE;
 pub const default_max_nodes: u16 = 1024;
+/// 每个 Worker 的 Peer 入站和出站各自独立于客户端配额。
+pub const max_peer_links: u16 = 64;
 /// A connection token dedicates three bytes to the zero-based worker slot.
 pub const SessionSlot = u24;
 pub const max_session_slots: u32 = 1 << @bitSizeOf(SessionSlot);
@@ -127,11 +129,15 @@ pub const GatewayConfig = struct {
         max_queued_records: usize = 64,
         /// TLS BIO pair 每个方向的定容缓冲。
         tls_bio_capacity: usize = 64 * 1024,
+        /// TLS 与 Upgrade 共用一次时限，发送 WebSocket 关闭帧时重新计时。
         handshake_timeout_ms: u64 = 5_000,
     };
 
     /// 网关集群身份、gossip、转发隧道和静态引导配置。
     pub const Cluster = struct {
+        /// AutoHashMap 使用 u32 表示桶数，并把预留数量按负载因子放大到 2 的幂。
+        pub const max_return_path_capacity = (((1 << 31) * std.hash_map.default_max_load_percentage) - 1) / 100;
+
         /// false 时不创建 membership socket/线程，单机部署保持零额外开销。
         enabled: bool = false,
         advertise_host: []const u8 = "127.0.0.1",
@@ -310,7 +316,7 @@ pub const GatewayConfig = struct {
             if (cluster.peer_port == cluster.advertise_port or
                 cluster.peer_port == cluster.forward_port) return error.InvalidClusterConfig;
         }
-        if (node_id >= cluster.max_nodes or cluster.return_path_capacity > std.math.maxInt(u32)) return error.InvalidClusterConfig;
+        if (node_id >= cluster.max_nodes or cluster.return_path_capacity > Cluster.max_return_path_capacity) return error.InvalidClusterConfig;
         if (cluster.enabled and cluster.forward_port == cluster.advertise_port) return error.InvalidClusterConfig;
         if (cluster.enabled and cluster.secret.len < 16) return error.InvalidClusterConfig;
         if (!cluster.enabled and cluster.seeds.len != 0) return error.InvalidClusterConfig;
@@ -419,6 +425,8 @@ test "GatewayConfig rejects invalid values" {
     try std.testing.expectError(error.InvalidClusterConfig, config.validate());
     config.runtime.node_id = 1;
     config.cluster.return_path_capacity = 0;
+    try std.testing.expectError(error.InvalidClusterConfig, config.validate());
+    config.cluster.return_path_capacity = GatewayConfig.Cluster.max_return_path_capacity + 1;
     try std.testing.expectError(error.InvalidClusterConfig, config.validate());
     config.cluster.return_path_capacity = 4096;
     // 集群关闭时不会创建 forward 隧道，声明需要跨节点纠错的入口模式属于矛盾配置。

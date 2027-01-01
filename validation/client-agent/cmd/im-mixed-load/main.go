@@ -213,65 +213,6 @@ func (r *runner) run(ctx context.Context) (*summary, error) {
 		}
 	}
 
-	type concurrentResult struct {
-		category   string
-		diagnostic *diagnosticSummary
-		err        error
-	}
-	totalJobs := r.config.messages + r.config.typings + r.config.queries + 4
-	results := make(chan concurrentResult, totalJobs)
-	var wait sync.WaitGroup
-	launch := func(category string, operation func() (*diagnosticSummary, error)) {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			diagnostic, operationErr := operation()
-			results <- concurrentResult{category: category, diagnostic: diagnostic, err: operationErr}
-		}()
-	}
-
-	for index := 0; index < r.config.messages; index++ {
-		index := index
-		launch("message", func() (*diagnosticSummary, error) {
-			response, commandErr := r.command(ctx, sessions[index%len(sessions)].SessionID, map[string]any{
-				"type": "send_message", "group_id": created.Group.ID,
-				"text": r.messageText(index),
-			})
-			if commandErr != nil || !response.OK || response.Type != "message_sent" {
-				return nil, fmt.Errorf("message %d: response=%+v error=%w", index, response, commandErr)
-			}
-			return nil, nil
-		})
-	}
-	for index := 0; index < r.config.typings; index++ {
-		index := index
-		launch("typing", func() (*diagnosticSummary, error) {
-			response, commandErr := r.command(ctx, sessions[index%len(sessions)].SessionID, map[string]any{
-				"type": "typing", "group_id": created.Group.ID,
-			})
-			if commandErr != nil || !response.OK || response.Type != "accepted" {
-				return nil, fmt.Errorf("typing %d: response=%+v error=%w", index, response, commandErr)
-			}
-			return nil, nil
-		})
-	}
-	for index := 0; index < r.config.queries; index++ {
-		index := index
-		launch("query", func() (*diagnosticSummary, error) {
-			commandType := "history"
-			if index%2 != 0 {
-				commandType = "presence"
-			}
-			response, commandErr := r.command(ctx, sessions[index%len(sessions)].SessionID, map[string]any{
-				"type": commandType, "group_id": created.Group.ID,
-			})
-			if commandErr != nil || !response.OK || response.Type != commandType {
-				return nil, fmt.Errorf("%s query %d: response=%+v error=%w", commandType, index, response, commandErr)
-			}
-			return nil, nil
-		})
-	}
-
 	diagnostics := []struct {
 		name string
 		body map[string]any
@@ -281,8 +222,53 @@ func (r *runner) run(ctx context.Context) (*summary, error) {
 		{"reset-input", map[string]any{"kind": "service", "group": 1, "route_key": 0, "chunks": []string{"reset", "unwritten tail"}, "response_mode": "required", "reset_input_after": 1, "parallel": 8}},
 		{"stop-response", map[string]any{"kind": "service", "group": 1, "route_key": 0, "chunks": []string{"stop response"}, "response_mode": "required", "stop_response": true, "parallel": 8}},
 	}
+
+	type concurrentResult struct {
+		category   string
+		diagnostic *diagnosticSummary
+		err        error
+	}
+	totalJobs := r.config.messages + r.config.typings + r.config.queries + len(diagnostics)
+	results := make(chan concurrentResult, totalJobs)
+	var wait sync.WaitGroup
+	launch := func(category string, operation func() (*diagnosticSummary, error)) {
+		wait.Go(func() {
+			diagnostic, operationErr := operation()
+			results <- concurrentResult{category: category, diagnostic: diagnostic, err: operationErr}
+		})
+	}
+
+	launchCommand := func(category string, index int, commandType, expected string) {
+		launch(category, func() (*diagnosticSummary, error) {
+			body := map[string]any{"type": commandType, "group_id": created.Group.ID}
+			if commandType == "send_message" {
+				body["text"] = r.messageText(index)
+			}
+			response, err := r.command(ctx, sessions[index%len(sessions)].SessionID, body)
+			if err != nil {
+				return nil, fmt.Errorf("%s %d: %w", commandType, index, err)
+			}
+			if !response.OK || response.Type != expected {
+				return nil, fmt.Errorf("%s %d: expected %s, got %+v", commandType, index, expected, response)
+			}
+			return nil, nil
+		})
+	}
+	for index := range r.config.messages {
+		launchCommand("message", index, "send_message", "message_sent")
+	}
+	for index := range r.config.typings {
+		launchCommand("typing", index, "typing", "accepted")
+	}
+	for index := range r.config.queries {
+		commandType := "history"
+		if index%2 != 0 {
+			commandType = "presence"
+		}
+		launchCommand("query", index, commandType, commandType)
+	}
+
 	for _, diagnostic := range diagnostics {
-		diagnostic := diagnostic
 		launch("diagnostic", func() (*diagnosticSummary, error) {
 			response, exchangeErr := r.exchange(ctx, sessions[0].SessionID, diagnostic.body)
 			if exchangeErr != nil {

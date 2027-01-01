@@ -54,6 +54,11 @@ pub const DirectFactory = struct {
         self.live = 0;
     }
 
+    /// 某条路由的副本分配失败时，下轮再试，继续推进其余路由。
+    pub fn maintain(self: *DirectFactory, now: u64) void {
+        for (self.slots[0..self.live]) |*instance| instance.maintain(now) catch continue;
+    }
+
     /// 仅创建实例。若登记失败，调用方负责立即 discard。
     pub fn create(self: *DirectFactory, scope: registry.ScopedRoute, config: direct.DirectConfig) Error!*DirectTransport {
         if (self.live == self.slots.len) return Error.TooManyRoutes;
@@ -95,7 +100,7 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     var loop = try xev.Loop.init(.{});
     defer loop.deinit();
 
-    var pool = try pool_mod.BackendPool.init(std.testing.allocator, &loop, .{ .recv_slots = 8, .max_slots_per_conn = 8 });
+    var pool = try @import("testing.zig").testPool(&loop);
     defer pool.deinit();
 
     var static_resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
@@ -108,7 +113,7 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     defer factory.deinit();
 
     const endpoints = [_]direct.Endpoint{.{ .host = "127.0.0.1", .port = 9000 }};
-    const config = direct.DirectConfig{ .endpoints = &endpoints };
+    const config = direct.DirectConfig{ .unique_endpoints = &endpoints };
     const first = try factory.create(.init(1, 0, 0), config);
     const second = try factory.create(.init(2, 0, 0), config);
     try std.testing.expect(first != second);
@@ -124,4 +129,29 @@ test "the factory hands out stable addresses and refuses to grow past capacity" 
     factory.discard(second);
     const replacement = try factory.create(.init(3, 0, 0), config);
     try std.testing.expectEqual(second, replacement);
+}
+
+test "direct maintenance skips failed slots and retries them without re-creating peers" {
+    const t = std.testing;
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var pool = try @import("testing.zig").testPool(&loop);
+    defer pool.deinit();
+    var resolver = StaticResolver{ .address = foundation.net.initIp4(.{ 127, 0, 0, 1 }, 8443) };
+    var factory = try DirectFactory.init(t.allocator, resolver.asResolver(), &pool, 3);
+    defer factory.deinit();
+
+    const endpoints = [_]direct.Endpoint{.{ .host = "127.0.0.1", .port = 9000 }};
+    const first = try factory.create(.init(1, 0, 0), .{ .unique_endpoints = &.{} });
+    const second = try factory.create(.init(2, 0, 0), .{ .unique_endpoints = &endpoints });
+    factory.maintain(0);
+    try t.expectEqual(0, first.conns.len);
+    try t.expectEqual(1, second.conns.len);
+    const id = second.conns[0].id;
+
+    first.endpoints = &endpoints;
+    factory.maintain(1);
+    try t.expectEqual(1, first.conns.len);
+    try t.expectEqual(id, second.conns[0].id);
+    try t.expectEqual(2, pool.next_conn_id);
 }

@@ -2,6 +2,7 @@
 # Run from any directory. A new SQLite file keeps disposable users out of the demo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source validation/support/readiness.sh
 
 full=false
 mode=direct
@@ -52,14 +53,7 @@ start_demo() {
         ./run-im-demo.sh "${args[@]}" > "$log" 2>&1 &
     demo_pid=$!
     # First-time native dependency builds can take several minutes.
-    for ((i=0; i<1800; i++)); do
-        if ! kill -0 "$demo_pid" 2>/dev/null; then break; fi
-        if grep -Fq '真实 IM 已就绪' "$log"; then return; fi
-        sleep 0.5
-    done
-    tail -n 50 "$log" >&2
-    echo "The local demo did not become ready" >&2
-    return 1
+    wait_for_service "IM demo" "$demo_pid" "$log" log '真实 IM 已就绪' 0.5 1800
 }
 
 probe() {

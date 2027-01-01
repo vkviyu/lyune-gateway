@@ -9,6 +9,7 @@ const queue = @import("queue.zig");
 const wire = @import("wire.zig");
 const Subject = wire.Subject;
 const Broker = @import("broker.zig");
+pub const shutdownLibrary = Broker.shutdownLibrary;
 
 /// One allocation follows a message from the callback through the batch and
 /// route queues. Only release() returns its credit after the Worker is done.

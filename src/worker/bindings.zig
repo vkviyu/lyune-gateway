@@ -11,8 +11,8 @@ const QUICCallbackEvent = quic.c.CallbackEvent;
 const DataPlane = @import("data_plane.zig").DataPlane;
 const ingress = @import("ingress.zig");
 const lifecycle = @import("lifecycle.zig");
-const responses = @import("responses.zig");
-const egress = @import("egress.zig");
+const completion = @import("exchange/completion.zig");
+const streaming = @import("delivery/streaming.zig");
 
 pub fn handler(plane: *DataPlane) client_session.Handler {
     return .{ .ptr = plane, .vtable = &session_handler_vtable };
@@ -117,9 +117,8 @@ pub fn handlePeerConnection(ud: ?*anyopaque, conn: *QUICConnection) void {
 pub fn handleConnectionClose(ud: ?*anyopaque, conn: *QUICConnection, event: QUICCallbackEvent) void {
     const self = fromRaw(ud);
     const handle = self.conn_manager.handleForCallback(@intFromPtr(conn.inner)) orelse return;
-    const ctx = self.conn_manager.getByHandle(handle).?;
-    const reason = ctx.offline_reason orelse switch (event) {
-        .application_close => protocol.body.SessionLifecycle.Reason.application_closed,
+    const reason: protocol.body.SessionLifecycle.Reason = switch (event) {
+        .application_close => .application_closed,
         .stateless_reset => .stateless_reset,
         else => .transport_closed,
     };
@@ -154,22 +153,23 @@ pub fn handleStreamControl(
 
 pub fn handleDatagram(ud: ?*anyopaque, conn: *QUICConnection, data: []const u8) void {
     const self = fromRaw(ud);
-    const handle = self.conn_manager.handleForCallback(@intFromPtr(conn.inner)) orelse {
-        self.datagrams_in +%= 1;
-        self.datagrams_dropped +%= 1;
-        return;
-    };
+    const handle = self.conn_manager.handleForCallback(@intFromPtr(conn.inner));
     ingress.handleEphemeral(self, handle, data);
 }
 
 /// Finish business cleanup before the binding frees its transport resources.
 fn closeClientSession(self: *DataPlane, handle: SessionHandle, reason: protocol.body.SessionLifecycle.Reason) void {
     const ctx = self.conn_manager.getByHandle(handle) orelse return;
-    lifecycle.publishOffline(self, ctx, ctx.offline_reason orelse reason);
-    responses.cancelSession(self, handle);
-    var inputs = ctx.inbound_exchanges.valueIterator();
-    while (inputs.next()) |entry| {
-        if (entry.input == .peer) egress.abortSessionById(self, entry.input.peer);
+    if (ctx.peer_node) {
+        // Peer listeners accept push streams only. They never own service or auth routes.
+        var inputs = ctx.inbound_exchanges.valueIterator();
+        while (inputs.next()) |entry| {
+            if (entry.input == .peer) streaming.abortSessionById(self, entry.input.peer);
+        }
+    } else {
+        lifecycle.publishOffline(self, ctx, ctx.offline_reason orelse reason);
+        completion.cancelSession(self, handle);
+        streaming.detachLocal(self, ctx, .closed);
     }
     self.conn_manager.removeSession(handle);
 }

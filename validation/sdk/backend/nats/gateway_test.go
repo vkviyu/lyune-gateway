@@ -218,6 +218,7 @@ func runRelay(t *testing.T, auth credentials) {
 		payload := strings.Repeat("x", protocol.MaxBodySize)
 		request(t, c, 0, payload, payload)
 	})
+	t.Run("RejectedPushes", func(t *testing.T) { rejectedPushes(t, c, cfg) })
 	t.Run("Limits", func(t *testing.T) { saturate(t, c, svc) })
 	t.Run("Malformed", func(t *testing.T) { malformed(t, c, cfg) })
 	t.Run("ReplicaBackpressure", func(t *testing.T) { replicaBackpressure(t, c, cfg) })
@@ -258,11 +259,23 @@ func runRelay(t *testing.T, auth credentials) {
 		}
 	})
 	t.Run("Reload", func(t *testing.T) {
-		fixture.writeConfig(t, true)
-		check(t, g.cmd.Process.Signal(syscall.SIGHUP))
-		g.wait(t, "[RELOAD] applied", 1)
+		reload := func(hot bool, marker string, count int) {
+			t.Helper()
+			fixture.writeConfig(t, hot)
+			check(t, g.cmd.Process.Signal(syscall.SIGHUP))
+			g.wait(t, marker, count)
+		}
+		reload(true, "[RELOAD] applied: 0 SNI name(s), 2 route(s) added", 1)
 		request(t, c, 3, "added", "7:added")
 		request(t, d, 3, "added", "8:added")
+		const unchanged = "[RELOAD] applied: 0 SNI name(s), 0 route(s) added"
+		reload(true, unchanged, 1)
+		// Compare against the last successful reload. A rejected removal must
+		// preserve both the live routes and the baseline of the next diff.
+		reload(false, "[RELOAD] configuration reload failed: RouteRemoved", 1)
+		request(t, c, 3, "preserved", "7:preserved")
+		reload(true, unchanged, 2)
+		request(t, d, 3, "preserved", "8:preserved")
 		if strings.Count(g.log(), "[NATS] broker ready") != 1 {
 			t.Fatal("expected one connection per named backend")
 		}

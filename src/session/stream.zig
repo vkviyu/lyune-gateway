@@ -7,6 +7,13 @@ pub const StreamType = enum {
 
     pub const limit: u64 = 1 << 62;
 
+    /// Advance one bidirectional sequence. The value after its last usable ID
+    /// is an exhaustion sentinel. Callers decide when to commit the advance.
+    pub fn following(id: u64) error{StreamIdExhausted}!u64 {
+        if (id >= limit) return error.StreamIdExhausted;
+        return id + 4;
+    }
+
     /// Unidirectional or out-of-range IDs cannot carry a Lyune exchange.
     pub fn fromStreamId(id: u64) ?StreamType {
         if (id >= limit) return null;

@@ -106,6 +106,7 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
     const reload_thread = try reload.spawn(&reloader);
     defer reload.shutdown(&reloader, reload_thread);
 
+    const worker_count = coordinator.workerCount();
     const address = config.server_quic.bind_address;
     std.log.info("Starting Gateway on {}.{}.{}.{}:{} (libxev: {s}) with {} threads...", .{
         address[0],
@@ -114,23 +115,23 @@ pub fn run(io_iface: std.Io, allocator: std.mem.Allocator, config: *RuntimeConfi
         address[3],
         config.server_quic.bind_port,
         @tagName(builtin.os.tag),
-        config.threads,
+        worker_count,
     });
 
-    if (config.threads <= 1) {
+    if (worker_count <= 1) {
         return runSingleWorker(allocator, 0, config, .{}, &coordinator);
     }
 
-    const groups = try listeners.Groups.init(allocator, config.threads, .{
+    const groups = try listeners.Groups.init(allocator, worker_count, .{
         .client = foundation.net.initIp4(address, config.server_quic.bind_port),
         .peer = if (config.peer_quic) |peer| foundation.net.initIp4(peer.bind_address, peer.bind_port) else null,
         .wss = if (config.wss) |tls| foundation.net.initIp4(tls.bind_address, tls.bind_port) else null,
     });
     defer groups.deinit();
 
-    const threads = try allocator.alloc(std.Thread, config.threads);
+    const threads = try allocator.alloc(std.Thread, worker_count);
     defer allocator.free(threads);
-    const contexts = try allocator.alloc(WorkerStartContext, config.threads);
+    const contexts = try allocator.alloc(WorkerStartContext, worker_count);
     defer allocator.free(contexts);
 
     var gate: WorkerStartGate = .{ .io = io_iface };

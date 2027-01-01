@@ -6,7 +6,9 @@ const std = @import("std");
 const quic_c = @import("c.zig");
 
 extern fn lyune_stream_has_room(cnx: quic_c.QuicCnx, id: u64, bytes: usize, records: usize) c_int;
-extern fn lyune_stream_credit(cnx: quic_c.QuicCnx, id: u64, paused: c_int) c_int;
+extern fn lyune_stream_send_open(cnx: quic_c.QuicCnx, id: u64) c_int;
+const Credit = enum(c_int) { unchanged = 0, paused = 1, extended = 2 };
+extern fn lyune_stream_credit(cnx: quic_c.QuicCnx, id: u64, paused: c_int) Credit;
 
 pub const Connection = struct {
     /// inner 存储 picoquic 的 C 连接指针（picoquic_cnx_t*）。这是对 C 结构体的包装
@@ -27,13 +29,33 @@ pub const Connection = struct {
         return quic_c.c.picoquic_get_local_cnxid(self.inner);
     }
 
+    pub fn getRemoteConnectionId(self: *const Connection) quic_c.ConnectionId {
+        return quic_c.c.picoquic_get_remote_cnxid(self.inner);
+    }
+
+    /// 握手后由 picoquic 按双方协商的空闲超时安排保活。
+    pub fn setKeepAlive(self: Connection, enabled: bool) void {
+        if (enabled) quic_c.c.picoquic_enable_keep_alive(self.inner, 0) else quic_c.c.picoquic_disable_keep_alive(self.inner);
+    }
+
     pub fn congested(self: Connection, id: u64, paused: bool) bool {
         const limit: usize = if (paused) 128 else 256;
         return lyune_stream_has_room(self.inner, id, limit * 1024, limit) == 0;
     }
 
-    pub fn updateCredit(self: Connection, id: u64, paused: bool) bool {
-        return lyune_stream_credit(self.inner, id, @intFromBool(paused)) != 0;
+    /// 远端 FIN / RESET 可能先于应用 OPEN 到达，也可能晚于本端回报或 STOP。
+    /// 只有仍可写的半边需要收尾。返回 true 时端点有新的发送工作。
+    pub fn finishSendIfOpen(self: *Connection, id: u64, end: enum { fin, reset }) bool {
+        if (lyune_stream_send_open(self.inner, id) == 0) return false;
+        switch (end) {
+            .fin => self.streamWrite(id, &.{}, true) catch self.closeStream(id),
+            .reset => self.closeStream(id),
+        }
+        return true;
+    }
+
+    pub fn updateCredit(self: Connection, id: u64, paused: bool) Credit {
+        return lyune_stream_credit(self.inner, id, @intFromBool(paused));
     }
 
     /// Bound data already in flight when credit stops, including tiny chunks.

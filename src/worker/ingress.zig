@@ -7,12 +7,13 @@ const std = @import("std");
 const protocol = @import("../protocol/mod.zig");
 const codec = protocol.codec;
 const AppError = protocol.frame.AppError;
+const completion = @import("exchange/completion.zig");
 const service = @import("ingress/service.zig");
 const connection = @import("connection.zig");
 const ConnectionContext = connection.ConnectionContext;
 const client_session = @import("../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
-const egress = @import("egress.zig");
+const streaming = @import("delivery/streaming.zig");
 const DataPlane = @import("data_plane.zig").DataPlane;
 
 const dispatch = @import("ingress/dispatch.zig");
@@ -26,13 +27,14 @@ const FrameDispatcher = struct {
     plane: *DataPlane,
     ctx: *ConnectionContext,
     stream_id: u64,
+    transport_fin: bool,
     outcome: dispatch.FrameOutcome = .continue_stream,
 
     /// 逐帧分派；返回 false 让分帧循环立即停止。
     ///
     /// FrameBuffers 保证回调期间残帧字节有效。销毁连接仍须等整个分帧循环退出。
-    fn onFrame(self: *FrameDispatcher, parsed: codec.Frame) bool {
-        self.outcome = dispatch.dispatchFrame(self.plane, self.ctx, self.stream_id, parsed);
+    pub fn onFrame(self: *FrameDispatcher, parsed: codec.Frame) !bool {
+        self.outcome = dispatch.dispatchFrame(self.plane, self.ctx, self.stream_id, parsed, self.transport_fin);
         return self.outcome == .continue_stream;
     }
 };
@@ -67,17 +69,18 @@ pub fn handleSessionData(self: *DataPlane, session: SessionHandle, stream_id: u6
 
     // Never infer retirement from the numeric age of an OPEN: QUIC streams are
     // independently ordered. Existing parsers and exchanges take precedence.
-    if (ctx.inboundExchange(stream_id) == null and ctx.spills.get(stream_id) == null and
-        ctx.stopped_inputs.contains(stream_id, false))
-    {
-        // An earlier peer OPEN may have ended the exchange before the transport FIN.
-        if (ctx.peer_node and is_fin) finishClientStream(self, ctx, stream_id);
+    const active = ctx.inboundExchange(stream_id);
+    if (active == null and ctx.inputStopped(stream_id) and ctx.spills.get(stream_id) == null) return;
+
+    // Empty records must preserve an early STOP. After Peer EOF only FIN matters.
+    if (data.len == 0 or (ctx.peer_node and active != null and active.?.input == .complete)) {
+        if (is_fin) endClientInput(self, ctx, stream_id, .fin);
         return;
     }
 
-    var dispatcher = FrameDispatcher{ .plane = self, .ctx = ctx, .stream_id = stream_id };
+    var dispatcher = FrameDispatcher{ .plane = self, .ctx = ctx, .stream_id = stream_id, .transport_fin = is_fin };
 
-    ctx.spills.drain(stream_id, data, self.nowUs, FrameDispatcher, &dispatcher, FrameDispatcher.onFrame) catch |err| {
+    ctx.spills.drain(stream_id, data, self.nowUs, &dispatcher) catch |err| {
         if (err == error.TooManyPartialFrames) {
             refusePartialInput(self, ctx, stream_id);
             return;
@@ -100,7 +103,7 @@ pub fn handleSessionData(self: *DataPlane, session: SessionHandle, stream_id: u6
         .continue_stream, .stop_stream => {},
     }
 
-    if (is_fin) finishClientStream(self, ctx, stream_id);
+    if (is_fin) endClientInput(self, ctx, stream_id, .fin);
 
     // 关闭连接推迟到分帧循环之外：循环里分派的帧指向 spill 缓冲，
     // 连接一旦销毁，后续迭代就会读到已释放内存。
@@ -112,13 +115,10 @@ pub fn handleSessionData(self: *DataPlane, session: SessionHandle, stream_id: u6
 fn refusePartialInput(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64) void {
     if (ctx.inboundExchange(stream_id) != null) {
         ctx.transport.stopReceive(stream_id, 0);
-        resetClientInput(self, ctx, stream_id);
+        endClientInput(self, ctx, stream_id, .reset);
         return;
     }
-    ctx.stopped_inputs.remember(stream_id);
-    ctx.retired_inputs.remember(stream_id);
-    ctx.transport.discard(stream_id, 0);
-    ctx.noteResponseClosed(stream_id);
+    if (ctx.transport.claimInboundExchange(stream_id)) ctx.discardInput(stream_id);
 }
 
 /// 对端显式取消某个方向。
@@ -129,84 +129,71 @@ fn refusePartialInput(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64)
 /// 传输无关的方向取消入口。WSS RESET/STOP record 与 QUIC 对应事件共享同一处状态收敛。
 pub fn handleSessionControl(self: *DataPlane, session: SessionHandle, stream_id: u64, event: client_session.StreamControl) void {
     const ctx = self.conn_manager.getByHandle(session) orelse return;
-    switch (event) {
-        .reset => resetClientInput(self, ctx, stream_id),
-        .stop => {
-            const stream_type = client_session.StreamType.fromStreamId(stream_id) orelse return;
-            if (stream_type == .server_bidi) {
-                // Detach before reset so later chunks and duplicate STOPs leave this stream alone.
-                const token = self.conn_manager.tokenFor(session) orelse return;
-                if (self.egress.sessions.removeLocal(token, stream_id)) ctx.transport.resetSend(stream_id, 0);
-                return;
-            }
-            if (!ctx.peer_node) _ = self.inflight.suppressClientResponse(ctx.session_handle, stream_id);
-
-            // RFC 9000 的 STOP_SENDING 要求发送方用 RESET_STREAM 收敛自己的发送状态。
-            // 不复用 replyControl：任何应用字节都可能被 reset 丢掉，而且对端已经明确
-            // 表示不再接收这一方向。
-            ctx.resetOpenResponse(stream_id);
-        },
-    }
-}
-
-/// 丢弃一条被 RESET_STREAM 中止的输入方向及其局部分帧状态。
-fn resetClientInput(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64) void {
-    const had_spill = ctx.spills.get(stream_id) != null;
-    ctx.spills.drop(stream_id);
-
-    const active = ctx.inboundExchange(stream_id) orelse {
-        if (client_session.StreamType.fromStreamId(stream_id) != .client_bidi) return;
-        // A physical FIN may already have removed the parser, while a completed
-        // request still owns its response. RESET then only acknowledges input.
-        if (self.inflight.ownsClientStream(ctx.session_handle, stream_id)) return;
-        if (!had_spill and (ctx.retired_inputs.contains(stream_id, true) or
-            ctx.stopped_inputs.contains(stream_id, true))) return;
-        // RESET 可能先于同一流已排队的应用字节到达，picoquic 会按最终大小丢弃那些
-        // 字节。此时还没有 InboundExchange，但返回方向仍必须明确异常结束。
-        ctx.resetOpenResponse(stream_id);
-        ctx.stopped_inputs.remember(stream_id);
-        ctx.retired_inputs.remember(stream_id);
+    const kind = client_session.StreamType.fromStreamId(stream_id) orelse return;
+    if (kind == .server_bidi) {
+        if (event == .stop) streaming.detachLocal(self, ctx, .{ .stop = stream_id });
         return;
-    };
-    switch (active.input) {
-        .complete => {},
-        .service => |backend| {
-            self.cancelBackendStream(backend.key);
-            self.inflight.closeRoute(backend.key);
-        },
-        .peer => |session_id| egress.abortSessionById(self, session_id),
     }
-    if (active.input != .complete or ctx.peer_node) {
-        ctx.resetOpenResponse(stream_id);
-        ctx.stopped_inputs.remember(stream_id);
+    switch (event) {
+        .reset => endClientInput(self, ctx, stream_id, .reset),
+        .stop => stopClientResponse(self, ctx, stream_id),
     }
-    // 已经完整提交的请求只释放输入解析状态，回程映射继续存活；RESET_STREAM 本身
-    // 不等同于 STOP_SENDING，客户端仍可能等待另一方向的响应。
-    ctx.retireInput(stream_id);
 }
 
-/// 对端结束输入方向（Raw QUIC 或 WSS FIN）。
-///
-/// FIN 恰好落在帧边界时可以代替应用 EOF。残帧表示输入被截断，
-/// 此时沿用 RESET 的回收逻辑，不能给未完整的请求回写成功 FIN。
-fn finishClientStream(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64) void {
-    if (ctx.spills.get(stream_id)) |spill| {
-        std.log.warn("[STREAM] stream {} ended with {} bytes of a partial frame", .{ stream_id, spill.items.len });
-        return resetClientInput(self, ctx, stream_id);
-    }
+/// STOP closes only the reply. An upload can precede, follow or outlive it.
+fn stopClientResponse(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64) void {
+    const session = ctx.session_handle;
+    if (ctx.peer_node) return ctx.resetOpenResponse(stream_id);
 
-    // 节点投递没有业务回复，仍需结束双向流的返回半边，才能归还流额度。
-    // 单帧投递根本不登记交换，因此必须在查表前执行。
-    if (ctx.peer_node) ctx.finishResponse(stream_id, &.{});
-    const active = ctx.inboundExchange(stream_id) orelse return;
-    switch (active.input) {
-        .complete => {},
-        .peer => |session_id| {
-            // 对等节点提前 FIN，不再有尾帧，终止下游投递。
-            egress.abortSessionById(self, session_id);
-        },
-        .service => service.append(self, ctx, stream_id, active, null) catch return,
+    if (ctx.inboundExchange(stream_id)) |active| {
+        if (active.input == .service) {
+            self.inflight.suppressRouteResponse(active.input.service.key);
+        } else {
+            _ = self.inflight.suppressClientResponse(session, stream_id);
+        }
+    } else if (ctx.spills.get(stream_id) == null) {
+        // After FIN, only an outstanding reply still needs a RESET. Before
+        // OPEN, keep the STOP in the bounded input table until bytes arrive.
+        if (ctx.inputRetired(stream_id)) {
+            if (!self.inflight.suppressClientResponse(session, stream_id)) return;
+        } else {
+            ctx.spills.reserveInput(stream_id) catch return refusePartialInput(self, ctx, stream_id);
+        }
     }
+    ctx.resetOpenResponse(stream_id);
+}
+
+/// 帧边界上的 FIN 可以代替应用 EOF。截断帧与 RESET 都只能中止未完成的输入。
+fn endClientInput(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, end: enum { fin, reset }) void {
+    const spill = ctx.spills.get(stream_id);
+    const pending = if (spill) |buf| buf.items.len else 0;
+    const clean_fin = end == .fin and pending == 0;
+    if (end == .fin and pending != 0)
+        std.log.warn("[STREAM] stream {} ended with {} bytes of a partial frame", .{ stream_id, pending });
+
+    // 节点单帧投递与 FIN 同批到达时没有输入条目，仍需归还双向流额度。
+    if (ctx.peer_node and clean_fin) ctx.finishResponse(stream_id, &.{});
+
+    if (ctx.inboundExchange(stream_id)) |active| {
+        switch (active.input) {
+            .complete => {},
+            .peer => |id| streaming.abortSessionById(self, id),
+            .service => |backend| if (clean_fin)
+                service.append(self, ctx, stream_id, active, null) catch return
+            else
+                completion.cancelUpload(self, backend.key),
+        }
+        // 已提交的认证和业务请求仍可正常返回，RESET 只取消输入。
+        if (clean_fin or (active.input == .complete and !ctx.peer_node)) return ctx.retireInput(stream_id);
+    } else {
+        if (ctx.peer_node and clean_fin) return;
+        if (!ctx.peer_node and end == .reset and spill == null and ctx.inputRetired(stream_id)) return;
+        // OPEN 未收齐就结束也要消耗 WSS 流号。重复 FIN 不能破坏之前提交的回复。
+        if (!ctx.transport.claimInboundExchange(stream_id)) return ctx.spills.drop(stream_id);
+    }
+    // 先查询残帧中保存的 STOP，避免重复 RESET，然后再释放解析状态。
+    ctx.resetOpenResponse(stream_id);
+    ctx.markInputStopped(stream_id);
     ctx.retireInput(stream_id);
 }
 

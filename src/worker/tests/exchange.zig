@@ -16,18 +16,17 @@ const responses = @import("../responses.zig");
 const DataPlane = @import("../data_plane.zig").DataPlane;
 
 const fixture = @import("fixture.zig");
-const testWorker = fixture.testWorker;
-const testCoordinator = fixture.testCoordinator;
 const test_route = fixture.test_route;
 const test_realm = fixture.test_realm;
 
 // Count all operations between checkpoints: an extra FIN, reset or close must fail the test.
 pub const Trace = struct {
-    pub const Op = enum { open, write, stop, reset, discard, close, invalidate };
+    pub const Op = enum { open, write, stop, reset, discard, close, invalidate, ephemeral };
     calls: usize = 0,
     fail_next_write: bool = false,
     blocked: bool = false,
     paused: bool = false,
+    claimed: @import("../connection.zig").StreamHistory = .{},
     op: Op = undefined,
     stream: StreamHandle = undefined,
     fin: bool = false,
@@ -58,6 +57,7 @@ pub const Trace = struct {
 
     pub fn session(self: *@This()) TransportSession {
         return TransportSession.init(.raw_quic, self, &.{
+            .input_ended = inputEnded,
             .claim_inbound_exchange = claim,
             .write = write,
             .congested = congested,
@@ -80,7 +80,11 @@ pub const Trace = struct {
         cast(ptr).paused = paused;
         return paused;
     }
-    fn claim(_: *anyopaque, _: u64) bool {
+    fn inputEnded(ptr: *anyopaque, stream: u64) bool {
+        return cast(ptr).claimed.contains(stream);
+    }
+    fn claim(ptr: *anyopaque, stream: u64) bool {
+        cast(ptr).claimed.remember(stream);
         return true;
     }
     fn write(ptr: *anyopaque, stream: u64, bytes: []const u8, fin: bool) TransportSession.Error!void {
@@ -91,8 +95,8 @@ pub const Trace = struct {
         }
         trace.record(.write, stream, bytes, fin);
     }
-    fn ephemeral(_: *anyopaque, _: []const u8) TransportSession.Error!void {
-        unreachable;
+    fn ephemeral(ptr: *anyopaque, data: []const u8) TransportSession.Error!void {
+        cast(ptr).record(.ephemeral, 0, data, false);
     }
     fn reset(ptr: *anyopaque, stream: u64, _: u64) void {
         cast(ptr).record(.reset, stream, "", false);
@@ -124,7 +128,7 @@ const Backend = struct {
     next_stream: StreamHandle = 0,
     pending: ?backend.transport.TransportRecv = null,
     released: usize = 0,
-    failure: ?backend.transport.StreamSelector = null,
+    failures: []const backend.transport.StreamSelector = &.{},
     stopped_write: ?StreamHandle = null,
 
     pub fn congested(self: *@This(), _: StreamHandle, _: bool) bool {
@@ -145,16 +149,17 @@ const Backend = struct {
         self.sent.record(if (handle == null) .open else .write, stream, bytes, fin);
         return stream;
     }
-    pub fn receiveImpl(self: *@This()) backend.TransportError!?backend.transport.TransportRecv {
-        if (self.failure != null) return error.ConnectionFailed;
+    pub fn receiveImpl(self: *@This()) ?backend.transport.Receive {
+        if (self.failures.len != 0) {
+            const selector = self.failures[0];
+            self.failures = self.failures[1..];
+            return .{ .failure = .{ .err = error.ConnectionFailed, .selector = selector } };
+        }
         defer self.pending = null;
-        return self.pending;
+        return .{ .event = self.pending orelse return null };
     }
     pub fn releaseRecvImpl(self: *@This(), _: backend.transport.TransportRecv) void {
         self.released += 1;
-    }
-    pub fn failureSelectorImpl(self: *@This()) backend.transport.StreamSelector {
-        return self.failure.?;
     }
     pub fn invalidateStreamImpl(self: *@This(), stream: StreamHandle) void {
         self.sent.record(.invalidate, stream, "", false);
@@ -171,21 +176,18 @@ pub const Fixture = struct {
 
     // Initialize in place because the registry, worker and handler borrow fixture members.
     pub fn init(self: *@This()) !void {
-        const allocator = std.testing.allocator;
-        self.coordinator = try testCoordinator(allocator);
-        errdefer self.coordinator.deinit();
-        try self.coordinator.start();
-        errdefer self.coordinator.stop();
-        self.worker = try testWorker(allocator, &self.coordinator, self.server.transport());
-        errdefer self.worker.deinit();
+        self.worker = try fixture.startWorker(&self.coordinator, 1, self.server.transport());
+        errdefer fixture.stopWorker(&self.worker);
         self.handler = bindings.handler(&self.worker);
         self.session = try self.handler.accept(self.client.session(), null);
     }
 
     pub fn deinit(self: *@This()) void {
-        self.worker.deinit();
-        self.coordinator.stop();
-        self.coordinator.deinit();
+        fixture.stopWorker(&self.worker);
+    }
+
+    pub fn context(self: *@This()) *@import("../connection.zig").ConnectionContext {
+        return self.worker.conn_manager.getByHandle(self.session).?;
     }
 
     pub fn open(self: *@This(), session: SessionHandle, stream: u64) !inflight.StreamKey {
@@ -217,16 +219,16 @@ pub const Fixture = struct {
         try client.expect(.write, stream, bytes, fin);
     }
 
-    /// Exercise the receive-error path and account for exactly the injected failure.
-    pub fn failBackend(self: *@This(), selector: backend.transport.StreamSelector) !void {
+    /// All scoped failures queued at entry must be handled in a single turn.
+    pub fn failBackends(self: *@This(), failures: []const backend.transport.StreamSelector) !void {
         ReceiveErrors.count = 0;
         ReceiveErrors.last = null;
         err_handler.setHandler(ReceiveErrors.record);
         defer err_handler.setHandler(null);
-        self.server.failure = selector;
-        defer self.server.failure = null;
+        self.server.failures = failures;
+        defer self.server.failures = &.{};
         responses.drain(&self.worker, self.server.transport(), test_realm);
-        try std.testing.expectEqual(@as(usize, 1), ReceiveErrors.count);
+        try std.testing.expectEqual(failures.len, ReceiveErrors.count);
         try std.testing.expectEqual(error.ConnectionFailed, ReceiveErrors.last.?);
     }
 

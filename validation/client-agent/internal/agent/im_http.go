@@ -6,6 +6,15 @@ import (
 	"time"
 )
 
+type imSessionRequest struct {
+	SessionID string `json:"session_id"`
+}
+
+type imExchangeRequest struct {
+	imSessionRequest
+	ExchangeRequest
+}
+
 // Only the HTTP adapter understands session IDs and browser polling.
 func (s *Server) requireIMSession(w http.ResponseWriter, id string) *imAppSession {
 	session, err := s.imSession(id)
@@ -16,16 +25,7 @@ func (s *Server) requireIMSession(w http.ResponseWriter, id string) *imAppSessio
 	return session
 }
 
-func (s *Server) handleIMAuth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request imAuthRequest
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+func (s *Server) handleIMAuth(w http.ResponseWriter, r *http.Request, request imAuthRequest) {
 	appSession, created, err := s.imSessionForAuth(r.Context(), request)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
@@ -43,10 +43,6 @@ func (s *Server) handleIMAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIMStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
-		return
-	}
 	appSession := s.requireIMSession(w, r.URL.Query().Get("session_id"))
 	if appSession == nil {
 		return
@@ -54,16 +50,7 @@ func (s *Server) handleIMStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, appSession.status())
 }
 
-func (s *Server) handleIMCommand(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request imCommandRequest
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+func (s *Server) handleIMCommand(w http.ResponseWriter, r *http.Request, request imCommandRequest) {
 	appSession := s.requireIMSession(w, request.SessionID)
 	if appSession == nil {
 		return
@@ -78,35 +65,11 @@ func (s *Server) handleIMCommand(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
-func (s *Server) handleIMExchange(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request struct {
-		SessionID string `json:"session_id"`
-		ExchangeRequest
-	}
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	if err := PrepareExchangeRequest(&request.ExchangeRequest); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	appSession := s.requireIMSession(w, request.SessionID)
-	if appSession == nil {
-		return
-	}
-	writeExchangeResponse(w, RunExchanges(r.Context(), appSession.cli.Conn(), request.ExchangeRequest))
+func (s *Server) handleIMExchange(w http.ResponseWriter, r *http.Request, request imExchangeRequest) {
+	s.serveExchange(w, r, request.ExchangeRequest, &request.SessionID)
 }
 
 func (s *Server) handleIMEvents(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
-		return
-	}
 	appSession := s.requireIMSession(w, r.URL.Query().Get("session_id"))
 	if appSession == nil {
 		return
@@ -120,18 +83,7 @@ func (s *Server) handleIMEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
-func (s *Server) handleIMLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request struct {
-		SessionID string `json:"session_id"`
-	}
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+func (s *Server) handleIMLogout(w http.ResponseWriter, r *http.Request, request imSessionRequest) {
 	appSession, err := s.imSession(request.SessionID)
 	if err == nil {
 		s.removeIMSession(request.SessionID)
@@ -140,18 +92,7 @@ func (s *Server) handleIMLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleIMViolateServerStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	var request struct {
-		SessionID string `json:"session_id"`
-	}
-	if err := decodeJSON(r, &request); err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
+func (s *Server) handleIMViolateServerStream(w http.ResponseWriter, r *http.Request, request imSessionRequest) {
 	appSession := s.requireIMSession(w, request.SessionID)
 	if appSession == nil {
 		return

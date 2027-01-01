@@ -9,7 +9,7 @@ const Fixture = @import("exchange.zig").Fixture;
 const StreamKey = @import("../inflight.zig").StreamKey;
 
 fn beginAuth(f: *Fixture, stream: u64) !StreamKey {
-    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    const ctx = f.context();
     ctx.auth_policy.route = fixture.test_route;
     var buf: [128]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
@@ -27,13 +27,34 @@ fn beginAuth(f: *Fixture, stream: u64) !StreamKey {
     return key;
 }
 
+test "late RESET preserves authentication after FIN and input history eviction" {
+    var f = Fixture{};
+    try f.init();
+    defer f.deinit();
+    const key = try beginAuth(&f, 4);
+    const ctx = f.context();
+    try t.expect(ctx.inboundExchange(4) == null);
+    f.handler.control(f.session, 4, .reset);
+    ctx.stopped_inputs.remember(4096);
+    f.handler.control(f.session, 4, .reset);
+    try f.client.quiet();
+    try f.server.sent.quiet();
+    try t.expect(f.worker.inflight.hasAuth(key));
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    const reply = try encoder.encodeControlFrame(.auth_failure, "denied");
+    try f.deliver(key, .data, reply, true);
+    try f.client.expect(.write, 4, reply, true);
+    try t.expectEqual(0, f.worker.inflight.authCount());
+}
+
 test "oversized authentication response without FIN retires only its own exchange" {
     var f = Fixture{};
     try f.init();
     defer f.deinit();
     const bad = try beginAuth(&f, 0);
     const sibling = try beginAuth(&f, 4);
-    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    const ctx = f.context();
 
     var buf: [frame.MAX_FRAME_SIZE]u8 = undefined;
     var encoder = codec.FrameEncoder.init(&buf);
@@ -69,6 +90,34 @@ test "oversized authentication response without FIN retires only its own exchang
     try t.expectEqual(32, ctx.dest_id);
     try t.expectEqual(0, f.worker.inflight.authCount());
     try t.expectEqual(0, f.worker.inflight.auth_quota.count(fixture.test_realm));
+}
+
+test "a STOP preceding the auth OPEN survives response history eviction" {
+    var f = Fixture{};
+    try f.init();
+    defer f.deinit();
+    const ctx = f.context();
+    f.handler.control(f.session, 4, .stop);
+    try f.client.expect(.reset, 4, "", false);
+    ctx.noteResponseClosed(4096);
+    // An empty, non-final WSS STREAM does not advance the input.
+    f.handler.streamData(f.session, 4, "", false);
+    try t.expect(ctx.responseClosed(4));
+    const key = try beginAuth(&f, 4);
+    try t.expectEqual(0, ctx.spills.count());
+    try t.expect(!ctx.responseClosed(4));
+    f.handler.control(f.session, 4, .stop);
+    try f.client.quiet();
+
+    var grant: [protocol.body.AuthGrant.SIZE]u8 = undefined;
+    try (protocol.body.AuthGrant{ .dest_id = 35, .ttl_seconds = 60 }).encode(&grant);
+    var buf: [128]u8 = undefined;
+    var encoder = codec.FrameEncoder.init(&buf);
+    try f.deliver(key, .data, try encoder.encodeControlFrame(.auth_success, &grant), true);
+    try t.expect(ctx.authenticated);
+    try t.expectEqual(35, ctx.dest_id);
+    try t.expectEqual(0, f.worker.inflight.authCount());
+    try f.client.quiet();
 }
 
 test "a trailing byte before FIN rejects authentication even when the caller stopped reading" {
@@ -108,7 +157,7 @@ test "authentication reservation failure never forwards the login" {
     var f = Fixture{};
     try f.init();
     defer f.deinit();
-    const ctx = f.worker.conn_manager.getByHandle(f.session).?;
+    const ctx = f.context();
     ctx.auth_policy.route = fixture.test_route;
     f.worker.inflight.allocator = t.failing_allocator;
     defer f.worker.inflight.allocator = t.allocator;

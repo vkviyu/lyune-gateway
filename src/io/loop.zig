@@ -19,6 +19,7 @@ const burst_limit = 32;
 
 const send_queue = @import("send_queue.zig");
 pub const Packet = send_queue.Packet;
+pub const SendQueueStats = send_queue.Queue.Stats;
 
 pub const RecvCallback = *const fn (
     ctx: *anyopaque,
@@ -69,12 +70,12 @@ pub const IoLoop = struct {
     pub fn init(allocator: std.mem.Allocator, addr: [4]u8, port: u16, loop: *xev.Loop, socket_fd: ?std.posix.socket_t) Error!Self {
         const local_addr = net.initIp4(addr, port);
 
-        var udp = if (socket_fd) |fd|
-            xev.UDP.initFd(fd)
-        else
-            xev.UDP.init(local_addr) catch return Error.SocketCreateFailed;
+        // 只有启动时预绑定的监听组可以复用端口。libxev 的 UDP.bind
+        // 默认开启 REUSEPORT，两个独立的 QUIC 客户端可能分到同一个临时端口。
+        const fd = socket_fd orelse socket.bind(local_addr, .udp) catch |err|
+            return if (err == error.BindFailed) Error.BindFailed else Error.SocketCreateFailed;
+        const udp = xev.UDP.initFd(fd);
         errdefer closeUdp(udp);
-        if (socket_fd == null) udp.bind(local_addr) catch return Error.BindFailed;
 
         const timer = xev.Timer.init() catch return Error.TimerInitFailed;
         return .{
@@ -415,6 +416,8 @@ test "async UDP writes own the tail, preserve order and resume the pump once" {
     defer loop.deinit();
     var sender = try IoLoop.init(t.allocator, .{ 127, 0, 0, 1 }, 0, &loop, null);
     defer sender.deinit();
+    // An outgoing QUIC socket owns its port, even when the kernel chose it.
+    try t.expectError(error.BindFailed, socket.bind(sender.getLocalAddr(), .shared_udp));
     var sink = try IoLoop.init(t.allocator, .{ 127, 0, 0, 1 }, 0, &loop, null);
     defer sink.deinit();
     var probe: Probe = .{};

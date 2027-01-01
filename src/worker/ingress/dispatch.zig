@@ -10,7 +10,8 @@ const codec = protocol.codec;
 const auth = @import("../auth.zig");
 const connection = @import("../connection.zig");
 const ConnectionContext = connection.ConnectionContext;
-const egress = @import("../egress.zig");
+const fanout = @import("../delivery/fanout.zig");
+const streaming = @import("../delivery/streaming.zig");
 const DataPlane = @import("../data_plane.zig").DataPlane;
 
 const service = @import("service.zig");
@@ -39,7 +40,7 @@ pub const FrameOutcome = enum {
 /// 先看这条流有没有在进行中的交换，再决定这一帧的含义——目的地是流级属性，
 /// 只在 OPEN 上声明，所以 DATA 的去向只能从交换状态里查。这也顺带消掉了帧走私：
 /// 后续帧即使伪造 8 字节的 OPEN 帧头，也改不了已经定型的投递目标。
-pub fn dispatchFrame(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame) FrameOutcome {
+pub fn dispatchFrame(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame, transport_fin: bool) FrameOutcome {
     if (ctx.inboundExchange(stream_id)) |active| {
         if (parsed.header.isOpen()) {
             std.log.warn("[STREAM] a second OPEN on live stream {}", .{stream_id});
@@ -51,16 +52,22 @@ pub fn dispatchFrame(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, 
                 return .close_connection;
             },
             .peer => |session_id| {
-                egress.continuePeerSession(self, session_id, parsed);
-                if (parsed.header.isLast()) active.input = .complete;
+                streaming.continueById(self, session_id, parsed);
+                if (parsed.header.isLast()) {
+                    active.input = .complete;
+                    return .stop_stream;
+                }
             },
             .service => service.append(self, ctx, stream_id, active, parsed) catch return .stop_stream,
         }
         return .continue_stream;
     }
 
-    if (ctx.stopped_inputs.contains(stream_id, false)) return .stop_stream;
-    if (parsed.header.isOpen()) return openInboundExchange(self, ctx, stream_id, parsed);
+    if (ctx.inputStopped(stream_id)) return .stop_stream;
+    if (parsed.header.isOpen()) {
+        if (ctx.peer_node) return openPeerNodeExchange(self, ctx, stream_id, parsed, transport_fin);
+        return openClientExchange(self, ctx, stream_id, parsed);
+    }
 
     // 查不到交换的 DATA 帧一律丢弃，**不**升级为协议违规。
     //
@@ -76,15 +83,12 @@ pub fn dispatchFrame(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, 
 
 /// 拒绝 OPEN 只终止当前输入。后续分片即便另起一个完整 OPEN 也不能再次投递。
 fn refuseInput(ctx: *ConnectionContext, stream_id: u64) FrameOutcome {
-    ctx.stopped_inputs.remember(stream_id);
+    ctx.markInputStopped(stream_id);
     return .refused;
 }
 
-/// OPEN 帧：按目的地开一次新交换。
-fn openInboundExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame) FrameOutcome {
-    // 对等网关节点走完全不同的一套白名单：它只能投递，不能请求。
-    if (ctx.peer_node) return openPeerNodeExchange(self, ctx, stream_id, parsed);
-
+/// 客户端 OPEN 只允许发起请求，不能直接投递。
+fn openClientExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame) FrameOutcome {
     // QUIC 本身不允许复用 stream id；WSS 的 logical stream 必须在 binding 中显式
     // 提供同一保证。必须先 claim 再做认证/配额/路由判断：即使 OPEN 被业务拒绝，
     // 这个 id 也已经被对端使用，不能稍后伪装成一条全新的 exchange。
@@ -134,61 +138,36 @@ fn openInboundExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64
 /// 这不违反"realm 不从帧内容读"：那条规则防的是**不受信的对端**自称 realm，
 /// 而对等节点持有集群 CA 签发的证书，它本来就持有所有 realm 的连接。
 ///
-/// ## 一次性与流式都支持
-///
-/// 一次性投递（OPEN 带 eof）就地扇出、不留状态；流式投递（OPEN + DATA×N）在本节点
-/// 开一个会话，**这条链路流就是它的身份**（设计文档 §5.3）。
-fn openPeerNodeExchange(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: codec.Frame) FrameOutcome {
-    // 对等节点发来的都是单向投递语义：接收节点不会生成应用响应。这里钉死模式，
-    // 避免发送方误以为这条跨节点流还存在一轮 request/response 生命周期。
-    if (parsed.header.response_mode != .none) {
-        std.log.warn("[PEER] delivery must use response_mode=none: stream={}", .{stream_id});
-        return .close_connection;
-    }
-
-    switch (parsed.header.dest_kind) {
-        .peer, .multicast => {},
-        .gateway, .service => {
-            std.log.warn("[PEER] a peer node may not address {s}: stream={}", .{ @tagName(parsed.header.dest_kind), stream_id });
-            return .close_connection;
-        },
-    }
-
-    // realmHint 对 `.peer` / `.multicast` 的 OPEN 恒非 null，上面的 switch 已经保证了。
-    const realm = parsed.header.realmHint() orelse return .close_connection;
-
-    if (!parsed.header.isLast()) return openPeerSession(self, ctx, stream_id, realm, parsed);
-
-    egress.deliverFromPeer(self, realm, parsed);
-    ctx.stopped_inputs.remember(stream_id);
-
-    // 不登记交换：这一帧已经处理完，这条流上不会再有内容，留条目只会占额度。
-    return .continue_stream;
-}
-
-/// 对等节点开了一个流式会话：登记"这条流 → 这个会话"，后续 DATA 才找得回来。
-fn openPeerSession(
+/// EOF 与 FIN 同批的一次性投递无需登记。其余输入在本地写入或交接之前预留位置，
+/// 即使其他流先完成，尚未收到 FIN 的输入也不能被有限的流历史淘汰。
+fn openPeerNodeExchange(
     self: *DataPlane,
     ctx: *ConnectionContext,
     stream_id: u64,
-    realm: u16,
     parsed: codec.Frame,
+    transport_fin: bool,
 ) FrameOutcome {
-    // 流式会话要留条目，因此也要受这条连接的并发上限约束——否则对等节点只要不断
-    // 开新流就能让这张表无界增长。
-    if (ctx.inboundExchangeCount() >= max_inbound_exchanges_per_connection) {
-        std.log.warn("[PEER] too many concurrent sessions on one peer link, refusing stream={}", .{stream_id});
-        return refuseInput(ctx, stream_id);
+    const realm = parsed.header.realmHint() orelse {
+        std.log.warn("[PEER] invalid delivery OPEN: stream={} kind={s}", .{ stream_id, @tagName(parsed.header.dest_kind) });
+        return .close_connection;
+    };
+    const single = parsed.header.isLast();
+    if (!single or !transport_fin) {
+        if (ctx.inboundExchangeCount() >= max_inbound_exchanges_per_connection) return refuseInput(ctx, stream_id);
+        ctx.reserveInboundExchange() catch return refuseInput(ctx, stream_id);
+    }
+    if (single) {
+        if (!transport_fin) _ = ctx.registerInboundExchangeAssumeCapacity(stream_id, .complete);
+        fanout.deliverFromPeer(self, realm, parsed);
+        ctx.markInputStopped(stream_id);
+        return .stop_stream;
     }
 
-    const session_id = egress.beginPeerSession(self, realm, parsed) orelse return refuseInput(ctx, stream_id);
-    ctx.registerInboundExchange(stream_id, .{ .peer = session_id }) catch |err| {
-        err_handler.reportError(.session, "Failed to track a peer streaming session", err);
-        // 条目登记不上，后续 DATA 就再也对不上会话，这个会话只能就地作废
-        // ——留着它等于让客户端收一段永远等不到尾巴的字节流。
-        egress.abortSessionById(self, session_id);
-        return refuseInput(ctx, stream_id);
-    };
+    const session_id = streaming.beginPeerSession(self, realm, .{
+        .session = ctx.session_handle,
+        .stream_id = stream_id,
+    }, parsed) orelse return refuseInput(ctx, stream_id);
+    _ = ctx.registerInboundExchangeAssumeCapacity(stream_id, .{ .peer = session_id });
     return .continue_stream;
 }
 

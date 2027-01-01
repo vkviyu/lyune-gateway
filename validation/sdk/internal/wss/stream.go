@@ -200,6 +200,12 @@ func (s *Stream) send(data []byte, fin bool) error {
 		}
 		s.waitLocked(s.writeDeadline, c.space.wait())
 	}
+	// CancelRead on a reservation is local until the upload actually starts.
+	if stop, ok := s.readErr.(*StreamError); !s.started && ok {
+		if err := c.controlLocked(protocol.WSSStop, s.id, stop.Code); err != nil {
+			return err
+		}
+	}
 	if err := c.enqueueLocked(protocol.WSSRecord{Type: protocol.WSSStream, StreamID: s.id, FIN: fin, Payload: data}); err != nil {
 		return err
 	}

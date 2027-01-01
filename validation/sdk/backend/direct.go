@@ -75,13 +75,22 @@ func directPeer(conn *quic.Conn) *Peer {
 		if !reportRequested {
 			return nil, ctx.Err()
 		}
-		report, err := sequence.ReadData(stream)
-		if err != nil {
-			return nil, err
-		}
-		if !report.Header.Flags.IsEOF() {
-			return nil, errors.New("incomplete delivery report")
-		}
-		return report, nil
+		return readDeliveryReport(stream)
 	})
+}
+
+// A report occupies the whole return direction. DATA.eof and the QUIC FIN
+// can arrive separately, just as they can on a normal response.
+func readDeliveryReport(r io.Reader) (*protocol.Frame, error) {
+	report, err := sequence.ReadData(r)
+	if err != nil {
+		return nil, err
+	}
+	if !report.Header.Flags.IsEOF() {
+		return nil, errors.New("incomplete delivery report")
+	}
+	if err := sequence.Finish(r); err != nil {
+		return nil, err
+	}
+	return report, nil
 }

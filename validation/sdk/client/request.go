@@ -71,28 +71,13 @@ func (c *Client) SendNoResponse(parent context.Context, group, routeKey uint8, b
 // response frame carrying FlagEOF. Use it for custom control frames or to inspect the
 // response header.
 func (c *Client) Exchange(parent context.Context, request *protocol.Frame) (*protocol.Frame, error) {
-	call, err := c.openRequest(parent, DefaultExchangeTimeout)
-	if err != nil {
-		return nil, err
-	}
-	defer call.cancel()
-	return ExchangeOnStream(call.ctx, call.stream, request)
-}
-
-type requestStream struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stream RequestStream
-}
-
-func (c *Client) openRequest(parent context.Context, timeout time.Duration) (requestStream, error) {
-	ctx, cancel := withDefaultTimeout(parent, timeout)
+	ctx, cancel := withDefaultTimeout(parent, DefaultExchangeTimeout)
+	defer cancel()
 	stream, err := c.OpenBidiStream(ctx)
 	if err != nil {
-		cancel()
-		return requestStream{}, fmt.Errorf("open gateway stream: %w", err)
+		return nil, fmt.Errorf("open gateway stream: %w", err)
 	}
-	return requestStream{ctx: ctx, cancel: cancel, stream: stream}, nil
+	return ExchangeOnStream(ctx, stream, request)
 }
 
 func withDefaultTimeout(parent context.Context, fallback time.Duration) (context.Context, context.CancelFunc) {

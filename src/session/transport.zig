@@ -5,6 +5,7 @@
 //! 一个新的 union 分支，也不会让 WSS 间接依赖 picoquic。
 
 const std = @import("std");
+const StreamType = @import("stream.zig").StreamType;
 
 /// 接入类型用于选择同一传输的重定向地址、日志和指标。业务语义在各传输间一致。
 pub const Kind = enum {
@@ -14,6 +15,7 @@ pub const Kind = enum {
 
 pub const TransportError = error{
     StreamWriteFailed,
+    StreamIdExhausted,
     EphemeralSendFailed,
 };
 
@@ -34,11 +36,12 @@ pub const TransportSession = struct {
     pub const Error = TransportError;
 
     pub const VTable = struct {
-        /// 声明一条新的 client-initiated exchange。原生多流传输可以直接返回 true；
-        /// 复用在单连接上的 binding 必须显式拒绝 logical stream id 复用。
         congested: ?*const fn (*anyopaque, u64, bool) bool = null,
         update_credit: ?*const fn (*anyopaque, u64, bool) bool = null,
-        claim_inbound_exchange: *const fn (*anyopaque, u64) bool,
+        /// 在没有活跃输入或残帧时查询。控制事件到达前，接收方向是否已结束。
+        input_ended: *const fn (*anyopaque, u64) bool,
+        /// 复用在单连接上的 binding 必须显式拒绝 logical stream id 复用。
+        claim_inbound_exchange: ?*const fn (*anyopaque, u64) bool = null,
         write: *const fn (*anyopaque, u64, []const u8, bool) Error!void,
         send_ephemeral: *const fn (*anyopaque, []const u8) Error!void,
         reset_send: *const fn (*anyopaque, u64, u64) void,
@@ -73,6 +76,10 @@ pub const TransportSession = struct {
         return update(self.ptr, id, paused);
     }
 
+    pub fn inputEnded(self: *const TransportSession, id: u64) bool {
+        return self.vtable.input_ended(self.ptr, id);
+    }
+
     pub fn kind(self: *const TransportSession) Kind {
         return self.transport_kind;
     }
@@ -81,9 +88,10 @@ pub const TransportSession = struct {
         return self.callback_key;
     }
 
-    /// 在业务层接纳 OPEN 前声明这个 exchange id 的首次使用。
+    /// OPEN 或提前终止时占用流号。原生 QUIC 自行保证编号不复用。
     pub fn claimInboundExchange(self: *TransportSession, stream_id: u64) bool {
-        return self.vtable.claim_inbound_exchange(self.ptr, stream_id);
+        const claim = self.vtable.claim_inbound_exchange orelse return true;
+        return claim(self.ptr, stream_id);
     }
 
     /// 在已有 exchange 上追加数据；`is_fin` 结束本端发送方向。
@@ -96,14 +104,9 @@ pub const TransportSession = struct {
     /// 即使首次写入失败，标识也不会复用。这样失败重试不会把两个业务推送误认为同一
     /// 次 exchange，也与原 Raw QUIC 的 `nextPushStream()` 行为一致。
     pub fn open(self: *TransportSession, data: []const u8, is_fin: bool) Error!u64 {
-        const stream_id = self.reserveOutboundExchange();
-        try self.write(stream_id, data, is_fin);
-        return stream_id;
-    }
-
-    fn reserveOutboundExchange(self: *TransportSession) u64 {
         const stream_id = self.next_outbound_exchange_id;
-        self.next_outbound_exchange_id += 4;
+        self.next_outbound_exchange_id = try StreamType.following(stream_id);
+        try self.write(stream_id, data, is_fin);
         return stream_id;
     }
 
@@ -139,7 +142,7 @@ const FakeTransport = struct {
     closes: usize = 0,
 
     const vtable: TransportSession.VTable = .{
-        .claim_inbound_exchange = claimInboundExchange,
+        .input_ended = inputEnded,
         .write = write,
         .send_ephemeral = sendEphemeral,
         .reset_send = resetSend,
@@ -152,8 +155,8 @@ const FakeTransport = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn claimInboundExchange(_: *anyopaque, _: u64) bool {
-        return true;
+    fn inputEnded(_: *anyopaque, _: u64) bool {
+        return false;
     }
 
     fn write(ptr: *anyopaque, stream_id: u64, _: []const u8, _: bool) TransportError!void {
@@ -207,4 +210,15 @@ test "transport session delegates operations and owns outbound exchange numberin
     try std.testing.expectEqual(@as(usize, 1), fake.stops);
     try std.testing.expectEqual(@as(usize, 1), fake.discards);
     try std.testing.expectEqual(@as(usize, 1), fake.closes);
+}
+
+test "server push exhausts its last bidirectional ID without another write" {
+    const t = std.testing;
+    var fake = FakeTransport{};
+    var session = TransportSession.init(.wss, &fake, &FakeTransport.vtable, null);
+    session.next_outbound_exchange_id = StreamType.limit - 3;
+    try t.expectEqual(StreamType.limit - 3, try session.open("last", true));
+    try t.expectError(error.StreamIdExhausted, session.open("extra", true));
+    try t.expectEqual(StreamType.limit + 1, session.next_outbound_exchange_id);
+    try t.expectEqual(1, fake.writes);
 }

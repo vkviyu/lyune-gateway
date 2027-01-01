@@ -1,6 +1,6 @@
 # Roadmap
 
-本文只表达迭代顺序，不承诺发布日期。当前没有生产环境和外部兼容性负担，因此优先把现有架构做正确、做有界、做得可验证。
+本文只表达迭代顺序，不承诺发布日期。当前优先保证现有架构的正确性、资源上界和可验证性。
 
 ## 阶段 0：冻结开发基线
 
@@ -17,7 +17,7 @@
 
 Mac 阶段 M0–M18 已通过并冻结：除真实 SQLite IM 闭环外，`lyune/2` 的 required/none、连接级 lifecycle/presence、流方向约束、reset/stop、128 位跨进程连接身份、混合负载、故障恢复和资源趋势都有真实进程证据。
 
-在迁移到远程 Linux 前插入两道新的 Mac 门禁：
+进入 Linux 实机测试前已在 Mac 验证以下两项。
 
 1. （已完成）客户端 I/O 已收口为传输无关的 `TransportSession`；该步骤当时只启用映射到现有 picoquic 的 `RawQuicSession`。ALPN、OPEN/DATA 线格式、QUIC stream、datagram 和全部业务行为不变；Raw-only M0–M18 已重新通过；
 2. （自动化门禁与双向实时人工验收已完成）TLS/TCP 上的 WSS binding 已让浏览器可直接连接 Gateway；真实 WSS↔Raw QUIC SQLite 群聊、协议/负例、慢消费者、断线补偿、presence、120 秒长流、双 Worker、反复进程故障、混合 soak 与 M18 干净总复跑均已通过。用户已手工信任开发证书，并验证共享历史以及 Raw→WSS、WSS→Raw 两个方向的同时在线实时消息；完整 UI 操作/负例清单仍单独跟踪。
@@ -30,13 +30,13 @@ Mac 阶段 M0–M18 已通过并冻结：除真实 SQLite IM 闭环外，`lyune/
 
 2026-12-30 完成[交换、推送与资源回收](code_audit.md#2026-12-30-交换推送与资源回收)的修复和 [Mac 回归](validation.md#交换与推送回归)。项目所有者的逐行审计仍在进行，后续范围见[当前状态](status.md)。
 
-2026-12-21 在 `3675af6` 的调度与 OpenSSL 基线上接入了 [Core NATS 中继](nats_transport.md)。本次范围包括按路由选择传输、Go 后端适配器、IM 示例和 Mac 回归。审计时补看连接代次、续写绑定、接收借用与权限边界。远程 Linux 测试和发布仍独立决定。
+2026-12-21 在 `3675af6` 的调度与 OpenSSL 基线上接入了 [Core NATS 中继](nats_transport.md)。本次范围包括按路由选择传输、Go 后端适配器、IM 示例和 Mac 回归。审计时补看连接代次、续写绑定、接收借用与权限边界。该轮以 Mac 回归为主。
 
 2026-10-08 决定：固定 Zig 0.16.0，撤回 0.17 迁移，保留已有审计修复并先提交基线。执行顺序为：逐行审计 → 处理确认的缺陷并完成 Mac 回归 → 项目所有者确认后开展远程 Linux 测试；不自动升级工具链或发布版本。
 
-2026-12-19 按项目所有者要求完成组件化整理，复查入口见 [模块地图](directory_design.md)。远程 Linux 验证仍需单独确认。项目所有者先按 [源码逐行审计](code_audit.md) 审核 composition root、协议、`TransportSession`、Raw/WSS binding、Worker、后端、集群与关闭路径，逐项确认状态所有权、资源上界、错误传播和信任边界。
+2026-12-19 按项目所有者要求完成组件化整理，复查入口见 [模块地图](directory_design.md)。后续的远程 Linux 验证单独记录。项目所有者先按 [源码逐行审计](code_audit.md) 审核 composition root、协议、`TransportSession`、Raw/WSS binding、Worker、后端、集群与关闭路径，逐项确认状态所有权、资源上界、错误传播和信任边界。
 
-审计发现必须带代码或运行证据，并区分确定缺陷与性能假设。后续可能继续关闭 Mac 人工验收、进行局部重构、修复正确性问题或进入 Linux，但这些都要等审计结论形成后再排序，不能把下面的阶段编号当成已经批准的执行指令。
+2027-01-01 已开始 [Linux 实机验证](validation.md#linux-实机验证)。审计发现必须带代码或运行证据，并区分确定缺陷与性能假设。下列阶段仍按验证结果和风险排序。
 
 ## 阶段 2：正确性和有界资源
 

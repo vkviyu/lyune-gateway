@@ -2,7 +2,7 @@
 
 > 基线日期：2026-09-01
 >
-> 状态：进行中。功能演进、远程 Linux 验证和版本发布暂停。
+> 源码审计与 Linux 实机验证进行中，功能演进和版本发布暂停。
 
 本文记录 Lyune Gateway 的审计顺序、证据和结论。2026-12-19 按项目所有者要求进行了组件化重构。当前阅读入口见 [目录设计](directory_design.md) 和 [执行流](execution_flow.md)。重构和自动化回归完成后，项目所有者仍需逐项确认状态所有权、失败语义和后续演进方向。
 
@@ -11,7 +11,7 @@
 - 工具链固定 Zig 0.16.0；0.17 迁移已撤回，继续逐行审计。决定见 [工具链评估记录](zig_0_17_migration.md)；
 - 不新增协议能力、传输 binding、业务功能或部署模式；
 - 重构围绕依赖方向、资源所有权和失败收尾展开，行为修复记录证据与测试；
-- 暂不开始远程 Linux 阶段，也不把 Mac 结果外推为跨平台或生产结论；
+- 按平台记录实测环境、负载和边界，分别核对 Mac 和 Linux 的结果。
 - 不创建 tag、release、镜像或兼容性承诺；
 - 审计中发现确定的正确性或安全缺陷时先记录。只有缺陷阻断审计、破坏当前验证基线，或得到明确决定时才修改代码；
 - 文档、注释、配置与源码事实不一致时可以直接修正，但不得借文档整理改变协议语义。
@@ -81,7 +81,7 @@
 - 已有真实用户验证表明 WSS 会话能读取 Raw 用户持久化的群消息，并且双方同时在线时 Raw→WSS、WSS→Raw 两个方向的新消息都能实时到达；这证明共享认证、路由、SQLite 历史和双向在线推送链路；
 - 双向实时互通的人工证据已经关闭，但不能替代错误密码、注册、建群/入群等完整 UI 操作清单；
 - 默认本地配置的 Gateway 前端端口与 Reactor 后端端口必须分离；文档和配置统一使用 UDP 8443 / TCP 8444 接入 Gateway、UDP 9443 接入 Reactor；
-- 远程 Linux 验证仍然必要，但是否以及何时开始，要在本轮源码审计结束后重新决定。
+- [Linux 实机验证](validation.md#linux-实机验证)已开始，跨主机集群和长时间运行的结果仍需分开记录。
 
 ## 7. 审计完成条件
 
@@ -158,7 +158,7 @@
 
 | 编号 | 触发条件 | 修复及验证 |
 | --- | --- | --- |
-| AUDIT-014 | Direct 后端发起多帧推送，提交尾帧后放弃读取可选的投递报告。STOP_SENDING 先于剩余 DATA 到达时，网关中止了整条推送，WSS 在群消息中途收到了 RESET。 | [回程处理](../src/worker/responses.zig) 分别处理 STOP 和 RESET。[推送回归](../src/worker/tests/push.zig) 检查 STOP 后续帧仍可达、RESET 仍终止会话。[真实房间联调](../validation/client-agent/game/sdk_interop_test.go) 验证两端均收到 99,000 字节。 |
+| AUDIT-014 | Direct 后端发起多帧推送，提交尾帧后放弃读取可选的投递报告。STOP_SENDING 先于剩余 DATA 到达时，网关中止了整条推送，WSS 在群消息中途收到了 RESET。 | [回程处理](../src/worker/exchange/completion.zig) 分别处理 STOP 和 RESET。[推送回归](../src/worker/tests/push.zig) 检查 STOP 后续帧仍可达、RESET 仍终止会话。[真实房间联调](../validation/client-agent/game/sdk_interop_test.go) 验证两端均收到 99,000 字节。 |
 | AUDIT-015 | 原生客户端读取组播时按固定 8 字节剥离目标信息，实际 OPEN 携带计数和一组 64 位目标。 | [增量解码](../src/client/incoming.zig) 对定向和组播共同使用 `TargetList`。同时验证了多个组 ID、跨回调分帧、独立 FIN、慢读取和取消。 |
 
 ### 2026-12-30 交换收尾与流式推送
@@ -177,7 +177,7 @@
 
 | 编号 | 触发条件 | 修复及验证 |
 | --- | --- | --- |
-| AUDIT-016 | 客户端发来空 FIN 时，后端已停止接收，但对应通知还在排队。若此时收到后端 RESET，客户端会同时收到 RESET 和多余的 STOP。 | [上行续写](../src/worker/ingress/service.zig) 记录收到的传输 FIN。[回程清理](../src/worker/responses.zig) 只停止仍开放的输入。[服务测试](../src/worker/tests/service.zig) 复现了两次操作，修复后只重置响应。 |
+| AUDIT-016 | 客户端发来空 FIN 时，后端已停止接收，但对应通知还在排队。若此时收到后端 RESET，客户端会同时收到 RESET 和多余的 STOP。 | [上行续写](../src/worker/ingress/service.zig) 记录收到的传输 FIN。[回程清理](../src/worker/exchange/completion.zig) 只停止仍开放的输入。[服务测试](../src/worker/tests/service.zig) 复现了两次操作，修复后只重置响应。 |
 | AUDIT-017 | 跨 Worker 交接中间一帧时队列已满。队列恢复后接收者仍会收到带 EOF 的尾帧，误把残缺内容当成完整消息。 | [续传处理](../src/worker/delivery/streaming.zig) 将漏帧 Worker 移入待作废集合。[三 Worker 回归](../src/worker/tests/push.zig) 验证队列恢复后只收到空载荷作废信号，另一 Worker 正常收到中间帧和尾帧。 |
 | AUDIT-018 | 同一推送包含多个本地接收者，其中一条流写入 DATA 失败，仍可能收到后续帧。 | 立即重置失败流，从冻结列表中移除。使用[两个本地接收者](../src/worker/tests/push.zig) 注入一次写失败，验证失败流不会收到 EOF，另一条流仍可完成。 |
 
@@ -215,7 +215,7 @@
 | AUDIT-027 | 本地槽位复用超过 16 位代次，或 Direct 流号跨过 32 位 | [连接测试](../src/worker/tests/connection.zig) 检查过时代次和其他槽位令牌。[Direct 测试](../src/backend/direct.zig) 覆盖完整流号、重连与 62 位上限。外部 ConnToken 和 NATS 编码保持不变。 |
 | AUDIT-028 | 请求已经发送，登记回程或输入时分配失败 | 认证、业务和生命周期事件在发送前调用 [reserve](../src/worker/inflight.zig)。发送成功后提交并扣减配额。[服务](../src/worker/tests/service.zig)和[认证](../src/worker/tests/control.zig)测试注入分配失败，验证后端没有收到请求。 |
 | AUDIT-029 | 多条路由共用具名后端，运行时才发现连接总数超限，路由安装失败与未配置难以区分 | [配置](../src/app/config.zig) 在发布前按每条路由的唯一副本计数，覆盖 512 和 513 条边界。[Router](../src/backend/router.zig) 保留工厂错误并回收未登记实例。 |
-| AUDIT-030 | 已过期身份在巡检前续期留下原有组关系，或 WSS 客户端收到 QUIC 地址 | [认证](../src/worker/auth.zig) 在绑定前核对旧准入。只有同身份且未过期时保留成员关系。[地址编码](../src/worker/placement.zig) 分别测试两种端口、提示及缺少地址的情况。 |
+| AUDIT-030 | 已过期身份在巡检前续期留下原有组关系，或 WSS 客户端收到 QUIC 地址 | [准入](../src/worker/lifecycle.zig) 在绑定前核对旧准入。只有同身份且未过期时保留成员关系。[地址编码](../src/worker/placement.zig) 分别测试两种端口、提示及缺少地址的情况。 |
 | AUDIT-031 | 稀疏连接池占用扫描时间，或慢维护周期导致续租不及时 | [维护调度](../src/worker/maintenance.zig) 对空槽也计费，按容量和定时器间隔计算准入与续租的扫描预算。迁移每轮仍限制 16 个槽位。 |
 | AUDIT-032 | 多 Worker 停机重复请求离开，发送失败时本地仍接纳新连接 | [SWIM Runner](../src/control/membership/runner.zig) 共享一次命令和截止时间。[Coordinator](../src/control/coordinator.zig) 在完成、失败或超时后切换到排空状态。 |
 | AUDIT-033 | 原生客户端流数已满时新推送影响其他请求，或 WSS 取消时只写出了半组控制消息 | [客户端测试](../src/client/tests.zig) 覆盖流容量、迟到 DATA、队列余量 0 到 2 和第二次分配失败。[C 宿主](../validation/client-sdk-abi.c) 复验队列腾出空间后可重试取消。 |
@@ -234,3 +234,82 @@
 | AUDIT-039 | 多个 SWIM 邻居共享一个有限去重窗口 | [成员回归](../src/control/membership/swim_test.zig)覆盖邻居隔离、同序异包、重启重入和分配失败。去重历史只在本进程内有效。 |
 | AUDIT-040 | 排空时成员视图仍含自己，客户端缺少备用地址 | [排空测试](../src/worker/tests/peer.zig)验证单机跳过、排除自己、只提示一次、保留原会话。 |
 | AUDIT-041 | 周期日志难以判定全部 Worker 和新增路由是否已经就绪 | `SIGUSR1` 触发各所有者线程独立采样。[诊断测试](../tools/gateway-health.test.mjs)覆盖过期、缺失和进程切换等情况。 |
+
+### 2026-12-30 模块职责与执行流
+
+以下记录以 `3327204` 为基线。运行结果及查找开销见[模块职责与执行流回归](validation.md#模块职责与执行流回归)。
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-042 | NATS 多帧推送的首帧被拒，后续没有尾帧，推送仍占用共享配额 | [Pushes.invalidate](../src/backend/nats/push.zig) 按句柄移除记录并归还配额，同一流只归还一次。[单测](../src/backend/nats/transport_test.zig)覆盖回收扫描中的删除。[真实 NATS](../validation/sdk/backend/nats/failures_test.go) 连发 32 次超限推送，再验证合法的流式推送。 |
+| AUDIT-043 | Peer 流式 OPEN 已下发，但随后分配入站登记项失败，接收者先收到 OPEN 再收到 RESET | [分派](../src/worker/ingress/dispatch.zig)先为输入记录预留容量，失败时没有本地写入或跨 Worker 投递。[故障注入](../src/worker/tests/peer.zig)检验这两个出口。 |
+| AUDIT-044 | 定时器与最后一段推送在同一轮到达，超时清理抢在已入队的 DATA 前面 | [Worker](../src/worker/worker.zig) 在 I/O 回调外消费就绪事件再回收超时项。[NATS](../src/backend/nats/transport.zig) 先取收件箱，再处理空闲推送。[Worker 测试](../src/worker/tests/push.zig)和[传输测试](../src/backend/nats/transport_test.zig)覆盖相同边界。 |
+| AUDIT-045 | 已回空 FIN 的单向请求等到连接历史淘汰后才遇到后端失败，客户端又收到 RESET | [收尾](../src/worker/exchange/completion.zig)区分仍在上传和已完成的单向请求。[业务测试](../src/worker/tests/service.zig)还覆盖迟到 RESET、历史淘汰和仍有残帧的旧流。[认证测试](../src/worker/tests/control.zig)验证已提交的认证仍能返回。 |
+| AUDIT-046 | 暂停记录分配失败、删除时尾项前移或两端先后完成，可能影响恢复顺序和到期时间 | [在途表](../src/worker/inflight.zig)集中管理暂停游标和响应进度，覆盖轮转、删除、键复用与迟到事件。[流控测试](../src/worker/tests/service.zig)验证登记失败立即还原额度。 |
+| AUDIT-047 | WSS 队列满时将已丢弃的瞬时消息算作成功投递 | [传输测试](../src/wss/transport.zig)验证向调用方报告丢弃且保持连接。[扇出](../src/worker/delivery/fanout.zig)计入丢弃数。[数据报测试](../src/worker/datagrams.zig)覆盖本地 channel 改写与跨节点组帧的缓冲隔离。 |
+| AUDIT-048 | Go 的底层应答收集未设总长上限，多个入口对空 FIN 和不完整的网关拒绝处理不一致 | [响应读取](../validation/sdk/client/stream.go)复用帧序校验。`ExchangeStreamBody` 使用默认 8 MiB 上限。[Go 测试](../validation/sdk/client/cancellation_test.go)覆盖超出一字节、缺少 EOF 和空 FIN。[WSS 探针测试](../validation/wss-cancellation.test.mjs)独立检查分包、重复结束和错误记录。 |
+| AUDIT-049 | 热加载顺序变化、等量替换或分配失败，上传期间新增同名路由 | [增量计划](../src/app/routing_plan.zig)按标识比较，新增内容按输入顺序提交。[重载测试](../src/app/reload.zig)检查大小写、替换和分配失败。[反查表测试](../src/backend/registry.zig)覆盖注册回滚，[服务测试](../src/worker/tests/service.zig)验证已开流的 DATA 和 FIN 仍发往原实例。 |
+| AUDIT-050 | STOP 在认证或业务 OPEN 之前、分片中途到达，或在已回空 FIN 后重复到达。连接的历史窗口淘汰旧流号后，可能多写一次回复或 RESET | [输入缓冲](../src/worker/frame_buffers.zig)在已有的 128 个位置内保存早到的 STOP。[首次提交](../src/worker/exchange/submit.zig)接收关闭状态。[认证测试](../src/worker/tests/control.zig)覆盖 STOP 和 OPEN 之间插入空的非终结 STREAM，确认准入生效且不回写。[业务测试](../src/worker/tests/service.zig)覆盖 OPEN 分片、截断、重复 STOP、上传 FIN 前后、位置耗尽与回收。 |
+| AUDIT-051 | Direct 同时收到 64 份最大认证响应时，连续小分片独占 2 KiB 槽位，可能在尚有大量空余字节时耗尽单连接 256 个数据槽 | [接收池](../src/backend/receive.zig)先预检整段，再复用同一流的队尾空间。单测验证 336 个分片只需 224 个槽、拒绝时原尾部不变、跨代句柄及已借出数据隔离。实测见[资源复验](resource_validation.md#接收队列与最大帧复验)。 |
+
+### 2026-12-31 推送与交换收尾复核
+
+沿着 OPEN、DATA、应用 EOF 和传输 FIN 的实际到达顺序检查状态所有权。执行结果见[推送与交换收尾复验](validation.md#推送与交换收尾复验)。
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-052 | Peer 流式推送停在半帧，超时后输入登记和残帧仍占位。一次性推送也可能在 EOF 后只收到 RESET | [会话](../src/worker/push_session.zig)区分后端、Peer 和本机交接。[超时清理](../src/worker/egress.zig)按连接代次及流号释放输入。[Peer 测试](../src/worker/tests/peer.zig)覆盖到期边界、迟到的尾帧和独立的其他流。 |
+| AUDIT-053 | Peer 接收方停止读取某条流，下一段写入失败使整条连接退避 | [Peer 链路](../src/worker/peer_link.zig)接收 STOP 后结束对应发送方向。续写与重置共用连接代次检查。真实回环测试确认同连接仍能开流。 |
+| AUDIT-054 | 同一连接撤销准入后换身份，继续收到原身份的推送。跨 Worker 接收者全部退出后会话仍占位 | [流式投递](../src/worker/delivery/streaming.zig)集中处理 STOP、撤销和断连。本机交接失去最后一个接收者即释放。[推送测试](../src/worker/tests/push.zig)覆盖有效续期、重新准入、写失败与迟到事件。 |
+| AUDIT-055 | Direct 推送无回报且对端等待 FIN，或对端在 OPEN 前后重置流，返回方向未结束 | [Direct](../src/backend/direct.zig)归还终止事件时检查对应副本，在仍开放的返回方向补 FIN 或 RESET。[本机 QUIC 测试](../src/backend/integration_test.zig)包含已回报时不得重复结束的情况。 |
+| AUDIT-056 | 不合法的推送模式、流式控制或令牌列表尾随字节可能进入本地投递。空目标列表仍可触发广播 | [协议头](../src/protocol/frame.zig)限定推送组合，[控制体](../src/protocol/body.zig)要求精确长度。[路由集合](../src/worker/delivery/routes.zig)跳过空列表。[Go SDK 测试](../validation/sdk/backend/peer_test.go)覆盖发送前校验、回报 EOF 后分离的 FIN 与多余数据。 |
+| AUDIT-057 | 多个 Direct 副本同轮断开，只处理第一个故障就退出，其他事件滞留 | [回程分派](../src/worker/responses.zig)继续消费有范围的故障，整条传输失效时结束本轮。[推送测试](../src/worker/tests/push.zig)验证两个故障副本、健康副本和另一条传输之间的隔离。 |
+| AUDIT-058 | 客户端停止读取后在维护前断开，已暂停的后端响应无法排空。恢复额度后发送端仍可能等到下一轮时钟才继续 | [流控](../src/worker/flow.zig)为需要排空的响应恢复额度，Direct 扩窗后立即发包。[业务测试](../src/worker/tests/service.zig)检查 STOP 与断连顺序，[回环测试](../src/backend/integration_test.zig)在不推进网关时钟的条件下验证余下数据到达。 |
+| AUDIT-059 | 认证或业务请求已收到应用 EOF，后端失败先于客户端 FIN，清理输入过早导致重复 OPEN 被再次接纳 | [交换收尾](../src/worker/exchange/completion.zig)及时归还后端配额，将已完成输入保留至客户端 FIN 或 RESET。[业务测试](../src/worker/tests/service.zig)检查重复 OPEN 未再次提交。 |
+
+### 2026-12-31 冗余代码复核
+
+本轮沿调用链核对重复的判断和状态。性能对照与验证范围见[表操作与回归](validation.md#表操作与回归)。
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-060 | 过期遍历后为刷新最早截止时间再次扫描所有幸存请求 | [Sweep](../src/worker/inflight.zig) 在同一遍历中记录最早时间。测试覆盖早提示、回调替换同键、两表混合、饱和时间戳及嵌套清理。 |
+| AUDIT-061 | L4 新地址写入逐次扫描全表，大量过期时还会多次从表头搜索。持续换址后删除标记会延长未命中探测 | [PeerTable](../src/reactor/return_path.zig) 仅在满表新插入时选择过期批次或最旧项，按累计删除数原地整理。验证授权边界、批量过期、最大时间戳及轮换期间的存活记录。 |
+| AUDIT-062 | 回程容量虽能表示为 u32，按负载因子计算桶数并向上取整后可能溢出 | [集群配置](../src/foundation/config.zig)、[协调器](../src/control/coordinator.zig) 和回程表使用同一上限。测试在分配前拒绝超限值。 |
+| AUDIT-063 | 每秒对全部后端调用 `resolve(null)`，NATS 直接返回后再由工厂遍历 | [Router](../src/backend/router.zig) 分别驱动 Direct 和 NATS 工厂。[Direct 测试](../src/backend/factory.zig)覆盖失败槽位重试和健康槽位复用。 |
+| AUDIT-064 | 后端、Peer 和本机交接分别处理流式 OPEN，后端另存逐目标结果生成回报 | [streaming](../src/worker/delivery/streaming.zig) 统一校验、分配和投递，按来源限定转发范围。[推送测试](../src/worker/tests/push.zig)核对本地接收者满额后的回报，[Peer 测试](../src/worker/tests/peer.zig)核对断开时的隔离。 |
+| AUDIT-065 | 验证工具多处重复 HTTP 方法检查、解码、推送匹配及进程就绪判断 | [HTTP 测试](../validation/client-agent/internal/agent/server_test.go)区分诊断连接和 IM 会话。[IM 辅助代码](../validation/support/im-fixture.mjs)先监听再发送，逐一核对持久化消息 ID。[探针测试](../validation/wss-cancellation.test.mjs)覆盖即时推送、无关事件、回执不一致和缺少接收者。[启动检查](../validation/support/readiness.sh)先确认进程存活，再检查日志或 HTTP。 |
+
+### 2027-01-01 流终止与准入时效
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-066 | 未发送 OPEN 就结束输入时，空流和只有 DATA 的流可能一直等不到返回方向结束。低编号 QUIC 流的首次 RESET 也可能被误判为迟到事件。 | [入口](../src/worker/ingress.zig) 统一处理 FIN 和 RESET。无活跃输入与残帧时，控制事件查询[原生流状态](../src/quic/flow.c)。每个连接少维护一份已结束流的历史记录。[回环测试](../validation/client-agent/backend_halfclose_loopback_test.go) 先完成一批后开的流，再终止低编号流。 |
+| AUDIT-067 | WSS 在截断的 OPEN 或首次 RESET 之后遗漏已使用的编号，近期记录移出窗口后可以重复发起请求。 | [WSS](../src/wss/streams.zig) 复用已有的最大客户端流号。提前终止与完整 OPEN 同样占用编号，单独的 STOP 仍保留输入方向。[负例](../validation/wss-negative.mjs) 覆盖两种提前终止。 |
+| AUDIT-068 | 准入已过期、维护扫描尚未解绑时，单次和流式推送仍可能投递。可选认证域还能沿用旧通道。 | [连接上下文](../src/worker/context.zig) 区分匿名业务与旧身份的绑定。[推送](../src/worker/tests/push.zig)、[组播](../src/worker/tests/multicast.zig)和[数据报](../src/worker/tests/datagram.zig)覆盖过期收发、不可达回报、同目标其他连接与重新认证。 |
+| AUDIT-069 | Go WSS 在首次写入前调用 `CancelRead`，继续上传时遗失 STOP。 | [发送路径](../validation/sdk/internal/wss/stream.go) 复用读取取消原因，在首次写入前按序发 STOP。[顺序测试](../validation/sdk/internal/wss/stream_test.go) 同时检查完全取消的预留流不会发包。 |
+| AUDIT-070 | HTTP 验证代理只解码首个 JSON 值，把 `null` 当作默认请求，也允许多值、尾随垃圾和超过限制的尾部。 | [代理入口](../validation/client-agent/internal/agent/server.go) 对整个请求体限长并检查结束位置。[请求测试](../validation/client-agent/internal/agent/server_test.go) 覆盖合法上限及多出一个字节的请求。 |
+
+### 2027-01-01 生产故障模拟
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-071 | Direct 业务静默或 Peer 预热后长时间没有推送，正常连接到达空闲超时，后端推送或第一条跨节点消息失败。 | [Direct](../src/backend/replica.zig) 和[出站 Peer](../src/worker/peer_link.zig) 在握手成功后启用 QUIC 保活。[回环测试](../src/backend/integration_test.zig) 先持续驱动两端，再模拟停顿，确认对端失联仍会超时。 |
+| AUDIT-072 | 节点延迟启动或在相同地址快速重启。旧握手或已失效的就绪连接仍占用 Peer 链路，消息可连续失败约 30 秒。 | [成员状态机](../src/control/membership/swim.zig) 启动时选择新代次，重新加入时越过种子保存的旧值。[Peer](../src/worker/peer_link.zig) 识别代次跳变并重拨，旧流句柄不会写入新连接。 |
+| AUDIT-073 | 退出时逐个通知成员共用了 gossip 重传次数。32 个目标只有前 24 个直接报文携带 `left`。 | [退出广播](../src/control/membership/swim.zig) 直接携带退出事件。[测试](../src/control/membership/swim_test.zig) 对 32 个目标逐包解码并核对代次。 |
+| AUDIT-074 | WSS 客户端停读，关闭帧排在积压消息后，写回调长时间未完成，连接槽无法复用。 | [连接状态机](../src/wss/connection.zig) 进入关闭发送阶段时重新计算一次时限。超时后终止底层连接，等待 I/O 回调返回再销毁。测试覆盖重复关闭和晚到的写回调。 |
+| AUDIT-075 | 同一次怀疑经多个节点传回，已反驳的旧消息仍反复放大探测等待时间。旧探测超时还能将已重新上线的节点标为可疑。 | [SWIM](../src/control/membership/swim.zig) 只对本代的有效怀疑或判死调整本地健康计数。成员换代或退出时结束旧探测。[固定时序测试](../src/control/membership/swim_test.zig) 验证重复消息与跨代超时。 |
+| AUDIT-076 | 客户端上限误用于 Peer。上限为 1 时出站预热预算为零，上限为 2 时对端第三次启动，反向连接可连续 10 秒无法建立。 | [启动配置](../src/app/config.zig)与[入站槽位](../src/worker/data_plane.zig)使用独立的 Peer 容量。[出站链路](../src/worker/peer_link.zig)直接沿用 Peer 监听配置的容量和端口。固定回归检查客户端限额 1，进程测试逐次验证双向推送。 |
+| AUDIT-077 | macOS 回环下，四个 Worker 的 Peer 握手全落在同一接收 Worker。连续重启 16 轮后，该 Worker 的 64 条入站链路用尽，另外三个仍空闲。 | [Peer 拨号](../src/worker/peer_link.zig)复用已有 CID 布局，[收包分派](../src/reactor/server.zig)只接受本节点范围内的 Worker 提示。回归覆盖截断、越界、其他节点和普通客户端。连续启动 28 次，四个 Worker 各完成 28 次握手。 |
+| AUDIT-078 | 同一 IP 上配置两个不同的成员端口，统一 Peer 端口可能使出站连接回到本机。此前误报目标就绪，同一用户收到两份广播。 | [出站握手](../src/worker/peer_link.zig)在 TLS 完成后核对服务端签发的 CID 节点号，目标有误就关闭并退避。真实握手测试同时拨向正确和错误目标。未映射端口的进程回归确认本机只收到一份。 |
+
+### 2027-01-01 Linux 实机故障复核
+
+复现数据、平台边界与最终运行结果见 [Linux 实机验证](validation.md#linux-实机验证)。
+
+| 编号 | 触发条件 | 处理与验证入口 |
+| --- | --- | --- |
+| AUDIT-079 | Direct 接收池较小时，QUIC 一次补齐乱序数据可交付整个接收窗口。服务回复或后端主动推送可能在 Worker 开始消费前超出连接的槽位上限。 | [Direct](../src/backend/direct.zig) 按槽位限制两种流的初始窗口。[服务提交](../src/worker/exchange/submit.zig)和[主动推送回调](../src/backend/replica.zig)分别接管流控，[补窗](../src/quic/flow.c)遵守协商方向的限制。[真实 QUIC 回归](../src/backend/integration_test.zig)检查首窗、恢复发送和跨多个窗口的完整推送。 |
+| AUDIT-080 | 请求 STOP 先到会占用最后一个数据槽。反过来，正文已填满数据池时，独立的空 FIN 也会导致整个流被取消。 | [接收队列](../src/backend/receive.zig)优先用预留元数据记录终止事件，仍按 FIFO 交付。单槽测试覆盖 STOP 先到、FIN 后到和预留耗尽。 |
+| AUDIT-081 | 后端发送推送时取消读取回执，STOP 插入两段正文之间。单槽里只用了 2,014 字节，随后到达的 4 字节却被拒绝。 | [副本回调](../src/backend/replica.zig)直接结束回执方向，保持推送正文连续。网关发起的请求仍向 Worker 传递 STOP。[回归](../src/backend/integration_test.zig)分别验证两种流。 |
+| AUDIT-082 | libxev 的 UDP 绑定默认允许复用。独立拨号端随机获得相同源端口时，Peer 就绪或多域后端握手可能不全。 | [IoLoop](../src/io/loop.zig)复用[独占绑定](../src/io/socket.zig)，仅接管[监听组](../src/app/listeners.zig)预先共享的描述符。回归验证临时端口不能再次绑定，并对照多 Worker 监听和真实重启记录。 |

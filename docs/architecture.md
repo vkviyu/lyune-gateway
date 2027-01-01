@@ -69,8 +69,8 @@ Worker 0   Worker 1  ... Worker N  Worker 0 Worker 1 ... Worker N
    + TransportRegistry/DirectFactory/BackendPool/NatsFactory
 ```
 
-- 主线程按 Worker ID 顺序创建 `SO_REUSEPORT` socket 组，socket index 与 Worker ID 固定对应
-- Linux classic reuseport BPF 按服务端 CID 在内核态选择 socket；Initial 和未知 CID 回退内核默认哈希
+- 多 Worker 模式下，主线程按 Worker ID 顺序创建 `SO_REUSEPORT` socket 组，socket index 与 Worker ID 固定对应。独立拨号端和单 Worker 自建 UDP 套接字独占端口。
+- Linux classic reuseport BPF 按 CID 格式和 Worker 编号选择 socket，携带位置提示的 Initial 也能命中。不匹配的包回退到内核默认哈希。
 - TCP accept 后连接终身留在接住它的 Worker；认证后的 dest_id 不能用来迁移 TLS 状态
 - 每个 Worker 的 `ConnectionManager`、picoquic 上下文、WSS 队列和后端池完全本地化
 - 线程数由 `config/gateway.json` 的 `runtime.workers` 显式指定，范围为 1-256
@@ -96,7 +96,9 @@ WSS
 
 两种传输共用 `DataPlane.acceptClientSession`、认证、路由、回程和生命周期。业务层使用带代次的 `SessionHandle` 找到会话，调用 `TransportSession` 回写。具体的 QUIC 回调键和 WSS 连接对象只在适配层解释。
 
-本机交接保留来源监听器，目标 Worker 按原入口选择客户端或 Peer 驱动。只有短包头中的固定长度 CID 参与转交。长包头留在本地处理。[IoLoop](../src/io/loop.zig) 每次最多读取 32 个已到达的数据报，单包到达时立即处理。客户端和 Direct 的 QUIC 链路共用 [Packet Pump](../src/reactor/packet_pump.zig)，只要其他连接仍就绪，短批次或空唤醒都不会截断这一轮发送。每次驱动预算为 64 个分段，空唤醒也计一次，已取出的最后一批完整发出。L4 回程隧道按单个 UDP 数据报转发。
+本机交接保留来源监听器，目标 Worker 按原入口选择客户端或 Peer 驱动。只有短包头的 CID 可以决定跨节点转发。Peer 握手包中的 CID 只用于[选择本机 Worker](cluster_design.md#peer-容量与预热)。客户端长包头仍由收到它的 Worker 处理。
+
+[IoLoop](../src/io/loop.zig) 每次最多读取 32 个已到达的数据报，单包到达时立即处理。客户端和 Direct 的 QUIC 链路共用 [Packet Pump](../src/reactor/packet_pump.zig)，只要其他连接仍就绪，短批次或空唤醒都不会截断这一轮发送。每次驱动预算为 64 个分段，空唤醒也计一次，已取出的最后一批完整发出。L4 回程隧道按单个 UDP 数据报转发。
 
 套接字阻塞时由 [发送队列](../src/io/send_queue.zig) 持有尚未发出的字节。每个套接字最多排队 1,024 个数据报，保持 FIFO 和一个在途写操作。队列非空时停止向 picoquic 取新批次，排空后立即恢复。独立转发请求超出剩余容量时整批返回错误。客户端 UDP 队列的当前深度、峰值与超额拒绝数进入每分钟的 Worker 指标。
 
@@ -186,23 +188,25 @@ picoquic 处理。连接状态始终只存在于签发 CID 的 Endpoint。
 
 客户端的服务帧携带 `RouteId = (group, route_key)`。网关用连接建立时确定的 realm 补齐 `ScopedRoute = (realm, group, route_key)`。认证和生命周期事件使用对应 realm 配置的控制路由。
 
-[appendRouting](../src/app/config.zig) 是启动和 SIGHUP 共用的写入入口。每批新增路由按 backend 名称复用已解析的 `BackendConfig`。Direct 连接按路由内的唯一副本累加，启动与热加载均校验每个 Worker 的 512 条上限。路由和 SNI 条目准备完毕后，由 [RoutingPublication](../src/foundation/realm.zig) 一次原子写入两个长度。[RouteCatalog](../src/backend/catalog.zig) 与 SNI 表都从这个值获取各自的可见范围。失败批次的条目对读者不可见。
+[RoutingPlan](../src/app/routing_plan.zig) 比较经校验的新旧配置，按输入顺序收集新增声明。计划只借用后端配置表，调用者保持配置存活到本批写入结束。[appendRouting](../src/app/config.zig) 是启动和 SIGHUP 共用的写入入口。每批新增路由按 backend 名称复用已解析的 `BackendConfig`。Direct 连接按路由内的唯一副本累加，启动与热加载均校验每个 Worker 的 512 条上限。路由和 SNI 条目准备完毕后，由 [RoutingPublication](../src/foundation/realm.zig) 一次原子写入两个长度。[RouteCatalog](../src/backend/catalog.zig) 与 SNI 表都从这个值获取各自的可见范围。失败批次的条目对读者不可见。
 
 [Router](../src/backend/router.zig) 在安装路由时根据 `quic` 或 `nats` 选择工厂。两种工厂都负责创建和销毁自己的实例，若注册失败则立即回收尚未发布的实例。
 
 ### 5.2 每个 Worker 的路由索引
 
-[TransportRegistry](../src/backend/registry.zig) 只保存 `ScopedRoute → BackendTransport` 的精确映射。每个 Worker 独立持有这张表。相同的 `group` 和 `route_key` 可以出现在不同 realm，各自指向不同的逻辑实例。
+[TransportRegistry](../src/backend/registry.zig) 在每个 Worker 上维护 `ScopedRoute → BackendTransport` 和 `transport.id() → 绑定下标`。安装时同时登记两项，分配失败会回滚刚追加的绑定。相同的 `group` 和 `route_key` 可以出现在不同 realm，各自指向不同的逻辑实例。
 
 - 启动时安装已有声明。热加载后各 Worker 每轮维护最多检查 8 条新增声明并预装。先到的请求可触发安装，失败项在后台重试。`Router.getOrInstall` 区分目录中无声明和工厂安装失败。调用方分别回报路由不存在与后端不可用。
 - 已注册的映射保持稳定。回程轮询按注册顺序遍历，只处理本轮开始时已存在的条目。轮询中新增的路由留给下一轮。
-- [BackendTransport](../src/backend/transport.zig) 是借用引用，提供连接就绪、双向发送、接收与归还、故障范围和流取消接口。`resolve`、`send` 和 `sendStream` 都已绑定路由。流的身份由 `(transport.id(), stream_id)` 共同确定。
+- [BackendTransport](../src/backend/transport.zig) 是借用引用，提供连接就绪、双向发送、接收与归还、故障范围和流取消接口。`sendStream(null, data, fin)` 开流，后续写入沿用返回的句柄。流的身份由 `(transport.id(), stream_id)` 共同确定。`receive` 在空闲时返回 `null`，事件用完后归还一次。故障直接携带选择器，确定受影响的连接代次。
 
-`resolve(callback)` 只报告本路由的就绪状态。已就绪时同步完成，等待期间每个实例只保留一个回调。重复登记会向新回调返回 `ResolvePending`，保留原回调。`resolve(null)` 用于维护，不影响已登记的通知。触发前会先腾空回调槽，允许回调再次登记。销毁时取消未触发的通知。网关不会替等待就绪的后端缓存或重放客户端请求。
+`resolve(callback)` 只报告本路由的就绪状态。已就绪时同步完成，等待期间每个实例只保留一个回调。重复登记会向新回调返回 `ResolvePending`，保留原回调。触发前会先腾空回调槽，允许回调再次登记。销毁时取消未触发的通知。网关不会替等待就绪的后端缓存或重放客户端请求。
+
+[Router.maintain](../src/backend/router.zig) 每秒分别驱动两种工厂。Direct 只遍历已分配的槽位，用本轮 Worker 时钟推进副本建连和重试。单条路由初始化失败时继续处理后续槽位。NATS 按共享链路读取时钟并检查路由的推送期限。维护保留启动时登记的就绪回调。独立注册表没有工厂，仍可用 `resolve(null)` 推进连接。新增路由的安装预算按维护轮次计算，独立于一秒的重试间隔。
 
 ### 5.3 连接共享与副本选择
 
-每个 [DirectTransport](../src/backend/direct.zig) 管理本路由的 `Replica`。同一个 Worker 的直连实例共享 `BackendPool` 中的 QUIC 设施，分别管理副本状态与接收队列。[路由就绪状态](../src/backend/readiness.zig) 在首个副本成功时报告成功，全部副本都失败时才报告失败。新流在就绪副本间轮询，后续写入和取消都沿原句柄回到同一连接代际。
+配置编译时按主机和端口去重。[DirectTransport](../src/backend/direct.zig) 首次解析时一次分配固定的 `Replica` 数组，并从池中取得连续的连接编号。句柄通过编号偏移找到对应副本，使用前校验编号范围和代次。同一个 Worker 的直连实例共享 `BackendPool` 中的 QUIC 设施，分别管理副本状态与接收队列。[路由就绪状态](../src/backend/readiness.zig) 在首个副本成功时报告成功，全部副本都失败时才报告失败。新流在就绪副本间轮询，后续写入和取消都沿原句柄回到同一连接代际。
 
 [NATS 实现](nats_transport.md) 将每条路由编译成一个固定的请求主题。一个 Worker 内引用同名 backend 的路由共享一条 NATS 连接。每条路由仍有独立的随机回程标识、流表、推送状态和 `BackendTransport.id()`。服务端通过队列组选中初始副本。后续 DATA 和取消只能送往该副本返回的地址。
 
@@ -272,9 +276,11 @@ Worker
 
 [BackendPool.acquireClient](../src/backend/pool.zig) 按实际传给 `AsyncClient` 的整份 [quic.Config](../src/quic/config.zig) 分组。ALPN、证书路径、校验策略、拥塞控制、超时、流额度和绑定参数都按值比较。不同目标地址可以复用同一组的 UDP socket 和 QUIC 上下文。组间共享 Worker 的接收槽位和配额。`receive.zig` 保证整段接收或整段拒绝，分片时只在末片设置 FIN。
 
-[内部流句柄](../src/backend/transport.zig) 为 96 位。Direct 保留完整 QUIC 流号，高 32 位记录连接编号和代次。NATS 使用低 64 位，线上字段不变。Direct 和 Peer 共享[重连间隔](../src/foundation/backoff.zig)，从 100 毫秒按倍数增长至 25.6 秒，握手成功后各自清零失败计数。
+[内部流句柄](../src/backend/transport.zig) 为 96 位。Direct 保留完整 QUIC 流号，高 32 位记录连接编号和代次。NATS 使用低 64 位，线上字段不变。Direct 和 Peer 共享[重连间隔](../src/foundation/backoff.zig)，从 100 毫秒按倍数增长至 25.6 秒，连接就绪后各自清零失败计数。
 
-Direct 交换开流后绑定到具体传输实例和副本代次。连接失败时，已入队数据先交给 Worker。每个副本独立保留一条待消费的故障记录，在消费完成前不重连。`responses.zig` 用选择器收尾这一代的交换，释放配额和借用的接收槽位。
+Direct 和出站 Peer 在连接就绪后使用 picoquic 的保活机制，间隔由双方协商的空闲超时决定。业务静默时后端仍可主动推送。对端失联时仍按 QUIC 超时和现有退避逻辑恢复。客户端连接的空闲策略保持不变。
+
+Direct 交换开流后绑定到具体传输实例和副本代次。连接失败时，已入队数据先交给 Worker。每个副本独立保留一条待消费的故障记录，在消费完成前不重连。[responses.drain](../src/worker/responses.zig) 每次接收一个事件或一条带选择器的故障。事件消费后归还借用的接收槽位，故障由 [completion.failTransport](../src/worker/exchange/completion.zig) 按选择器收尾这一代的交换并释放配额。
 
 NATS 的发布线程独立处理连接和写入。nats.c 订阅回调移交完整消息，通过 `xev.Async` 通知所属 Worker。连接失效时旧回程地址与未发队列一起失效。恢复后服务器重新订阅，旧请求不会自动重放。详情见[连接和故障边界](nats_transport.md#调度和故障)。
 
@@ -282,8 +288,10 @@ NATS 的发布线程独立处理连接和写入。nats.c 订阅回调移交完�
 
 业务请求的每个方向独立控制。[flow.zig](../src/worker/flow.zig) 在转发后采样下游队列，通知上游是否继续发放接收额度，暂停期间保留一条可唤醒记录。两个方向共用同一个在途键。每次维护最多轮询 256 个暂停交换。恢复检查不延长空闲期限，移除路由时同时移除暂停记录。
 
-- Raw QUIC → Direct 和反向响应均按流控制。下游未发数据超过 256 KiB 或 256 个写入片段时暂停，降至 128 KiB 且不超过 128 个片段时恢复。[QUIC 适配器](../src/quic/flow.c) 只在所属线程检查固定版本的 picoquic 发送队列。已发放的初始额度无法收回，之后按 512 KiB 窗口分批补充。网关的 Raw QUIC、Direct 和 Peer 单流发送队列另限 2 MiB 与 2,048 个片段，超出时拒绝写入。
+- Raw QUIC → Direct 和反向响应均按流控制。下游未发数据超过 256 KiB 或 256 个写入片段时暂停，降至 128 KiB 且不超过 128 个片段时恢复。[QUIC 适配器](../src/quic/flow.c) 在所属线程检查固定版本的 picoquic 发送队列及接收方向的终止标记。已发放的额度无法收回。Direct 初始接收窗口受每连接数据槽容量限制，后续补窗取初始窗口和 512 KiB 中的较小值。网关的 Raw QUIC、Direct 和 Peer 单流发送队列另限 2 MiB 与 2,048 个片段，超出时拒绝写入。
+- 客户端停止读取已提交请求的回程后，网关继续消费后端数据。即使客户端在下一次维护前已经断开，Worker 仍会恢复后端额度。Direct 仅在排入新的 `MAX_STREAM_DATA` 时驱动自己的 UDP 发送端，避免等待无关收包或协议定时器。
 - WSS 共享一条 TCP 连接，NATS 共享代理连接。WSS 输出队列以及 NATS 等待或发布队列在字节数或条数超过一半时反压可控的 QUIC 来源，回落到四分之一后恢复。WSS 与 NATS 作为来源时没有逐流 QUIC 接收额度，沿用各自的有界队列与超限处理。跨节点扇出也不承诺全链路暂停。
+- Direct 只合并同一完整句柄、尚未出队且没有 FIN 的队尾数据。每次先计算整段还需要多少新数据槽，确认容量和配额足够后才复制。需要交给 Worker 的控制事件和空 FIN 单独占位，优先使用无载荷槽。后端对推送发出的 `STOP_SENDING` 仅拒收回执，由副本直接结束发送方向，避免打断正文合并。推送在数据出队归还后补充额度。
 - Direct 接收数据槽不足、连接或域配额用尽时，[接收池](../src/backend/receive.zig) 清除该流的待处理数据，排入 `unavailable` 并取消该流。每 Worker 预留 4,096 个无载荷控制槽，每副本最多占 256 个。只有预留与普通槽都无法记录终止事件时才关闭对应连接。计数器分别为 `rejected_streams` 和 `terminal_overflows`。
 
 容量和恢复验证见[资源验证](resource_validation.md)。

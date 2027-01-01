@@ -8,7 +8,8 @@ const std = @import("std");
 
 const foundation = @import("../foundation/mod.zig");
 const protocol = @import("../protocol/mod.zig");
-const backend = @import("../backend/mod.zig");
+const Target = @import("exchange/submit.zig");
+const streaming = @import("delivery/streaming.zig");
 const connection = @import("connection.zig");
 const ConnectionContext = connection.ConnectionContext;
 const DataPlane = @import("data_plane.zig").DataPlane;
@@ -19,8 +20,33 @@ const EventKind = enum { online, offline };
 /// 必须明显短于 Reactor 的 presence lease（默认 45 秒），给调度抖动与一次丢失留余量。
 pub const refresh_interval_us: u64 = 15 * std.time.us_per_s;
 
-pub fn publishOnline(self: *DataPlane, ctx: *ConnectionContext) void {
-    publish(self, ctx, .online, .authenticated);
+/// Apply a verified grant only after placement accepts the connection.
+pub fn admit(self: *DataPlane, ctx: *ConnectionContext, grant: protocol.body.AuthGrant) void {
+    // 维护扫描可能还未收回过期准入。即使重新绑定同一身份，也不能沿用过期的成员关系。
+    const now = self.nowUs();
+    if (ctx.authenticated and !ctx.isAdmitted(now)) {
+        revokeAdmission(self, ctx, .admission_expired);
+    } else if (ctx.authenticated and ctx.dest_id != grant.dest_id) {
+        revokeAdmission(self, ctx, .identity_replaced);
+    }
+    const announce_online = !ctx.authenticated;
+    ctx.authenticated = true;
+    ctx.auth_expires_at = expiryFrom(now, grant.ttl_seconds);
+    // 绑定寻址标识：这一步之后 .peer 投递才能找到这条连接。
+    // dest_id 只来自认证服务，客户端声明的任何字段都不参与；它只在本连接的
+    // realm 内唯一，realm 由 ConnectionManager 从连接上下文自己取。
+    self.conn_manager.bindDest(ctx.session_handle, grant.dest_id);
+    if (announce_online) publish(self, ctx, .online, .authenticated);
+}
+
+/// TTL 秒数换算成绝对失效时刻；0 表示不过期。
+///
+/// 饱和加法而不是普通加法：ttl 来自后端，u32 上限对应约 136 年，正常配置下不会
+/// 溢出，但一个畸形的大值不该把失效时刻绕回到过去（那会让连接立刻不可用，
+/// 而原因极难定位）。
+fn expiryFrom(now: u64, ttl_seconds: u32) u64 {
+    if (ttl_seconds == 0) return 0;
+    return now +| (@as(u64, ttl_seconds) * std.time.us_per_s);
 }
 
 pub fn publishOffline(self: *DataPlane, ctx: *ConnectionContext, reason: Event.Reason) void {
@@ -28,17 +54,34 @@ pub fn publishOffline(self: *DataPlane, ctx: *ConnectionContext, reason: Event.R
     publish(self, ctx, .offline, reason);
 }
 
-/// 到期才重发连接级 online。它是租约续期，不是用户级 presence 聚合。
-pub fn refreshOnline(self: *DataPlane, ctx: *ConnectionContext, now: u64) void {
-    if (!ctx.authenticated) return;
-    if (now -| ctx.lifecycle_refreshed_at < refresh_interval_us) return;
-    publish(self, ctx, .online, .lease_refresh);
+/// Expiry must win over renewals when both compete for the last event slot.
+/// Revisit this batch only when a live session actually needs a renewal.
+pub fn maintain(self: *DataPlane, batch: connection.ConnectionManager.ClientBatch, now: u64) void {
+    var clients = batch;
+    var renew = false;
+    while (clients.next()) |ctx| {
+        if (!ctx.authenticated) continue;
+        if (!ctx.isAdmitted(now)) {
+            revokeAdmission(self, ctx, .admission_expired);
+        } else if (needsRefresh(ctx, now)) renew = true;
+    }
+    if (!renew) return;
+    clients = batch;
+    while (clients.next()) |ctx| {
+        if (needsRefresh(ctx, now)) publish(self, ctx, .online, .lease_refresh);
+    }
+}
+
+fn needsRefresh(ctx: *const ConnectionContext, now: u64) bool {
+    return ctx.authenticated and ctx.auth_policy.lifecycle_route != null and
+        now -| ctx.lifecycle_refreshed_at >= refresh_interval_us;
 }
 
 /// 发布下线事件并清除本地准入状态。重复调用是幂等的：第一次会把 authenticated 清零，
 /// 后续调用不再产生重复 offline。
 pub fn revokeAdmission(self: *DataPlane, ctx: *ConnectionContext, reason: Event.Reason) void {
     publishOffline(self, ctx, reason);
+    streaming.detachLocal(self, ctx, .revoked);
     ctx.authenticated = false;
     ctx.auth_expires_at = 0;
     self.conn_manager.clearMemberships(ctx.session_handle);
@@ -55,28 +98,7 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
         std.log.warn("[LIFECYCLE] connection has no token", .{});
         return;
     };
-    const scope = backend.ScopedRoute.scoped(ctx.realm, route);
-    const transport = self.backends.getOrInstall(scope) catch |err| {
-        std.log.warn("[LIFECYCLE] route unavailable: realm={} group=0x{x} route=0x{x} error={}", .{ ctx.realm, route.group, route.route_key, err });
-        return;
-    };
-
-    const admission = self.inflight.reserve(.route, ctx.realm) catch |err| {
-        std.log.warn("[LIFECYCLE] cannot reserve event completion: {}", .{err});
-        return;
-    };
-    switch (admission) {
-        .ok => {},
-        .table_full => {
-            std.log.warn("[LIFECYCLE] in-flight table full", .{});
-            return;
-        },
-        .realm_over_share => {
-            std.log.warn("[LIFECYCLE] realm {} is over its in-flight share", .{ctx.realm});
-            return;
-        },
-    }
-
+    const target = Target.resolve(&self.backends, ctx.realm, route) catch return;
     var body_buf: [Event.SIZE]u8 = undefined;
     (Event{
         .realm = ctx.realm,
@@ -99,16 +121,10 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
         return;
     };
 
-    const stream_id = transport.send(frame_bytes) catch |err| {
-        std.log.warn("[LIFECYCLE] cannot send event: {}", .{err});
+    _ = target.open(&self.inflight, now, frame_bytes, .lifecycle) catch |err| {
+        std.log.warn("[LIFECYCLE] cannot send event: realm={} error={}", .{ ctx.realm, err });
         return;
     };
-    const key = @import("inflight.zig").StreamKey{ .transport = transport.id(), .stream = stream_id };
-    self.inflight.commitRoute(key, .{
-        .owner = null,
-        .realm = ctx.realm,
-        .last_active_at = now,
-    });
 
     std.log.info("[LIFECYCLE] {s}: realm={} dest_id={} conn_token={} sequence={}", .{
         @tagName(kind),
@@ -117,4 +133,12 @@ fn publish(self: *DataPlane, ctx: *ConnectionContext, kind: EventKind, reason: E
         token.encode(),
         ctx.lifecycle_sequence,
     });
+}
+
+test "admission expiry uses a single clock sample and saturates" {
+    const now: u64 = 42;
+    try std.testing.expectEqual(@as(u64, 0), expiryFrom(now, 0));
+    try std.testing.expectEqual(now + 60 * std.time.us_per_s, expiryFrom(now, 60));
+    try std.testing.expect(expiryFrom(now, std.math.maxInt(u32)) > now);
+    try std.testing.expectEqual(std.math.maxInt(u64), expiryFrom(std.math.maxInt(u64) - 1, 1));
 }

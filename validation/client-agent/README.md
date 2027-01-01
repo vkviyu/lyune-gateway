@@ -7,6 +7,8 @@
 - `/api/connect`、`/api/exchange`：M2–M8 的控制帧、echo、长流、并发和慢读取诊断；
 - `/api/im/*`：真实用户认证、独立会话、群命令和后端 `.peer` 推送。应用 token 只保存在 agent 内存，浏览器只持有随机 session id。
 
+要求 JSON 的 POST 接口接收单个对象，整个请求体最多 1 MiB，空白也计入上限。未知字段、`null`、连续多个值或多余内容会返回 HTTP 400。
+
 ```bash
 go run . --config config/client-agent.json
 ```

@@ -41,6 +41,10 @@ pub const Context = struct {
     handler: Handler,
     tls_context: tls.Context,
     transport_vtable: *const TransportSession.VTable,
+
+    fn handshakeDeadline(self: *const Context) u64 {
+        return self.handler.nowUs() +| self.config.handshake_timeout_ms *| std.time.us_per_ms;
+    }
 };
 
 pub const Connection = struct {
@@ -62,8 +66,7 @@ pub const Connection = struct {
     session: ?SessionHandle = null,
 
     streams: Streams = .{},
-    handshake_deadline_us: u64,
-    close_after_flush: bool = false,
+    deadline_us: u64,
     /// Worker 在处理入站 record 时可能同步写响应。此时只入队，由外层 driver 继续泵；
     /// 若递归进入 `drive`，尚未 consume 的同一 WebSocket frame 会被重复分派。
     driving: bool = false,
@@ -75,7 +78,7 @@ pub const Connection = struct {
     prev: ?*Connection = null,
     next: ?*Connection = null,
 
-    const State = enum { tls_handshake, http_upgrade, open, closing };
+    const State = enum { tls_handshake, http_upgrade, open, flushing_close, closing };
 
     pub fn create(context: *Context, tcp: xev.TCP) !*Connection {
         const allocator = context.allocator;
@@ -110,27 +113,26 @@ pub const Connection = struct {
             .plain = plain,
             .message_scratch = message_scratch,
             .assembler = websocket.MessageAssembler.init(message_scratch),
-            .handshake_deadline_us = context.handler.nowUs() +|
-                context.config.handshake_timeout_ms *| std.time.us_per_ms,
+            .deadline_us = context.handshakeDeadline(),
         };
         return self;
     }
 
     /// true 表示没有未决回调，可以从拥有者的活动链表中摘下。
     pub fn poll(self: *Connection, now_us: u64) bool {
-        if ((self.state == .tls_handshake or self.state == .http_upgrade) and now_us >= self.handshake_deadline_us) {
-            std.log.warn("[WSS] TLS/Upgrade handshake timed out", .{});
+        if (self.state != .open and self.state != .closing and now_us >= self.deadline_us) {
+            std.log.warn("[WSS] {s} timed out", .{@tagName(self.state)});
             self.beginImmediateClose();
         }
         return self.readyToDestroy();
     }
 
     pub fn canSend(self: *const Connection) bool {
-        return self.state == .open and !self.close_after_flush;
+        return self.state == .open;
     }
 
     pub fn startRead(self: *Connection) void {
-        if (self.read_active or self.state == .closing or self.close_after_flush) return;
+        if (self.read_active or self.state == .closing or self.state == .flushing_close) return;
         self.read_active = true;
         self.tcp.read(
             self.context.loop,
@@ -189,7 +191,7 @@ pub const Connection = struct {
                 progressed = true;
             }
 
-            if (self.state != .tls_handshake and !self.close_after_flush) {
+            if (self.state == .http_upgrade or self.state == .open) {
                 if (try self.readPlain()) progressed = true;
                 if (self.state == .closing) return;
             }
@@ -198,7 +200,7 @@ pub const Connection = struct {
             if (try self.flushEncrypted()) progressed = true;
 
             // flushEncrypted 已经检查过 BIO。最后一条 TLS record 也已写完才能关闭。
-            if (self.close_after_flush and self.output.queuedBytes() == 0 and !self.write_active)
+            if (self.state == .flushing_close and self.output.queuedBytes() == 0 and !self.write_active)
                 return self.beginImmediateClose();
             if (progressed) continue;
 
@@ -263,7 +265,7 @@ pub const Connection = struct {
         // 同一批明文可能包含多条记录。只在退出时搬移一次不完整的尾部。
         var consumed: usize = 0;
         defer if (consumed != 0) self.consumePlain(consumed);
-        while (consumed < self.plain_len and !self.close_after_flush) {
+        while (consumed < self.plain_len) {
             const input = self.plain[consumed..self.plain_len];
             switch (self.state) {
                 .http_upgrade => {
@@ -284,7 +286,7 @@ pub const Connection = struct {
                     consumed += parsed.consumed;
                 },
                 .tls_handshake => unreachable,
-                .closing => return,
+                .flushing_close, .closing => return,
             }
         }
     }
@@ -321,15 +323,8 @@ pub const Connection = struct {
                 };
             },
             .close => |payload| {
-                if (!websocket.validClosePayload(payload)) {
-                    self.protocolClose(close_protocol_error);
-                    return;
-                }
-                self.output.enqueueControl(.close, payload) catch {
-                    self.beginImmediateClose();
-                    return;
-                };
-                self.close_after_flush = true;
+                if (!websocket.validClosePayload(payload)) return self.protocolClose(close_protocol_error);
+                self.sendClose(payload);
             },
             .binary => |bytes| {
                 const record = envelope.decode(bytes) catch {
@@ -410,14 +405,17 @@ pub const Connection = struct {
     }
 
     pub fn protocolClose(self: *Connection, code: u16) void {
-        if (self.state == .closing or self.close_after_flush) return;
         var payload: [2]u8 = undefined;
         std.mem.writeInt(u16, &payload, code, .big);
-        self.output.enqueueControl(.close, &payload) catch {
-            self.beginImmediateClose();
-            return;
-        };
-        self.close_after_flush = true;
+        self.sendClose(&payload);
+    }
+
+    // 关闭帧和此前排队的数据共用一次新的时限。对端停读时也要归还连接名额。
+    fn sendClose(self: *Connection, payload: []const u8) void {
+        if (!self.canSend()) return;
+        self.output.enqueueControl(.close, payload) catch return self.beginImmediateClose();
+        self.state = .flushing_close;
+        self.deadline_us = self.context.handshakeDeadline();
     }
 
     pub fn beginImmediateClose(self: *Connection) void {
@@ -467,3 +465,39 @@ pub const Connection = struct {
         self.destroy();
     }
 };
+
+test "a stalled WSS close gets a fresh deadline and waits for the pending write callback" {
+    const t = std.testing;
+    var now: u64 = 0;
+    var callbacks: Handler.VTable = undefined;
+    callbacks.now_us = struct {
+        fn read(ptr: *anyopaque) u64 {
+            return @as(*u64, @ptrCast(@alignCast(ptr))).*;
+        }
+    }.read;
+    var context: Context = undefined;
+    context.allocator = t.allocator;
+    context.handler = .{ .ptr = &now, .vtable = &callbacks };
+    context.config.handshake_timeout_ms = 1;
+    context.config.tls_bio_capacity = 16 * 1024;
+    context.config.max_queued_bytes = 256;
+    context.config.max_queued_records = 2;
+    context.tls_context = try .init("server.crt", "server.key");
+    defer context.tls_context.deinit();
+    const tcp = try xev.TCP.init(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0));
+    defer _ = std.c.close(tcp.fd);
+    const conn = try Connection.create(&context, tcp);
+    defer conn.destroy();
+    conn.state = .open;
+    conn.write_active = true;
+    now = 5_000;
+    try t.expect(!conn.poll(now) and conn.canSend());
+    conn.protocolClose(4002);
+    try t.expect(!conn.canSend());
+    now += 500;
+    conn.protocolClose(1002);
+    try t.expect(!conn.poll(5_999) and conn.state == .flushing_close);
+    try t.expect(!conn.poll(6_000) and conn.state == .closing);
+    conn.write_active = false;
+    try t.expect(conn.poll(6_001));
+}

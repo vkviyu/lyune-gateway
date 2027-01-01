@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Client, GatewayError, controls } from '../zig-out/lib/client.mjs'
 import native from '../zig-out/lib/native.mjs'
-import { dataFrame, encodeEnvelope, openBytesFrame } from './wss-smoke.mjs'
+import { dataFrame, encodeEnvelope, openBytesFrame } from './support/wss-codec.mjs'
 
 const open = (payload, final = false) => openBytesFrame(1, 1, 2, 1, payload, final)
 const empty = Buffer.alloc(0)

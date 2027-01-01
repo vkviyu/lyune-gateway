@@ -5,17 +5,14 @@ const ClientBuffers = @import("frame_buffers.zig").ClientBuffers;
 const foundation = @import("../foundation/mod.zig");
 const RealmId = foundation.realm.RealmId;
 const protocol = @import("../protocol/mod.zig");
-const backend_mod = @import("../backend/mod.zig");
-const ScopedRoute = backend_mod.ScopedRoute;
 const inflight = @import("inflight.zig");
 const client_session = @import("../session/mod.zig");
 const SessionHandle = client_session.SessionHandle;
 const TransportSession = client_session.TransportSession;
 
-/// OPEN 固定后端实例和带 realm 的路由，后续 DATA 和空 FIN 都只能写到这条流。
+/// OPEN 按 realm 选定实例。后续 DATA 和空 FIN 只用原实例和流句柄，不再选路。
 pub const BackendStream = struct {
     key: inflight.StreamKey,
-    scope: ScopedRoute,
     response_mode: protocol.frame.ResponseMode,
     /// 客户端 FIN 抢在已排队的后端 STOP 前到达，消费 STOP 时无需再通知客户端。
     transport_fin: bool = false,
@@ -35,8 +32,7 @@ pub const InboundExchange = struct {
     response_closed: bool,
 };
 
-/// Bounded retirement history. Active exchanges always take precedence over this
-/// window; old unknown control events are treated as acknowledgements.
+/// Remember exact matches only. A low QUIC stream ID may be new.
 pub const StreamHistory = struct {
     highest: u64 = 0,
     bits: u256 = 0,
@@ -52,11 +48,11 @@ pub const StreamHistory = struct {
         if (age < 256) self.bits |= @as(u256, 1) << @intCast(age);
     }
 
-    pub fn contains(self: StreamHistory, stream: u64, assume_old: bool) bool {
+    pub fn contains(self: StreamHistory, stream: u64) bool {
         const ordinal = stream / 4;
         if (ordinal > self.highest) return false;
         const age = self.highest - ordinal;
-        return if (age >= 256) assume_old else self.bits & (@as(u256, 1) << @intCast(age)) != 0;
+        return age < 256 and self.bits & (@as(u256, 1) << @intCast(age)) != 0;
     }
 };
 
@@ -155,7 +151,6 @@ pub const ConnectionContext = struct {
 
     /// 入站 stream_id -> 接收状态。它不保存后端响应本身的生命周期。
     inbound_exchanges: std.AutoHashMap(u64, InboundExchange),
-    retired_inputs: StreamHistory = .{},
     stopped_inputs: StreamHistory = .{},
     closed_responses: StreamHistory = .{},
 
@@ -194,14 +189,18 @@ pub const ConnectionContext = struct {
     }
 
     pub fn responseClosed(self: *ConnectionContext, stream_id: u64) bool {
-        if (self.inboundExchange(stream_id)) |active| {
-            if (active.response_closed) return true;
-        }
-        return self.closed_responses.contains(stream_id, false);
+        if (self.inboundExchange(stream_id)) |active| return active.response_closed;
+        if (self.closed_responses.contains(stream_id)) return true;
+        const partial = self.spills.state(stream_id) orelse return false;
+        return partial.response_closed;
     }
 
     pub fn noteResponseClosed(self: *ConnectionContext, stream_id: u64) void {
-        if (self.inboundExchange(stream_id)) |active| active.response_closed = true;
+        if (self.inboundExchange(stream_id)) |active| {
+            active.response_closed = true;
+        } else if (self.spills.state(stream_id)) |partial| {
+            partial.response_closed = true;
+        }
         self.closed_responses.remember(stream_id);
     }
 
@@ -224,7 +223,7 @@ pub const ConnectionContext = struct {
     /// 登记一次新交换。
     pub fn registerInboundExchange(self: *ConnectionContext, stream_id: u64, input: InboundExchange.Input) !void {
         try self.reserveInboundExchange();
-        self.registerInboundExchangeAssumeCapacity(stream_id, input);
+        _ = self.registerInboundExchangeAssumeCapacity(stream_id, input);
     }
 
     /// 业务 OPEN 在转发前预留条目，避免后端已处理请求后本地登记失败。
@@ -232,17 +231,45 @@ pub const ConnectionContext = struct {
         try self.inbound_exchanges.ensureUnusedCapacity(1);
     }
 
-    pub fn registerInboundExchangeAssumeCapacity(self: *ConnectionContext, stream_id: u64, input: InboundExchange.Input) void {
-        self.inbound_exchanges.putAssumeCapacityNoClobber(stream_id, .{
-            .input = input,
-            .response_closed = self.closed_responses.contains(stream_id, false),
-        });
+    pub fn registerInboundExchangeAssumeCapacity(self: *ConnectionContext, stream_id: u64, input: InboundExchange.Input) *InboundExchange {
+        // Transfer early STOP from the parser before publishing the input.
+        const closed = self.responseClosed(stream_id);
+        const slot = self.inbound_exchanges.getOrPutAssumeCapacity(stream_id);
+        std.debug.assert(!slot.found_existing);
+        slot.value_ptr.* = .{ .input = input, .response_closed = closed };
+        return slot.value_ptr;
+    }
+
+    /// A new OPEN can be delivered out of order. Only an exact match should
+    /// stop its bytes.
+    pub fn inputStopped(self: *const ConnectionContext, stream_id: u64) bool {
+        return self.stopped_inputs.contains(stream_id);
+    }
+
+    pub fn inputRetired(self: *const ConnectionContext, stream_id: u64) bool {
+        return self.inputStopped(stream_id) or self.transport.inputEnded(stream_id);
+    }
+
+    pub fn markInputStopped(self: *ConnectionContext, stream_id: u64) void {
+        self.stopped_inputs.remember(stream_id);
+    }
+
+    /// Abort both directions of a refused or timed-out input. An earlier STOP
+    /// may already have terminated the response while the input stayed open.
+    pub fn discardInput(self: *ConnectionContext, stream_id: u64) void {
+        self.markInputStopped(stream_id);
+        if (self.responseClosed(stream_id)) {
+            self.transport.stopReceive(stream_id, 0);
+        } else {
+            self.transport.discard(stream_id, 0);
+            self.noteResponseClosed(stream_id);
+        }
+        self.retireInput(stream_id);
     }
 
     /// 释放输入侧的解析状态和交换条目。分帧回调期间的 drop 会推迟到安全时刻。
     pub fn retireInput(self: *ConnectionContext, stream_id: u64) void {
         self.spills.drop(stream_id);
-        if (!self.peer_node) self.retired_inputs.remember(stream_id);
         _ = self.inbound_exchanges.remove(stream_id);
     }
 
@@ -256,9 +283,17 @@ pub const ConnectionContext = struct {
     /// 两个条件都要满足：认证通过过，且没有过期。分开存是因为它们的来源不同——
     /// 前者是认证服务的结论，后者是它给出的有效期。
     pub fn isAdmitted(self: *const ConnectionContext, now: u64) bool {
-        if (!self.authenticated) return false;
-        if (self.auth_expires_at == 0) return true;
-        return now < self.auth_expires_at;
+        return self.authenticated and (self.auth_expires_at == 0 or now < self.auth_expires_at);
+    }
+
+    /// 匿名连接可以使用后端授予的成员关系。已过期身份不能沿用清理前的绑定。
+    pub fn canUseBindings(self: *const ConnectionContext, now: u64) bool {
+        return if (self.authenticated) self.isAdmitted(now) else !self.auth_policy.required;
+    }
+
+    /// 可选认证允许匿名业务。在线租约和身份刷新仍需判断实际的认证状态。
+    pub fn allowsBusiness(self: *const ConnectionContext, now: u64) bool {
+        return !self.auth_policy.required or self.isAdmitted(now);
     }
 
     // ------------------------------------------------------------------------

@@ -1,8 +1,8 @@
-//! Bounded, worker-local housekeeping. Independent cursors prevent a busy
-//! admission scan from starving lease refreshes or redirecting a whole node at once.
+//! Admission and lease maintenance share one bounded batch. Redirects
+//! have their own progress and never consume a lease maintenance slot.
 const std = @import("std");
 const DataPlane = @import("data_plane.zig").DataPlane;
-const auth = @import("auth.zig");
+const redirect = @import("redirect.zig");
 const lifecycle = @import("lifecycle.zig");
 
 // Give every slot three opportunities per refresh interval. Even at the
@@ -16,8 +16,6 @@ pub const Maintenance = struct {
     rehome_cursor: usize = 0,
     drain_cursor: usize = 0,
     drain_scanned: bool = false,
-    drain_hints: usize = 0,
-    admission_cursor: usize = 0,
     lifecycle_cursor: usize = 0,
 
     pub fn init(slot_count: usize, requested_ms: u64) Maintenance {
@@ -34,8 +32,8 @@ pub const Maintenance = struct {
         const nodes = plane.coordinator.nodeSnapshot(plane.placement.scratch);
         plane.placement.update(nodes, now);
         if (plane.conn_manager.clientCount() == 0) return;
-        self.expireAdmissions(plane, now);
-        self.refreshLifecycleLeases(plane, now);
+        const clients = plane.conn_manager.clientBatch(&self.lifecycle_cursor, self.scan_budget);
+        lifecycle.maintain(plane, clients, now);
         if (plane.coordinator.state() == .draining) {
             self.hintDrainingClients(plane);
         } else self.rehomeDrifted(plane);
@@ -58,9 +56,7 @@ pub const Maintenance = struct {
         }
         if (n == 0) return;
         var clients = plane.conn_manager.clientBatch(&self.drain_cursor, self.scan_budget);
-        while (clients.next()) |ctx| {
-            if (auth.hintDrain(plane, ctx, live[0..n])) self.drain_hints += 1;
-        }
+        while (clients.next()) |ctx| redirect.hintDrain(plane, ctx, live[0..n]);
         self.drain_scanned = self.drain_cursor == 0;
     }
 
@@ -82,30 +78,12 @@ pub const Maintenance = struct {
         var clients = plane.conn_manager.clientBatch(&self.rehome_cursor, rehome_budget);
         var moved: usize = 0;
         while (clients.next()) |ctx| {
-            if (auth.redirectToHome(plane, ctx, ctx.dest_id, null)) moved += 1;
+            if (redirect.toHome(plane, ctx, ctx.dest_id, null)) moved += 1;
         }
 
         if (moved != 0) {
             std.log.info("[PLACE] re-homed {} drifted connection(s)", .{moved});
         }
-    }
-
-    /// 分批吊销已经超过认证 TTL 的连接。QUIC 连接保持打开，客户端可以原地重新认证；
-    /// 但过期以后不再可寻址，也不能继续发送业务流或 datagram。
-    fn expireAdmissions(self: *Maintenance, plane: *DataPlane, now: u64) void {
-        var clients = plane.conn_manager.clientBatch(&self.admission_cursor, self.scan_budget);
-        while (clients.next()) |ctx| {
-            if (!ctx.authenticated or ctx.auth_expires_at == 0) continue;
-            if (now < ctx.auth_expires_at) continue;
-            lifecycle.revokeAdmission(plane, ctx, .admission_expired);
-        }
-    }
-
-    /// 分批刷新连接级在线租约。与 TTL 巡检使用独立游标，避免连接数很大时两类扫描
-    /// 互相改变进度；每 tick 固定预算，刷新成本不会形成事件循环长尾。
-    fn refreshLifecycleLeases(self: *Maintenance, plane: *DataPlane, now: u64) void {
-        var clients = plane.conn_manager.clientBatch(&self.lifecycle_cursor, self.scan_budget);
-        while (clients.next()) |ctx| lifecycle.refreshOnline(plane, ctx, now);
     }
 };
 

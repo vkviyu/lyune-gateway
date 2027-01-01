@@ -53,6 +53,7 @@ Raw-only 抽象完成后必须重新通过现有单元测试、ReleaseSafe 构�
 ```text
 TransportSession
 ├── claimInboundExchange(stream_id) -> bool
+├── inputEnded(stream_id) -> bool
 ├── write(stream_id, bytes, fin)
 ├── open(bytes, fin) -> stream_id
 ├── sendEphemeral(bytes)
@@ -86,7 +87,7 @@ Endpoint/ServerDriver 负责。
 
 - [SessionHandle](../src/session/handle.zig) 以槽位号和 64 位代次定位 Worker 内的会话。回调和在途交换都保留完整代次，槽位复用后旧回程失效。
 - `ConnectionContext.transport` 通过 `TransportSession` 提供客户端 I/O。Raw QUIC 的连接指针留在传输适配层，WSS 使用自己的连接对象。
-- `stream_id` 在一条会话内区分交换。Raw QUIC 使用传输流号，WSS 使用逻辑流号。
+- `stream_id` 在一条会话内区分交换。接收 OPEN 或在 OPEN 前终止输入都占用流号。没有活跃输入或残帧时，Worker 通过 `inputEnded` 判断控制事件是否迟到。Raw QUIC 使用原生流状态，WSS 使用已占用的最大客户端流号。
 - [ConnToken](../src/worker/context.zig) 是后端保存和回传的 16 字节不透明令牌。代次低 16 位单独编码，高位与 Worker 的随机基值异或后写入 `incarnation`。位置字段和控制消息的投递范围见[下行控制契约](protocol_design.md#72-下行)。
 
 重定向时，`RedirectPorts` 按会话的接入类型选择目标节点的监听端口。仅 Raw QUIC 携带 CID 提示。

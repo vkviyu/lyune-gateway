@@ -37,6 +37,13 @@ pub fn encode(node_id: u16, worker_id: u8, entropy: [6]u8) [length]u8 {
     };
 }
 
+/// 生成带随机尾部的完整 CID。Peer 主动拨号与服务端签发使用相同布局。
+pub fn generate(node_id: u16, worker_id: u8) [length]u8 {
+    var entropy: [6]u8 = undefined;
+    std.Io.Threaded.global_single_threaded.io().random(&entropy);
+    return encode(node_id, worker_id, entropy);
+}
+
 /// 生成交给客户端的放置提示：CID 的定位段，**不含熵**。
 ///
 /// 客户端把它原样填进下次连接首个 Initial 包的 DCID 前缀，剩下 6 字节自己随机填，

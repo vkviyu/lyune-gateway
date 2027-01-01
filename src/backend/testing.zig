@@ -48,10 +48,6 @@ pub const StaticResolver = struct {
         _ = handle;
     }
 
-    pub fn deinit(self: *StaticResolver) void {
-        _ = self;
-    }
-
     pub fn asResolver(self: *StaticResolver) Resolver {
         return foundation.resolver.Resolver.init(StaticResolver, self);
     }

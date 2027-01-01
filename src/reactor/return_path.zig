@@ -51,9 +51,11 @@ const PeerTable = struct {
     entries: std.AutoHashMap(AddressKey, Peer),
     capacity: usize,
     timeout_us: u64,
+    removals: usize = 0,
 
     fn init(allocator: std.mem.Allocator, capacity: usize, timeout_us: u64) !PeerTable {
-        if (capacity > std.math.maxInt(u32)) return error.CapacityOverflow;
+        if (capacity == 0) return error.InvalidCapacity;
+        if (capacity > foundation.config.GatewayConfig.Cluster.max_return_path_capacity) return error.CapacityOverflow;
         var result: PeerTable = .{
             .entries = std.AutoHashMap(AddressKey, Peer).init(allocator),
             .capacity = capacity,
@@ -71,15 +73,17 @@ const PeerTable = struct {
     }
 
     /// 记录或刷新一条映射。已存在时原地更新，不占用新容量。
-    fn remember(self: *PeerTable, address: net.Address, node_id: u16, worker_id: u8, now: u64) !void {
+    fn remember(self: *PeerTable, address: net.Address, node_id: u16, worker_id: u8, now: u64) void {
         const key = addressKey(address);
-        if (self.entries.getPtr(key)) |entry| {
-            entry.* = .{ .node_id = node_id, .worker_id = worker_id, .last_seen = now };
-            return;
+        const peer = Peer{ .node_id = node_id, .worker_id = worker_id, .last_seen = now };
+        if (self.entries.count() == self.capacity) {
+            if (self.entries.getPtr(key)) |entry| {
+                entry.* = peer;
+                return;
+            }
+            self.makeRoom(now);
         }
-        self.removeExpired(now);
-        if (self.entries.count() >= self.capacity) self.removeOldest();
-        try self.entries.put(key, .{ .node_id = node_id, .worker_id = worker_id, .last_seen = now });
+        self.entries.putAssumeCapacity(key, peer);
     }
 
     /// 查询映射；命中但已超时的条目会被顺手删除并返回 null。
@@ -87,44 +91,44 @@ const PeerTable = struct {
         const key = addressKey(address);
         const entry = self.entries.getPtr(key) orelse return null;
         if (isExpired(entry.last_seen, now, self.timeout_us)) {
-            _ = self.entries.remove(key);
+            self.remove(key);
             return null;
         }
         return entry.*;
     }
 
-    fn remove(self: *PeerTable, address: net.Address) void {
-        _ = self.entries.remove(addressKey(address));
-    }
-
-    /// 批量回收超时条目。分批收集键再删除，避免在迭代中修改哈希表。
-    fn removeExpired(self: *PeerTable, now: u64) void {
-        var keys: [purge_batch]AddressKey = undefined;
-        while (true) {
-            var count: usize = 0;
-            var iterator = self.entries.iterator();
-            while (iterator.next()) |item| {
-                if (!isExpired(item.value_ptr.last_seen, now, self.timeout_us)) continue;
-                keys[count] = item.key_ptr.*;
-                count += 1;
-                if (count == keys.len) break;
-            }
-            for (keys[0..count]) |key| _ = self.entries.remove(key);
-            if (count < keys.len) break;
+    /// 反复迁移会耗尽从未使用过的槽位，未命中的查询可能探测整张表。
+    /// 每累计删除一表容量的条目就原地整理，调用者不跨删除持有指针或迭代器。
+    fn remove(self: *PeerTable, key: AddressKey) void {
+        if (!self.entries.remove(key)) return;
+        self.removals += 1;
+        if (self.removals == self.capacity) {
+            self.entries.rehash();
+            self.removals = 0;
         }
     }
 
-    /// 容量满时淘汰最久未活跃的条目。
-    fn removeOldest(self: *PeerTable) void {
-        var oldest_key: ?AddressKey = null;
+    /// 新地址遇到满表时最多扫一遍，只在迭代结束后修改表。
+    /// 批量回收部分过期项，查询同样会检查期限。没有过期项才淘汰最旧项。
+    fn makeRoom(self: *PeerTable, now: u64) void {
+        var expired: [purge_batch]AddressKey = undefined;
+        var count: usize = 0;
+        var oldest: ?AddressKey = null;
         var oldest_seen: u64 = std.math.maxInt(u64);
-        var iterator = self.entries.iterator();
-        while (iterator.next()) |item| {
-            if (item.value_ptr.last_seen >= oldest_seen) continue;
-            oldest_seen = item.value_ptr.last_seen;
-            oldest_key = item.key_ptr.*;
+        var it = self.entries.iterator();
+        while (it.next()) |item| {
+            const seen = item.value_ptr.last_seen;
+            if (isExpired(seen, now, self.timeout_us)) {
+                expired[count] = item.key_ptr.*;
+                count += 1;
+                if (count == expired.len) break;
+            } else if (oldest == null or seen < oldest_seen) {
+                oldest = item.key_ptr.*;
+                oldest_seen = seen;
+            }
         }
-        if (oldest_key) |key| _ = self.entries.remove(key);
+        if (count == 0) return self.remove(oldest.?);
+        for (expired[0..count]) |key| self.remove(key);
     }
 };
 
@@ -171,7 +175,7 @@ pub const Tracker = struct {
     /// ingress 侧：客户端地址 -> 被允许为其回包的 owner 节点/Worker。
     grants: PeerTable,
 
-    pub const Error = error{CapacityOverflow} || std.mem.Allocator.Error;
+    pub const Error = error{ InvalidCapacity, CapacityOverflow } || std.mem.Allocator.Error;
 
     /// capacity 为单侧表的条目上限，timeout_us 为条目空闲超时。
     pub fn init(allocator: std.mem.Allocator, capacity: usize, timeout_us: u64) Error!Tracker {
@@ -189,8 +193,8 @@ pub const Tracker = struct {
 
     /// 【owner 侧】记录该客户端的响应应经由哪个入口节点/Worker 回去。
     /// 在收到经隧道转来的 request 时调用。
-    pub fn rememberRoute(self: *Tracker, client: net.Address, node_id: u16, worker_id: u8, now: u64) !void {
-        try self.routes.remember(client, node_id, worker_id, now);
+    pub fn rememberRoute(self: *Tracker, client: net.Address, node_id: u16, worker_id: u8, now: u64) void {
+        self.routes.remember(client, node_id, worker_id, now);
     }
 
     /// 【owner 侧】查询回程入口；无记录或已超时返回 null（此时直接回客户端）。
@@ -203,13 +207,13 @@ pub const Tracker = struct {
     /// 客户端报文直达本节点说明它已能直连，此前经隧道建立的回程路径失效；
     /// 继续沿用会把响应绕回一个不再需要的入口节点。
     pub fn forgetRoute(self: *Tracker, client: net.Address) void {
-        self.routes.remove(client);
+        self.routes.remove(addressKey(client));
     }
 
     /// 【ingress 侧】授权某 owner 为该客户端回包。
     /// 在把误投递报文转给 owner 之前调用，必须先授权再转发。
-    pub fn grantResponse(self: *Tracker, client: net.Address, node_id: u16, worker_id: u8, now: u64) !void {
-        try self.grants.remember(client, node_id, worker_id, now);
+    pub fn grantResponse(self: *Tracker, client: net.Address, node_id: u16, worker_id: u8, now: u64) void {
+        self.grants.remember(client, node_id, worker_id, now);
     }
 
     /// 【ingress 侧】校验一条回程响应是否来自已授权的 owner。
@@ -228,11 +232,11 @@ test "peer table is bounded refreshes entries and expires idle peers" {
     const second = net.initIp4(.{ 192, 0, 2, 2 }, 1002);
     const third = net.initIp4(.{ 192, 0, 2, 3 }, 1003);
 
-    try table.remember(first, 1, 2, 1);
-    try table.remember(second, 2, 3, 2);
+    table.remember(first, 1, 2, 1);
+    table.remember(second, 2, 3, 2);
     // 刷新 first 使 second 成为最久未活跃者，插入 third 时应淘汰 second。
-    try table.remember(first, 1, 2, 3);
-    try table.remember(third, 3, 4, 4);
+    table.remember(first, 1, 2, 3);
+    table.remember(third, 3, 4, 4);
     try std.testing.expect(table.lookup(second, 4) == null);
     try std.testing.expectEqual(@as(u16, 1), table.lookup(first, 4).?.node_id);
     // 超过 timeout 后两者都不再命中。
@@ -244,8 +248,8 @@ test "peer table updates the peer for a migrated address" {
     var table = try PeerTable.init(std.testing.allocator, 1, 100);
     defer table.deinit();
     const client = net.initIp4(.{ 198, 51, 100, 1 }, 44321);
-    try table.remember(client, 1, 2, 1);
-    try table.remember(client, 3, 4, 2);
+    table.remember(client, 1, 2, 1);
+    table.remember(client, 3, 4, 2);
     const current = table.lookup(client, 2).?;
     try std.testing.expectEqual(@as(u16, 3), current.node_id);
     try std.testing.expectEqual(@as(u8, 4), current.worker_id);
@@ -270,12 +274,12 @@ test "tracker keeps owner routes and ingress grants separate" {
     const client = net.initIp4(.{ 203, 0, 113, 9 }, 55000);
 
     // owner 侧记录回程入口，不应让 ingress 侧误认为已授权。
-    try tracker.rememberRoute(client, 5, 1, 1);
+    tracker.rememberRoute(client, 5, 1, 1);
     try std.testing.expectEqual(@as(u16, 5), tracker.lookupRoute(client, 2).?.node_id);
     try std.testing.expect(!tracker.isGranted(client, .{ .kind = .response, .source_node_id = 5, .source_worker_id = 1 }, 2));
 
     // ingress 侧授权后才放行，且必须 node 与 worker 同时匹配。
-    try tracker.grantResponse(client, 9, 2, 3);
+    tracker.grantResponse(client, 9, 2, 3);
     try std.testing.expect(tracker.isGranted(client, .{ .kind = .response, .source_node_id = 9, .source_worker_id = 2 }, 4));
     try std.testing.expect(!tracker.isGranted(client, .{ .kind = .response, .source_node_id = 9, .source_worker_id = 3 }, 4));
 
@@ -283,4 +287,69 @@ test "tracker keeps owner routes and ingress grants separate" {
     tracker.forgetRoute(client);
     try std.testing.expect(tracker.lookupRoute(client, 5) == null);
     try std.testing.expect(tracker.isGranted(client, .{ .kind = .response, .source_node_id = 9, .source_worker_id = 2 }, 5));
+}
+
+test "a full return table reclaims a bounded batch without evicting live peers" {
+    const t = std.testing;
+    try t.expectError(error.InvalidCapacity, Tracker.init(t.allocator, 0, 10));
+    try t.expectError(error.CapacityOverflow, Tracker.init(t.allocator, std.math.maxInt(u32), 10));
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var table = try PeerTable.init(failing.allocator(), 150, 10);
+    defer table.deinit();
+    failing.fail_index = failing.alloc_index;
+    for (0..150) |i| {
+        const addr = net.initIp4(.{ 192, 0, 2, 1 }, @intCast(i));
+        table.remember(addr, 1, 2, if (i % 10 == 0) 10 else 1);
+    }
+    const extra = net.initIp4(.{ 192, 0, 2, 1 }, 150);
+    table.remember(extra, 2, 1, 20);
+    try t.expectEqual(150 - purge_batch + 1, table.entries.count());
+    for (0..150) |i| {
+        const addr = net.initIp4(.{ 192, 0, 2, 1 }, @intCast(i));
+        try t.expectEqual(i % 10 == 0, table.lookup(addr, 20) != null);
+    }
+    try t.expectEqual(16, table.entries.count());
+    try t.expectEqual(2, table.lookup(extra, 20).?.node_id);
+    try t.expect(!failing.has_induced_failure);
+}
+
+test "return table respects idle boundary, clock rollback and maximum timestamps" {
+    const t = std.testing;
+    var table = try PeerTable.init(t.allocator, 2, 10);
+    defer table.deinit();
+    const a = net.initIp4(.{ 192, 0, 2, 1 }, 1);
+    const b = net.initIp4(.{ 192, 0, 2, 1 }, 2);
+    const c = net.initIp4(.{ 192, 0, 2, 1 }, 3);
+    table.remember(a, 1, 1, 20);
+    table.remember(b, 2, 2, 31);
+    try t.expectEqual(2, table.entries.count());
+    try t.expect(table.lookup(a, 19) != null);
+    try t.expect(table.lookup(a, 30) != null);
+    try t.expect(table.lookup(a, 31) == null);
+    const max = std.math.maxInt(u64);
+    table.remember(a, 1, 1, max);
+    table.remember(b, 2, 2, max);
+    table.remember(c, 3, 3, max);
+    try t.expectEqual(2, table.entries.count());
+    try t.expectEqual(3, table.lookup(c, max).?.node_id);
+}
+
+test "return table compacts in place and preserves live grants during churn" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var table = try PeerTable.init(failing.allocator(), 8, 100);
+    defer table.deinit();
+    failing.fail_index = failing.alloc_index;
+    const persistent = net.initIp4(.{ 192, 0, 2, 1 }, 1);
+    table.remember(persistent, 7, 2, 0);
+    for (0..128) |i| {
+        const addr = net.initIp4(.{ 192, 0, 2, 1 }, @intCast(i + 2));
+        table.remember(addr, 5, 1, 0);
+        table.remove(addressKey(addr));
+        try t.expect(table.lookup(addr, 1) == null);
+        try t.expectEqual(7, table.lookup(persistent, 1).?.node_id);
+    }
+    try t.expectEqual(0, table.removals);
+    try t.expectEqual(1, table.entries.count());
+    try t.expect(!failing.has_induced_failure);
 }

@@ -5,7 +5,8 @@
 // 必须只关闭它，健康会话仍能请求、持久化和接收 push。
 
 import crypto from 'node:crypto'
-import { WssValidationClient } from './wss-smoke.mjs'
+import { WssValidationClient } from './support/wss-client.mjs'
+import { authenticate, sendAndExpectPush } from './support/im-fixture.mjs'
 
 const password = 'Wss-slow-valid-password-2026'
 const suffix = crypto.randomBytes(5).toString('hex')
@@ -20,16 +21,11 @@ const slow = new WssValidationClient()
 try {
   await Promise.all([sender.connect(), slow.connect()])
   const [senderSession, slowSession] = await Promise.all([
-    sender.authenticate(senderUsername, password, 'register'),
-    slow.authenticate(slowUsername, password, 'register'),
+    authenticate(sender, senderUsername, password, 'register'),
+    authenticate(slow, slowUsername, password, 'register'),
   ])
-  const created = await sender.command(senderSession.token, {
-    type: 'create_group',
-    name: `WSS slow ${suffix}`,
-  })
-  const group = created.group
-  if (!group?.id || !group.invite_code) throw new Error('create_group returned no group')
-  await slow.command(slowSession.token, { type: 'join_group', invite_code: group.invite_code })
+  const group = await senderSession.createGroup(`WSS slow ${suffix}`)
+  await slowSession.joinGroup(group)
 
   // 停止 Node 从 TLS socket 取数据，但不主动关闭连接；这是一个真实 TCP 慢接收端。
   slow.socket.pause()
@@ -40,7 +36,7 @@ try {
       const index = start + offset
       const prefix = `slow-${suffix}-${index}-`
       const text = prefix + 'x'.repeat(1900 - prefix.length)
-      batch.push(sender.command(senderSession.token, {
+      batch.push(senderSession.command({
         type: 'send_message',
         group_id: group.id,
         text,
@@ -57,24 +53,13 @@ try {
   slow.socket.resume()
   const closeCode = await slowClosed
 
-  const health = await sender.command(senderSession.token, { type: 'list_groups' })
+  const health = await senderSession.command({ type: 'list_groups' })
   if (!(health.groups ?? []).some((candidate) => candidate.id === group.id)) {
     throw new Error('healthy WSS session failed after slow-consumer isolation')
   }
 
   const finalText = `healthy-after-slow-close-${suffix}`
-  const finalPushPromise = sender.waitForPush(
-    (event) => event.payload?.type === 'message' && event.payload.message?.text === finalText,
-  )
-  const finalMessage = await sender.command(senderSession.token, {
-    type: 'send_message',
-    group_id: group.id,
-    text: finalText,
-  })
-  const finalPush = await finalPushPromise
-  if (!finalMessage.message?.id || finalPush.payload.message?.id !== finalMessage.message.id) {
-    throw new Error('healthy WSS live push failed after slow-consumer isolation')
-  }
+  const finalID = await sendAndExpectPush(senderSession, group.id, finalText, sender)
 
   console.log(JSON.stringify({
     ok: true,
@@ -84,7 +69,7 @@ try {
     persisted,
     slow_close_code: closeCode,
     healthy_request: 'passed',
-    healthy_push: finalMessage.message.id,
+    healthy_push: finalID,
   }))
 } finally {
   sender.close()

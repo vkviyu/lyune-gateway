@@ -125,8 +125,65 @@ func isInvalidResponse(err error) bool {
 		errors.Is(err, sequence.ErrExpectedOpen) || errors.Is(err, sequence.ErrExpectedData) ||
 		errors.Is(err, protocol.ErrUnknownFrameType) || errors.Is(err, protocol.ErrUnknownDestKind) ||
 		errors.Is(err, protocol.ErrUnknownResponse) || errors.Is(err, protocol.ErrReservedBits) ||
+		errors.Is(err, protocol.ErrMessageTooLarge) ||
 		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sequence.ErrTrailingBytes) ||
 		errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// responseState is owned by the reader. The send direction may still be
+// active after the final frame or a rejection has consumed the transport FIN.
+type responseState uint8
+
+const (
+	expectOpen responseState = iota
+	expectEmpty
+	expectData
+	responseDone
+)
+
+func gatewayRejection(f *protocol.Frame) bool {
+	return f.Header.DestKind == protocol.DestGateway && f.Header.RouteKey == protocol.ControlGatewayError
+}
+
+// next checks the wire contract and preserves the original header. Higher
+// level service calls translate a complete gateway rejection to GatewayError.
+func (state *responseState) next(r io.Reader) (*protocol.Frame, error) {
+	var f *protocol.Frame
+	var err error
+	switch *state {
+	case responseDone:
+		return nil, io.EOF
+	case expectData:
+		f, err = sequence.ReadData(r)
+	default:
+		f, err = sequence.ReadOpen(r)
+		if err == io.EOF {
+			if *state != expectEmpty {
+				return nil, io.ErrUnexpectedEOF
+			}
+			*state = responseDone
+			return nil, io.EOF
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if gatewayRejection(f) {
+		if !f.Header.Flags.IsEOF() {
+			return nil, errMissingEOF
+		}
+	} else if *state == expectEmpty {
+		return nil, errUnexpectedResponse
+	}
+	if f.Header.Flags.IsEOF() {
+		if err := sequence.Finish(r); err != nil {
+			return nil, err
+		}
+		*state = responseDone
+	} else {
+		*state = expectData
+	}
+	return f, nil
 }
 
 // ExchangeOnStream sends one request frame and reads one frame through FIN. It applies the
@@ -135,7 +192,8 @@ func isInvalidResponse(err error) bool {
 func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) (*protocol.Frame, error) {
 	var response *protocol.Frame
 	err := runExchange(ctx, stream, request, func() error {
-		first, err := sequence.ReadOpen(stream)
+		state := expectOpen
+		first, err := state.next(stream)
 		if err != nil {
 			return fmt.Errorf("read response: %w", err)
 		}
@@ -143,7 +201,7 @@ func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protoc
 			return errMissingEOF
 		}
 		response = first
-		return sequence.Finish(stream)
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -154,25 +212,25 @@ func ExchangeOnStream(ctx context.Context, stream RequestStream, request *protoc
 // ExchangeStreamBody writes the request frame, closes the send side, and reads the
 // response OPEN and any subsequent DATA frames through FlagEOF.
 //
-// It returns the OPEN header and the concatenated body. A remote STOP_SENDING during
-// the write or half-close still allows the response to be read.
+// It returns the OPEN header and up to DefaultMessageLimit bytes. For larger
+// responses use RequestStream or RequestTo. Remote STOP only ends the upload.
 func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *protocol.Frame) (protocol.Header, []byte, error) {
 	var header protocol.Header
 	var body []byte
 	err := runExchange(ctx, stream, request, func() error {
-		first, err := sequence.ReadOpen(stream)
-		if err != nil {
-			return fmt.Errorf("read response: %w", err)
-		}
-		header, body = first.Header, first.Body
-		for chunk := first; !chunk.Header.Flags.IsEOF(); {
-			chunk, err = sequence.ReadData(stream)
+		state := expectOpen
+		var err error
+		body, err = sequence.Collect(func() ([]byte, error) {
+			f, err := state.next(stream)
 			if err != nil {
-				return fmt.Errorf("read response continuation: %w", err)
+				return nil, err
 			}
-			body = append(body, chunk.Body...)
-		}
-		return sequence.Finish(stream)
+			if f.Header.Type == protocol.FrameOpen {
+				header = f.Header
+			}
+			return f.Body, nil
+		}, DefaultMessageLimit)
+		return err
 	})
 	if err != nil {
 		return protocol.Header{}, nil, err
@@ -185,22 +243,14 @@ func ExchangeStreamBody(ctx context.Context, stream RequestStream, request *prot
 // rejection, or an error for an unexpected application response.
 func SendNoResponseOnStream(ctx context.Context, stream RequestStream, request *protocol.Frame) error {
 	return runExchange(ctx, stream, request, func() error {
-		response, err := sequence.ReadOpen(stream)
-		if errors.Is(err, io.EOF) {
+		state := expectEmpty
+		response, err := state.next(stream)
+		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("finish no-response exchange: %w", err)
 		}
-		if response.Header.DestKind == protocol.DestGateway && response.Header.RouteKey == protocol.ControlGatewayError {
-			if !response.Header.Flags.IsEOF() {
-				return errMissingEOF
-			}
-			if err := sequence.Finish(stream); err != nil {
-				return err
-			}
-			return &GatewayError{Reason: string(response.Body)}
-		}
-		return errUnexpectedResponse
+		return &GatewayError{Reason: string(response.Body)}
 	})
 }

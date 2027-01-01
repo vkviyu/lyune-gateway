@@ -17,7 +17,6 @@ pub const runner = @import("runner.zig");
 pub const sim = @import("sim.zig");
 
 pub const Swim = swim.Swim;
-pub const Transport = transport.Transport;
 
 test {
     _ = @import("swim_test.zig");

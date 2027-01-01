@@ -2,11 +2,11 @@
 
 Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负责 Raw QUIC/WSS 连接接入、流分发、在线推送和后端转发，只解析网关帧协议，不解析业务 Body。
 
-项目处于源码审计和 Mac 单机验证阶段，尚未发布版本。Raw QUIC 和 WSS 共用一套认证、路由和推送逻辑。后端路由可以在同一网关上混用直连 QUIC 和 [Core NATS](docs/nats_transport.md)。仓库内提供 Go 客户端与后端 SDK、可嵌入 Reactor、Zig 原生客户端和 Node/Electron 绑定。用两个浏览器窗口即可体验基于 SQLite 的真实群聊。
+项目正在进行源码审计和 macOS、Linux 实机验证，尚未发布版本。Raw QUIC 和 WSS 共用一套认证、路由和推送逻辑。后端路由可以在同一网关上混用直连 QUIC 和 [Core NATS](docs/nats_transport.md)。仓库内提供 Go 客户端与后端 SDK、可嵌入 Reactor、Zig 原生客户端和 Node/Electron 绑定。用两个浏览器窗口即可体验基于 SQLite 的真实群聊。
 
 - 想跑通 IM，先看 [本机运行](#配置与运行)。
 - 想逐行读代码，从 [目录与所有权](docs/directory_design.md) 和 [运行时执行流](docs/execution_flow.md) 开始。
-- 想复核行为，查看 [源码审计](docs/code_audit.md) 和 [验证记录](docs/validation.md)。远程 Linux 与生产环境尚未验收。
+- 想复核行为，查看 [源码审计](docs/code_audit.md)、[验证记录](docs/validation.md)、[生产故障模拟](docs/validation.md#生产故障模拟) 和 [Linux 实机验证](docs/validation.md#linux-实机验证)。
 
 ## 当前基线
 
@@ -27,9 +27,9 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 节点间 QUIC+mTLS peer link、HRW affinity/broadcast、双查与 rehome；
 - SIGHUP 增量热加载（允许新增后端、realm、SNI 别名及路由）和 drain 生命周期。
 
-SIGHUP 一次发布路由和 SNI，Worker 分批预装新增路由。可用 [`SIGUSR1` 与本地诊断脚本](docs/operations.md)查看各 Worker 的路由就绪、流控和队列状态。多域部署需要为所有引用的后端提供 CA、客户端证书和私钥，迁移步骤见[双域部署模板](docs/configuration.md#两个-realm-的例子)。
+SIGHUP 对照上次成功的配置收集新增项，一次发布路由和 SNI。Worker 分批预装新增路由，已有流继续使用原后端实例。详见[配置与热加载](docs/configuration.md#sighup)。可用 [`SIGUSR1` 与本地诊断脚本](docs/operations.md)查看各 Worker 的路由就绪、流控和队列状态。多域部署需要为所有引用的后端提供 CA、客户端证书和私钥，迁移步骤见[双域部署模板](docs/configuration.md#两个-realm-的例子)。
 
-[资源验证](docs/resource_validation.md)覆盖最大帧内存、Raw QUIC 与 Direct 双向慢读、成员表争用和五节点回环收敛。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
+最近的验证覆盖[在途请求与 L4 回程表](docs/validation.md#表操作与回归)、[推送与交换收尾](docs/validation.md#推送与交换收尾复验)和[路由查找](docs/validation.md#模块职责与执行流回归)。[资源验证](docs/resource_validation.md)覆盖最大帧内存、Raw QUIC 与 Direct 双向慢读、成员表争用和五节点回环收敛。详见 [当前状态](docs/status.md) 与 [Roadmap](docs/roadmap.md)。
 
 ## 架构边界
 
@@ -90,7 +90,14 @@ node validation/check-architecture.mjs
 ./validation/run-game-regression.sh
 ```
 
-两套完整 IM 回归复用演示端口，须依次执行。脚本使用独立 SQLite 文件。设置 `ELECTRON_BIN` 可加入两个 Chromium 窗口的页面验收。运行 `zig run src/bench_inflight.zig -OReleaseSafe` 可单独测量在途表的登记、查找与回收。范围和结果见[交换与推送回归](docs/validation.md#交换与推送回归)。
+两套完整 IM 回归复用演示端口，须依次执行。脚本使用独立 SQLite 文件。设置 `ELECTRON_BIN` 可加入两个 Chromium 窗口的页面验收。
+
+单独复测在途请求和 L4 回程表时，在仓库根目录依次执行以下命令。两者都在内存中运行，测量范围与对照结果见[表操作与回归](docs/validation.md#表操作与回归)。
+
+```bash
+zig run src/bench_inflight.zig -OReleaseSafe
+zig run src/bench_return_path.zig -OReleaseSafe
+```
 
 [游戏回归](docs/game_regression.md) 在回环地址启动独立网关和 Go 后端。默认 20 人、60 Hz、128 字节，同帧广播和错开发送各测 600 帧。另有单 Worker 和四 Worker 并发认证、离线事件及后端响应延迟检查。请单独运行，避免与编译和其他压测争用 CPU。加 `-observe-clock` 可关联独立进程采样间隔与超期分布。核心和游戏回归需要 `openssl` 命令生成临时测试证书。
 
@@ -100,7 +107,7 @@ node validation/check-architecture.mjs
 zig build install client-sdk -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix zig-out/linux-musl
 ```
 
-`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[本机回归结果](docs/validation.md#本机回归结果)包含 ARM64、x86_64 的交叉构建及客户端库导出检查。远程 Linux 实机运行仍待验证。
+`zig-out/linux-musl/` 下的 `bin/lyune_gateway` 是静态链接的网关，`lib/liblyune_client.so` 和 `include/lyune_client.h` 供原生客户端宿主使用。[本机回归结果](docs/validation.md#本机回归结果)包含 ARM64、x86_64 的交叉构建及客户端库导出检查。x86_64 的实际运行范围见 [Linux 实机验证](docs/validation.md#linux-实机验证)。
 
 ## 配置与运行
 
@@ -180,7 +187,7 @@ Go 客户端支持 Raw QUIC、WSS 和建连时的自动回退。在 `client.Dial
 
 `.peer`/`.multicast` 的跨节点应用投递不走 forward tunnel，而是走独立集群端口上的 QUIC+mTLS peer link。原始包纠偏和应用消息转发具有不同的安全边界与流控语义，不能合并。
 
-后端应通过目标连接所属节点的回程下发 `kick_off`、`join_group` 和 `leave_group`。网关按令牌在同一节点内交接，不经 Peer 链路转发控制帧。跨节点的用户与群组推送仍走独立的 Peer 链路。详见[后端控制契约](docs/protocol_design.md#72-下行)。
+后端应通过目标连接所属节点的回程下发 `kick_off`、`join_group` 和 `leave_group`。这三种控制均使用 `group=0`、`response_mode=none` 的单帧 OPEN，只有 `kick_off` 可请求回报。网关按令牌在同一节点内交接，不经 Peer 链路转发控制帧。跨节点的用户与群组推送仍走独立的 Peer 链路。详见[后端控制契约](docs/protocol_design.md#72-下行)。
 
 ## 项目结构
 

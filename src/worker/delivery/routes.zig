@@ -29,7 +29,8 @@ pub const RouteSet = struct {
     }
 
     /// 对等节点发来的消息只允许在本机交接。空节点集合不能选中任何远端。
-    pub fn localWorkers(view: placement.View) RouteSet {
+    pub fn fromPeer(view: placement.View, list: protocol.body.TargetList) RouteSet {
+        if (list.count == 0) return .{};
         return .{ .workers = otherWorkers(view) };
     }
 
@@ -44,8 +45,8 @@ pub const RouteSet = struct {
 
     /// 组成员可以分布在所有节点。亲和投递同时覆盖成员变更期间的新旧 home。
     pub fn targets(view: placement.View, storage: *NodeSet, realm: RealmId, kind: protocol.frame.DestKind, list: protocol.body.TargetList) RouteSet {
-        if (kind == .multicast or view.strategy == .broadcast) return all(view, storage);
         if (list.count == 0) return .{};
+        if (kind == .multicast or view.strategy == .broadcast) return all(view, storage);
         var result = init(storage);
         result.workers = otherWorkers(view);
         for (0..list.count) |i| {
@@ -77,21 +78,23 @@ pub const RouteSet = struct {
         }
         if (session) |s| s.workers = sent.workers;
 
+        if (self.nodes.findFirstSet() == null) return sent;
+        const links = worker.peer_links orelse {
+            std.log.warn("[ROUTE] peer links unavailable, {} nodes unreachable", .{self.nodes.count()});
+            return sent;
+        };
+        var batch = links.prepare(realm, bytes, session == null) orelse return sent;
         var nodes = self.nodes.iterator(.{});
         while (nodes.next()) |id| {
-            const links = worker.peer_links orelse {
-                std.log.warn("[ROUTE] peer links unavailable, node {} unreachable", .{id});
-                continue;
-            };
+            // Reserve a place in the frozen set before opening a remote stream.
             if (session) |s| {
-                // 先检查容量，避免已打开的远端流没有位置保存句柄。
-                if (s.node_len == push_session.max_remote_nodes) {
+                if (!s.hasNodeCapacity()) {
                     std.log.warn("[PUSH] session {} reached its {}-node limit", .{ s.id, push_session.max_remote_nodes });
                     break;
                 }
-                const stream = links.beginSession(@intCast(id), realm, bytes) orelse continue;
-                if (!s.addNode(stream)) unreachable;
-            } else if (!links.send(@intCast(id), realm, bytes)) continue;
+            }
+            const stream = batch.send(@intCast(id)) orelse continue;
+            if (session) |s| s.addNodeAssumeCapacity(stream);
             sent.nodes.set(id);
         }
         return sent;
@@ -107,7 +110,13 @@ pub const RouteSet = struct {
     }
 
     /// 下游接收表示交接成功，终端已读或落库由业务层确认。
-    pub fn acceptedPeer(self: *const RouteSet, view: placement.View, realm: RealmId, dest_id: u64) bool {
+    pub fn reached(self: *const RouteSet, view: placement.View, realm: RealmId, kind: protocol.frame.DestKind, id: u64, local: bool) bool {
+        // Multicast reports only actual local delivery. Peer delivery also
+        // accepts a successful handoff to a candidate location.
+        return local or (kind == .peer and self.acceptedPeer(view, realm, id));
+    }
+
+    fn acceptedPeer(self: *const RouteSet, view: placement.View, realm: RealmId, dest_id: u64) bool {
         if (self.workers.findFirstSet() != null) return true;
         for (view.candidates(realm, dest_id).slice()) |home| {
             if (self.contains(view, home)) return true;
@@ -123,7 +132,9 @@ test "local fanout selects each other worker once and never forwards to a peer" 
         .worker_count = 256,
         .nodes = &.{ 0, 1, 2, 2, 1023, 1024, 1500, 2047, 2048 },
     };
-    const local = RouteSet.localWorkers(view);
+    var body: [16]u8 = undefined;
+    const size = try protocol.body.TargetList.encode(&body, &.{42});
+    const local = RouteSet.fromPeer(view, try protocol.body.TargetList.decode(body[0..size]));
     try std.testing.expectEqual(@as(usize, 255), local.count());
     try std.testing.expect(!local.contains(view, view.self));
     try std.testing.expect(local.workers.isSet(0));
@@ -143,6 +154,23 @@ test "local fanout selects each other worker once and never forwards to a peer" 
     for ([_]u16{ 0, 1500, 1500, 2048, 65535 }) |id| next.markNode(id);
     try std.testing.expectEqual(1, next.count());
     try std.testing.expect(next.nodes.isSet(1500));
+}
+
+test "an empty target list selects no workers or nodes even in broadcast mode" {
+    const view = placement.View{
+        .strategy = .broadcast,
+        .self = .{ .node_id = 1, .worker_id = 0 },
+        .worker_count = 2,
+        .nodes = &.{ 1, 2 },
+    };
+    var storage = try NodeSet.initEmpty(std.testing.allocator, 3);
+    defer storage.deinit(std.testing.allocator);
+    var body: [16]u8 = undefined;
+    const size = try protocol.body.TargetList.encode(&body, &.{});
+    const empty = try protocol.body.TargetList.decode(body[0..size]);
+    try std.testing.expectEqual(0, RouteSet.fromPeer(view, empty).count());
+    try std.testing.expectEqual(0, RouteSet.targets(view, &storage, 7, .peer, empty).count());
+    try std.testing.expectEqual(0, RouteSet.targets(view, &storage, 7, .multicast, empty).count());
 }
 
 test "peer reports accept a local handoff or either home, never an unrelated node" {

@@ -16,7 +16,8 @@ pub const Endpoint = struct {
 /// 地址按路由持有。Worker 只按端点配置复用出站 QUIC 客户端，
 /// 每个副本仍然保有自己的连接、代次和回程队列。
 pub const DirectConfig = struct {
-    endpoints: []const Endpoint,
+    /// 配置编译时已按 host 和 port 去重，保留首次出现的轮询顺序。
+    unique_endpoints: []const Endpoint,
     client: quic.Config = .{},
 };
 

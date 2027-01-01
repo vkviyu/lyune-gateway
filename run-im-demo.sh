@@ -197,52 +197,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-wait_for_log() {
-    local name="$1"
-    local pid="$2"
-    local log_file="$3"
-    local marker="$4"
-    local max_wait_steps="${5:-150}"
-
-    for ((step = 0; step < max_wait_steps; step++)); do
-        if grep -Fq "${marker}" "${log_file}"; then
-            return 0
-        fi
-        if ! kill -0 "${pid}" 2>/dev/null; then
-            printf '\n---- %s ----\n' "${log_file}" >&2
-            tail -n 60 "${log_file}" >&2 || true
-            fail "${name} 在就绪前退出"
-        fi
-        sleep 0.2
-    done
-
-    printf '\n---- %s ----\n' "${log_file}" >&2
-    tail -n 60 "${log_file}" >&2 || true
-    fail "等待 ${name} 就绪超时"
-}
-
-wait_for_http() {
-    local name="$1"
-    local pid="$2"
-    local url="$3"
-    local log_file="$4"
-
-    for ((step = 0; step < 150; step++)); do
-        if curl --fail --silent --show-error --max-time 1 "${url}" >/dev/null 2>&1; then
-            return 0
-        fi
-        if ! kill -0 "${pid}" 2>/dev/null; then
-            printf '\n---- %s ----\n' "${log_file}" >&2
-            tail -n 60 "${log_file}" >&2 || true
-            fail "${name} 在就绪前退出"
-        fi
-        sleep 0.2
-    done
-
-    printf '\n---- %s ----\n' "${log_file}" >&2
-    tail -n 60 "${log_file}" >&2 || true
-    fail "等待 ${name} HTTP 就绪超时"
-}
+source "$SCRIPT_DIR/validation/support/readiness.sh"
 
 log "构建 Gateway（ReleaseSafe）"
 (cd "${SCRIPT_DIR}" && zig build -Doptimize=ReleaseSafe)
@@ -263,7 +218,7 @@ if [[ "$USE_NATS" == true ]]; then
     log "启动本地 Core NATS :4222"
     "$NATS_BIN" -a 127.0.0.1 -p 4222 > "$RUN_DIR/nats.log" 2>&1 &
     NATS_PID=$!
-    wait_for_log "NATS" "$NATS_PID" "$RUN_DIR/nats.log" "Server is ready"
+    wait_for_service "NATS" "$NATS_PID" "$RUN_DIR/nats.log" log "Server is ready"
     log "启动 Reactor NATS 订阅"
     REACTOR_MARKER="NATS subscriptions ready"
 else
@@ -275,7 +230,7 @@ fi
     exec "${RUN_DIR}/lyune-reactor" --config "${RUN_DIR}/reactor.json"
 ) >"${RUN_DIR}/reactor.log" 2>&1 &
 REACTOR_PID=$!
-wait_for_log "Reactor" "${REACTOR_PID}" "${RUN_DIR}/reactor.log" "$REACTOR_MARKER"
+wait_for_service "Reactor" "${REACTOR_PID}" "${RUN_DIR}/reactor.log" log "$REACTOR_MARKER"
 
 log "启动 Gateway Raw QUIC :8443 + WSS :8444（${WORKER_COUNT} Worker）"
 (
@@ -284,8 +239,8 @@ log "启动 Gateway Raw QUIC :8443 + WSS :8444（${WORKER_COUNT} Worker）"
         --config "${GENERATED_GATEWAY_CONFIG}"
 ) >"${RUN_DIR}/gateway.log" 2>&1 &
 GATEWAY_PID=$!
-wait_for_log "Gateway" "${GATEWAY_PID}" "${RUN_DIR}/gateway.log" "[BACKEND] transport ready"
-wait_for_log "Gateway WSS" "${GATEWAY_PID}" "${RUN_DIR}/gateway.log" "[WSS] listener started"
+wait_for_service "Gateway" "${GATEWAY_PID}" "${RUN_DIR}/gateway.log" log "[BACKEND] transport ready"
+wait_for_service "Gateway WSS" "${GATEWAY_PID}" "${RUN_DIR}/gateway.log" log "[WSS] listener started"
 
 log "启动 client-agent :8787"
 (
@@ -293,7 +248,7 @@ log "启动 client-agent :8787"
     exec "${RUN_DIR}/lyune-client-agent" --config "${AGENT_APP}/config/client-agent.json"
 ) >"${RUN_DIR}/agent.log" 2>&1 &
 AGENT_PID=$!
-wait_for_http "client-agent" "${AGENT_PID}" "http://127.0.0.1:8787/api/health" "${RUN_DIR}/agent.log"
+wait_for_service "client-agent" "${AGENT_PID}" "${RUN_DIR}/agent.log" http "http://127.0.0.1:8787/api/health"
 
 log "启动 React Web :5173"
 (
@@ -301,7 +256,7 @@ log "启动 React Web :5173"
     exec "${WEB_APP}/node_modules/.bin/vite" --host 127.0.0.1
 ) >"${RUN_DIR}/web.log" 2>&1 &
 WEB_PID=$!
-wait_for_http "React Web" "${WEB_PID}" "${WEB_URL}" "${RUN_DIR}/web.log"
+wait_for_service "React Web" "${WEB_PID}" "${RUN_DIR}/web.log" http "${WEB_URL}"
 
 printf '\n'
 log "Lyune 真实 IM 已就绪：${WEB_URL}"

@@ -38,12 +38,7 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 				defer cancel()
 				deadline, _ := ctx.Deadline()
-				var client halfCloseClient
-				if transport == "RawQUIC" {
-					client = rawHalfCloseClient(t, ctx, rawAddr)
-				} else {
-					client = wssHalfCloseClient(t, ctx, wssAddr)
-				}
+				client := newHalfCloseClient(t, ctx, transport, rawAddr, wssAddr)
 
 				open, err := protocol.NewOpen(protocol.DestService, 1, 0, protocol.ResponseRequired, 0, []byte(scenario))
 				halfCloseCheck(t, err)
@@ -88,6 +83,39 @@ func TestBackendHalfCloseLoopback(t *testing.T) {
 	}
 }
 
+func TestBackendHalfCloseWithoutOpen(t *testing.T) {
+	_, raw, wss, _ := startHalfCloseGateway(t)
+	for _, transport := range []string{"RawQUIC", "WSS"} {
+		t.Run(transport, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			c := dialHalfCloseSDK(t, ctx, transport, raw, wss)
+			fin, err := c.OpenBidiStream(ctx)
+			halfCloseCheck(t, err)
+			if transport == "RawQUIC" {
+				// Both stream IDs predate the entire 256-entry history.
+				reset, err := c.OpenBidiStream(ctx)
+				halfCloseCheck(t, err)
+				for range 256 {
+					halfCloseCheck(t, c.Heartbeat(ctx))
+				}
+				halfCloseCheck(t, reset.SetDeadline(deadline))
+				reset.CancelWrite(17)
+				if got, err := io.ReadAll(reset); len(got) != 0 || !sdkclient.RemoteStreamError(err) {
+					t.Fatalf("RESET without OPEN got %q, %v", got, err)
+				}
+			}
+			halfCloseCheck(t, fin.SetDeadline(deadline))
+			halfCloseCheck(t, fin.Close())
+			if got, err := io.ReadAll(fin); len(got) != 0 || !sdkclient.RemoteStreamError(err) {
+				t.Fatalf("FIN without OPEN got %q, %v", got, err)
+			}
+			halfCloseCheck(t, c.Heartbeat(ctx))
+		})
+	}
+}
+
 // Run the SDK handler through the real Gateway. The client sends its final
 // upload chunk only after reading the backend's response FIN.
 func TestBackendHalfCloseSDK(t *testing.T) {
@@ -125,12 +153,7 @@ func TestBackendHalfCloseSDK(t *testing.T) {
 						return err
 					})
 				}()
-				var client halfCloseClient
-				if transport == "RawQUIC" {
-					client = rawHalfCloseClient(t, ctx, raw)
-				} else {
-					client = wssHalfCloseClient(t, ctx, wss)
-				}
+				client := newHalfCloseClient(t, ctx, transport, raw, wss)
 				client.send(golden[:openSize], false)
 				want, err := protocol.NewOpen(protocol.DestService, 1, 0, protocol.ResponseNone, protocol.FlagEOF, []byte("accepted"))
 				halfCloseCheck(t, err)
@@ -266,24 +289,28 @@ func connectHalfCloseAgent(t *testing.T, ctx context.Context, addr string) *quic
 	return conn
 }
 
-func rawHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfCloseClient {
+func dialHalfCloseSDK(t *testing.T, ctx context.Context, transport, raw, wss string) *sdkclient.Client {
 	t.Helper()
-	conn := connectHalfCloseAgent(t, ctx, addr)
-	s, err := conn.OpenStreamSync(ctx)
-	halfCloseCheck(t, err)
-	return halfCloseStream(t, ctx, s)
-}
-
-func wssHalfCloseClient(t *testing.T, ctx context.Context, addr string) halfCloseClient {
-	t.Helper()
-	c, err := sdkclient.Dial(ctx, sdkclient.DialConfig{
-		WSS:                &sdkclient.WSSConfig{URL: "wss://" + addr + protocol.WSSPath, Origin: "http://127.0.0.1"},
-		ServerName:         "localhost",
-		InsecureSkipVerify: true, // Ephemeral loopback identity, as in the raw test.
-	}, sdkclient.Options{})
+	cfg := sdkclient.DialConfig{ServerName: "localhost", InsecureSkipVerify: true}
+	if transport == "RawQUIC" {
+		cfg.Address = raw
+	} else {
+		cfg.WSS = &sdkclient.WSSConfig{URL: "wss://" + wss + protocol.WSSPath, Origin: "http://127.0.0.1"}
+	}
+	c, err := sdkclient.Dial(ctx, cfg, sdkclient.Options{})
 	halfCloseCheck(t, err)
 	t.Cleanup(func() { c.Close("test done") })
-	s, err := c.OpenBidiStream(ctx)
+	return c
+}
+
+func newHalfCloseClient(t *testing.T, ctx context.Context, transport, raw, wss string) halfCloseClient {
+	t.Helper()
+	if transport == "RawQUIC" {
+		s, err := connectHalfCloseAgent(t, ctx, raw).OpenStreamSync(ctx)
+		halfCloseCheck(t, err)
+		return halfCloseStream(t, ctx, s)
+	}
+	s, err := dialHalfCloseSDK(t, ctx, transport, raw, wss).OpenBidiStream(ctx)
 	halfCloseCheck(t, err)
 	return halfCloseStream(t, ctx, s)
 }

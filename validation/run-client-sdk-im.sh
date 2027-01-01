@@ -31,17 +31,7 @@ trap 'cleanup $?' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-wait_for_log() {
-  local pid=$1 file=$2 marker=$3
-  for ((attempt=0; attempt<150; attempt++)); do
-    if ! kill -0 "$pid" 2>/dev/null; then break; fi
-    if grep -Fq "$marker" "$file"; then return 0; fi
-    sleep 0.1
-  done
-  echo "Missing readiness marker '$marker' in $file" >&2
-  tail -n 30 "$file" >&2
-  return 1
-}
+source validation/support/readiness.sh
 
 use_nats=false
 go_only=false
@@ -79,7 +69,7 @@ if [[ "$use_nats" == true ]]; then
   broker=$(bash validation/nats-server.sh "$work")
   "$broker" -a 127.0.0.1 -p "$broker_port" >"$work/nats.log" 2>&1 &
   pids+=("$!")
-  wait_for_log "$!" "$work/nats.log" 'Server is ready'
+  wait_for_service "NATS" "$!" "$work/nats.log" log 'Server is ready' 0.1
   reactor_marker="NATS subscriptions ready"
 fi
 
@@ -134,12 +124,12 @@ if [[ "$use_nats" == false ]]; then
 fi
 "$reactor" --config "$work/im-reactor.json" > "$work/reactor.log" 2>&1 &
 pids+=("$!")
-wait_for_log "$!" "$work/reactor.log" "$reactor_marker"
+wait_for_service "Reactor" "$!" "$work/reactor.log" log "$reactor_marker" 0.1
 "$gateway" server --config "$work/gateway.json" > "$work/gateway.log" 2>&1 &
 default_gateway_pid=$!
 pids+=("$default_gateway_pid")
-wait_for_log "$default_gateway_pid" "$work/gateway.log" "[WSS] listener started"
-wait_for_log "$default_gateway_pid" "$work/gateway.log" "[BACKEND] transport ready"
+wait_for_service "Gateway" "$default_gateway_pid" "$work/gateway.log" log "[WSS] listener started" 0.1
+wait_for_service "Gateway" "$default_gateway_pid" "$work/gateway.log" log "[BACKEND] transport ready" 0.1
 
 go -C validation/client-agent test -race -tags=sdkinterop -count="$go_im_runs" -v -run '^TestGoSDKIM$' .
 if [[ "$go_only" == true ]]; then exit 0; fi
@@ -158,7 +148,7 @@ wait "$default_gateway_pid"
 pids=("${pids[0]}")
 "$reactor" --config "$work/second-reactor.json" > "$work/second-reactor.log" 2>&1 &
 pids+=("$!")
-wait_for_log "$!" "$work/second-reactor.log" "QUIC server listening"
+wait_for_service "Reactor" "$!" "$work/second-reactor.log" log "QUIC server listening" 0.1
 "$gateway" server --config "$work/named.json" > "$work/named.log" 2>&1 &
 named_pid=$!
 pids+=("$named_pid")

@@ -14,6 +14,7 @@ const close_protocol_error: u16 = 1002;
 const close_internal_error: u16 = 1011;
 
 pub const vtable: TransportSession.VTable = .{
+    .input_ended = inputEnded,
     .claim_inbound_exchange = transportClaimInboundExchange,
     .write = transportWrite,
     .congested = congested,
@@ -36,6 +37,10 @@ fn congested(ptr: *anyopaque, _: u64, paused: bool) bool {
     return out.queuedBytes() > out.bytes.len / divisor or out.entry_count > out.entries.len / divisor;
 }
 
+fn inputEnded(ptr: *anyopaque, id: u64) bool {
+    return cast(ptr).streams.claimed(id);
+}
+
 fn transportClaimInboundExchange(ptr: *anyopaque, stream_id: u64) bool {
     const conn = cast(ptr);
     return conn.canSend() and conn.streams.claim(stream_id);
@@ -54,8 +59,8 @@ fn transportWrite(ptr: *anyopaque, stream_id: u64, bytes: []const u8, fin: bool)
 fn transportEphemeral(ptr: *anyopaque, bytes: []const u8) transport.TransportError!void {
     const conn = cast(ptr);
     if (!conn.canSend()) return error.EphemeralSendFailed;
-    _ = conn.output.enqueueRecord(.{ .record_type = .ephemeral, .payload = bytes }, .ephemeral) catch return error.EphemeralSendFailed;
-    if (!flush(conn)) return error.EphemeralSendFailed;
+    const result = conn.output.enqueueRecord(.{ .record_type = .ephemeral, .payload = bytes }, .ephemeral) catch return error.EphemeralSendFailed;
+    if (result == .dropped or !flush(conn)) return error.EphemeralSendFailed;
 }
 
 fn transportReset(ptr: *anyopaque, stream_id: u64, app_error_code: u64) void {
@@ -122,4 +127,23 @@ test "Transport close preserves application reason in WebSocket close codes" {
     try std.testing.expectEqual(@as(u16, 4002), websocketCloseCode(2));
     try std.testing.expectEqual(@as(u16, 4003), websocketCloseCode(3));
     try std.testing.expectEqual(@as(u16, 1011), websocketCloseCode(99));
+}
+
+test "a dropped ephemeral record is not reported as delivered or fatal" {
+    const t = std.testing;
+    // Simulate a synchronous response while the outer TLS driver is busy.
+    // drive() must only enqueue in this state.
+    var conn: Connection = undefined;
+    conn.state = .open;
+    conn.driving = true;
+    conn.output = try .init(t.allocator, 256, 1);
+    defer conn.output.deinit();
+    var session = TransportSession.init(.wss, &conn, &vtable, null);
+    try session.sendEphemeral("first");
+    const queued = conn.output.queuedBytes();
+    try t.expectError(error.EphemeralSendFailed, session.sendEphemeral("dropped"));
+    try t.expect(conn.canSend());
+    try t.expectEqual(queued, conn.output.queuedBytes());
+    conn.output.consume(queued);
+    try session.sendEphemeral("recovered");
 }

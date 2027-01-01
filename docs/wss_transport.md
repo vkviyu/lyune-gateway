@@ -68,6 +68,11 @@ UDP `127.0.0.1:8443`；两个 listener 可同时工作。
 RESET 与 STOP 不带 payload 或 FIN；EPHEMERAL 的 stream id、error code 和 FIN 都必须
 为 0。WebSocket ping/pong/close 直接使用 RFC 6455 控制帧，不重复套 envelope。
 
+客户端发起的双向流可以在 OPEN 之前先发送 STOP。网关关闭返回方向，仍接收后续请求。
+空载荷且没有 FIN 的 STREAM 保留这一状态。空 FIN 结束输入，RESET 放弃未完成的输入。
+若客户端在完整 OPEN 前发送 FIN 或 RESET，网关结束该流的返回方向并记下已使用的流号。
+首次写入前取消读取时的发送顺序见 [Go SDK](go_sdk.md#低级流与频道数据报)。
+
 STREAM、RESET 和 STOP 使用 62 位范围内的双向流号。客户端新 exchange 的首次 OPEN 必须按逻辑 stream id 单调递增；同一个 id 永久不能
 复用。Gateway 主动 stream 必须由本端按 1/5/9… 顺序创建，客户端只能在已经创建的
 server bidi stream 上发送空 FIN 或方向控制，不能伪造未来 stream。Raw QUIC 由自身
@@ -95,12 +100,14 @@ WSS 的 `redirect` 使用目标节点的 WSS 端口，placement hint 长度为�
 - `max_queued_bytes` 限制单会话明文输出字节，最小值 65,573 字节可容纳一个最大应用帧（65,543 字节）、20 字节信封和 10 字节服务端 WebSocket 帧头。
 - `max_queued_records` 限制队列中的记录数，至少为 2，以便一次提交 RESET 和 STOP。
 - `tls_bio_capacity`：每方向 TLS BIO 的固定容量；
-- `handshake_timeout_ms`：TLS 与 HTTP Upgrade 共用的完成时限。
+- `handshake_timeout_ms` 默认 5,000 毫秒。TLS 和 HTTP Upgrade 共用一次时限。进入正常收发后该时限失效。关闭帧入队后重新计时一次，重复关闭不会续期。若对端停读，超时后终止写入，等未完成的 I/O 回调返回再释放连接名额。
 
-可靠 record 入队失败会关闭这一条慢会话，不扩大到其他 WSS 或 QUIC 会话；EPHEMERAL
-在入队前允许明确丢弃。RESET+STOP 的 discard 是原子入队，不能只发送一半。TCP 已经
+可靠 record 入队失败只关闭这一条慢会话。EPHEMERAL 在队列满时可以丢弃，
+发送端将这次失败计入 `datagrams_dropped`，会话保持开放。RESET+STOP 的 discard 是原子入队，不能只发送一半。TCP 已经
 接收的数据无法按逻辑流撤回，这是 WSS binding 的物理限制；持久消息恢复依赖 Reactor
 中的 `message_id`/历史游标，typing 等瞬时事件不重放。
+
+早到的 STOP 占用输入侧的记录，返回的 RESET 占用可靠发送队列，两项限额独立计算。即使仍有空闲的输入记录，一次处理的 STOP 过多也可能在下次发送前填满输出队列。见[早到的 STOP 与发送容量](validation.md#早到的-stop-与发送容量)。
 
 Mac/libxev 的 accepted socket 只在 read/write completion 均不活跃后同步关闭并回收，
 避免把 kqueue 异步 close 误当成已经完成。本轮 12 路并发 WSS 登录退出后，Gateway

@@ -10,7 +10,8 @@ import os from 'node:os'
 import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { writeIMConfig } from './im-config.mjs'
-import { WssValidationClient, GatewayError, GatewayReset } from './wss-smoke.mjs'
+import { WssValidationClient, GatewayError, GatewayReset } from './support/wss-client.mjs'
+import { authenticate, sendAndExpectPush } from './support/im-fixture.mjs'
 
 const mode = process.argv[2] ?? '--direct'
 if (!['--direct', '--nats'].includes(mode)) throw new Error('Expected --direct or --nats')
@@ -148,8 +149,8 @@ try {
 
   activeClient = new WssValidationClient()
   await activeClient.connect()
-  let activeSession = await activeClient.authenticate(username, password, 'register')
-  await activeClient.command(activeSession.token, { type: 'list_groups' })
+  let activeSession = await authenticate(activeClient, username, password, 'register')
+  await activeSession.command({ type: 'list_groups' })
   await retry(async () => {
     if (new Set(onlineTokens(reactorLog, activeSession.destID)).size < 1) {
       throw new Error('first lifecycle token not visible yet')
@@ -160,14 +161,14 @@ try {
   for (let cycle = 1; cycle <= 3; cycle += 1) {
     const stoppedAt = Date.now()
     await stop(reactor)
-    const rejection = await expectUnavailable(() => activeClient.command(activeSession.token, { type: 'list_groups' }))
+    const rejection = await expectUnavailable(() => activeSession.command({ type: 'list_groups' }))
     const stopToFailureMS = Date.now() - stoppedAt
 
     const oldReactorLogLength = reactorLog.length
     const recoveryStarted = Date.now()
     reactor = startReactor()
     await waitForMarker(() => reactorLog.slice(oldReactorLogLength), reactorReady, reactor)
-    await retry(() => activeClient.command(activeSession.token, { type: 'list_groups' }), 20000)
+    await retry(() => activeSession.command({ type: 'list_groups' }), 20000)
     const recoveryMS = Date.now() - recoveryStarted
     reactorCycles.push({
       cycle,
@@ -179,8 +180,8 @@ try {
 
   const brokerCycles = []
   if (viaNats) {
-    const command = (request) => activeClient.command(activeSession.token, request)
-    const { group } = await command({ type: 'create_group', name: 'broker-recovery-' + suffix })
+    const { command, createGroup } = activeSession
+    const group = await createGroup('broker-recovery-' + suffix)
     const send = (text) => command({ type: 'send_message', group_id: group.id, text })
     // Keep both the browser session and the SQLite service alive across broker restarts.
     for (let cycle = 1; cycle <= 2; cycle++) {
@@ -197,13 +198,9 @@ try {
       const text = 'restored-' + cycle
       // Retry only read operations. A mutation is attempted exactly once.
       await retry(() => command({ type: 'list_groups' }))
-      const [push, response] = await Promise.all([
-        activeClient.waitForPush((event) => event.payload?.message?.text === text),
-        send(text),
-      ])
+      const id = await sendAndExpectPush(activeSession, group.id, text, activeClient)
       const history = await command({ type: 'history', group_id: group.id })
-      const id = response.message?.id
-      if (!id || push.payload.message.id !== id || history.messages?.length !== cycle ||
+      if (history.messages?.length !== cycle ||
           !history.messages.some((entry) => entry.id === id && entry.text === text) ||
           history.messages.some((entry) => entry.text.startsWith('offline-'))) {
         throw new Error('unexpected push or SQLite history after broker recovery')
@@ -225,8 +222,8 @@ try {
     await waitForMarker(() => gatewayLog.slice(oldGatewayLogLength), '[WSS] listener started', gateway)
     activeClient = new WssValidationClient()
     await activeClient.connect()
-    activeSession = await activeClient.authenticate(username, password)
-    await activeClient.command(activeSession.token, { type: 'list_groups' })
+    activeSession = await authenticate(activeClient, username, password)
+    await activeSession.command({ type: 'list_groups' })
     gatewayCycles.push({
       cycle,
       transport_close_code: closeCode,

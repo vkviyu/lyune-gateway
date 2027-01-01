@@ -12,18 +12,6 @@ const transport_mod = @import("transport.zig");
 const foundation = @import("../../foundation/mod.zig");
 const net = foundation.net;
 
-/// 真实 membership runner 配置；地址是 gossip bind/advertise 地址，seeds 在启动时注入并 join。
-pub const Config = struct {
-    node_id: membership.NodeId,
-    address: net.Address,
-    max_nodes: u16 = foundation.config.default_max_nodes,
-    seed: u64,
-    secret: []const u8 = &.{},
-    previous_secret: []const u8 = &.{},
-    params: Params = .{},
-    seeds: []const Seed = &.{},
-};
-
 /// 静态引导节点的身份与 gossip 地址。
 pub const Seed = struct {
     node_id: membership.NodeId,
@@ -34,8 +22,7 @@ pub const Seed = struct {
 pub const Runner = struct {
     const Leave = enum(u8) { pending, sent, failed };
 
-    allocator: std.mem.Allocator,
-    config: Config,
+    seeds: []const Seed,
     swim: swim_mod.Swim,
     transport: transport_mod.UdpTransport,
     thread: ?std.Thread = null,
@@ -47,26 +34,14 @@ pub const Runner = struct {
     start_ms: i64,
 
     /// 绑定非阻塞 UDP socket 并初始化状态机；端口为 0 时记录内核实际分配的通告地址。
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !Runner {
-        var runtime_config = config;
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: swim_mod.Config, seeds: []const Seed) !Runner {
         var transport = try transport_mod.UdpTransport.init(config.address);
         errdefer transport.deinit();
-        // 测试或临时部署可绑定端口 0；gossip 必须通告内核实际分配的端口。
-        runtime_config.address = try transport.localAddress();
-        var swim = try swim_mod.Swim.init(allocator, .{
-            .node_id = runtime_config.node_id,
-            .address = runtime_config.address,
-            .max_nodes = runtime_config.max_nodes,
-            .seed = runtime_config.seed,
-            .secret = runtime_config.secret,
-            .previous_secret = runtime_config.previous_secret,
-            .params = runtime_config.params,
-        });
-        errdefer swim.deinit();
+        var bound = config;
+        bound.address = try transport.localAddress();
         return .{
-            .allocator = allocator,
-            .config = runtime_config,
-            .swim = swim,
+            .seeds = seeds,
+            .swim = try swim_mod.Swim.init(allocator, bound),
             .transport = transport,
             .io = io,
             .start_ms = std.Io.Clock.awake.now(io).toMilliseconds(),
@@ -84,7 +59,7 @@ pub const Runner = struct {
     /// 注入所有静态 seeds、发起 anti-entropy join，并启动唯一协议线程。
     pub fn start(self: *Runner) !void {
         if (self.thread != null) return error.AlreadyStarted;
-        for (self.config.seeds) |seed| {
+        for (self.seeds) |seed| {
             try self.swim.addPeer(seed.node_id, seed.address);
             try self.swim.joinSeed(seed.address);
         }
@@ -121,7 +96,7 @@ pub const Runner = struct {
 
     /// 返回 runner 实际绑定并通告的 gossip 地址。
     pub fn localAddress(self: *const Runner) net.Address {
-        return self.config.address;
+        return self.swim.config.address;
     }
 
     /// 返回可跨线程读取的成员表；其生命周期不超过 Runner。
@@ -168,7 +143,7 @@ pub const Runner = struct {
         std.log.info(
             "[SWIM_METRICS] node={} active_peers={} health_multiplier={} decode_failures={} auth_failures={}" ++
                 " address_mismatches={} refutations={} buddy_notifications={} sync_chunks_received={} timestamp={} pid={}",
-            .{ self.config.node_id, self.swim.table.active_count, self.swim.health_multiplier, stats.decode_failures, stats.auth_failures, stats.address_mismatches, stats.refutations, stats.buddy_notifications, stats.sync_chunks_received, foundation.time.timestampSeconds(), std.c.getpid() },
+            .{ self.swim.config.node_id, self.swim.table.active_count, self.swim.health_multiplier, stats.decode_failures, stats.auth_failures, stats.address_mismatches, stats.refutations, stats.buddy_notifications, stats.sync_chunks_received, foundation.time.timestampSeconds(), std.c.getpid() },
         );
     }
 
@@ -201,13 +176,14 @@ pub const Runner = struct {
     }
 };
 
-test "runner initializes with seeds and can stop" {
+test "runner advertises the bound UDP port and can stop" {
     var runner = try Runner.init(std.testing.allocator, std.testing.io, .{
         .node_id = 1,
         .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
         .seed = 1,
-    });
+    }, &.{});
     defer runner.deinit();
+    try std.testing.expect(runner.localAddress().getPort() != 0);
     try runner.start();
     runner.stop();
 }
@@ -227,7 +203,7 @@ test "authenticated UDP runners join and propagate leave above the default node 
         .seed = 1,
         .secret = secret,
         .params = params,
-    });
+    }, &.{});
     defer first.deinit();
     try first.start();
 
@@ -239,8 +215,7 @@ test "authenticated UDP runners join and propagate leave above the default node 
         .seed = 2,
         .secret = secret,
         .params = params,
-        .seeds = &seeds,
-    });
+    }, &seeds);
     defer second.deinit();
     try second.start();
 
@@ -268,7 +243,7 @@ test "leave polls share one deadline and preserve the writer result" {
         .node_id = 1,
         .address = net.initIp4(.{ 127, 0, 0, 1 }, 0),
         .seed = 1,
-    });
+    }, &.{});
     defer runner.deinit();
     try t.expect(!try runner.pollLeaveAt(10));
     try t.expect(!try runner.pollLeaveAt(2009));

@@ -6,7 +6,7 @@ const net = @import("../foundation/mod.zig").net;
 const Socket = std.posix.socket_t;
 const nonblocking: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
 
-/// 成员通信和转发隧道独占端口，多个 Worker 的监听器复用端口。
+/// 独立 UDP 端点独占端口，多个 Worker 的监听器显式复用端口。
 pub const Mode = enum { udp, shared_udp, shared_tcp };
 
 /// 返回非阻塞、close-on-exec 的套接字。TCP 的 listen 由接管它的 Worker 执行。

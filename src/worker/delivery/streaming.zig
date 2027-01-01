@@ -10,6 +10,7 @@ const backend = @import("../../backend/mod.zig");
 const BackendTransport = backend.BackendTransport;
 const inflight = @import("../inflight.zig");
 const push_session = @import("../push_session.zig");
+const ConnectionContext = @import("../connection.zig").ConnectionContext;
 const DataPlane = @import("../data_plane.zig").DataPlane;
 const fanout = @import("fanout.zig");
 const RouteSet = @import("routes.zig").RouteSet;
@@ -42,63 +43,23 @@ pub fn deliverStreamingHandoff(self: *DataPlane, realm: RealmId, session_id: u64
         return;
     };
 
-    if (parsed.header.isOpen()) {
-        if (self.egress.sessions.findById(session_id) != null) {
-            std.log.warn("[PUSH] duplicate streaming session {} handed off", .{session_id});
-            return;
-        }
-        const list = decodeStreamingTargets(parsed) orelse return;
-        const session = self.egress.sessions.open(session_id, realm, null, self.nowUs()) orelse {
-            std.log.warn("[PUSH] too many streaming sessions on worker {}, session {} dropped", .{ self.worker_id, session_id });
-            return;
-        };
-        _ = attachSessionTargets(self, session, parsed, list);
-        if (session.local_len == 0) self.egress.sessions.close(session);
+    if (!parsed.header.isOpen()) return continueById(self, session_id, parsed);
+    if (self.egress.sessions.findById(session_id) != null) {
+        std.log.warn("[PUSH] duplicate streaming session {} handed off", .{session_id});
         return;
     }
-
-    // DATA：查不到会话说明本 Worker 在这个会话里没有目标，与一次性投递"查不到索引
-    // 就什么也不做"是同一件事，不是错误。
-    const session = self.egress.sessions.findById(session_id) orelse return;
-    writeSessionFrame(self, session, parsed);
+    const session = openSession(self, realm, parsed, .handoff, .{ .handoff_id = session_id }) orelse return;
+    closeEmptyHandoff(self, session);
 }
 
-/// 对等节点在一条链路流上开始了一个流式会话（设计文档 §8.5 的跨节点那一半）。
-///
-/// 与一次性投递同理，允许**一次节点内转投**、之后不再转投，所以总跳数仍然被结构性地
-/// 限死在 2，不需要跳数字段。
-///
-/// 会话号由本节点重新发：对面那条流的编号是它的内部记账，本节点的交接信封要用自己的。
-/// 返回新会话号；开不出来返回 null。
-pub fn beginPeerSession(self: *DataPlane, realm: RealmId, parsed: codec.Frame) ?u64 {
-    const list = decodeStreamingTargets(parsed) orelse return null;
-
-    const session = self.egress.sessions.open(
-        self.egress.sessions.nextId(),
-        realm,
-        null,
-        self.nowUs(),
-    ) orelse {
-        std.log.warn("[PEER] too many streaming sessions, refusing a peer session", .{});
-        return null;
-    };
-
-    const routes = if (list.count > 0) RouteSet.localWorkers(self.placement.view) else RouteSet{};
-    const sent = routes.send(self, realm, parsed.bytes, session);
-    _ = attachSessionTargets(self, session, parsed, list);
-
-    std.log.info("[PEER] streaming session {} realm={} kind={s} locals={} routed={}", .{
-        session.id,
-        realm,
-        @tagName(parsed.header.dest_kind),
-        session.local_len,
-        sent.count(),
-    });
+/// 跨节点流在本节点重新发号，只允许一次节点内转投。
+pub fn beginPeerSession(self: *DataPlane, realm: RealmId, input: inflight.InboundStream, parsed: codec.Frame) ?u64 {
+    const session = openSession(self, realm, parsed, .{ .peer = input }, .{}) orelse return null;
     return session.id;
 }
 
-/// 对等节点在会话流上续传的一帧。
-pub fn continuePeerSession(self: *DataPlane, session_id: u64, parsed: codec.Frame) void {
+/// 对等节点和本机交接都通过会话号续传。空交接可能已在 OPEN 时释放。
+pub fn continueById(self: *DataPlane, session_id: u64, parsed: codec.Frame) void {
     const session = self.egress.sessions.findById(session_id) orelse return;
     writeSessionFrame(self, session, parsed);
 }
@@ -120,49 +81,58 @@ pub fn openStreamingPush(
     key: inflight.StreamKey,
     parsed: codec.Frame,
 ) bool {
-    const list = decodeStreamingTargets(parsed) orelse return false;
-    const session = self.egress.sessions.open(
-        self.egress.sessions.nextId(),
-        realm,
-        key,
-        self.nowUs(),
-    ) orelse {
-        std.log.warn("[PUSH] too many concurrent streaming sessions, refusing backend_stream={}", .{key.stream});
-        return false;
+    var report = ReportBuilder{ .buf = self.egress.report_buf };
+    const requested = if (parsed.header.flags.report) &report else null;
+    _ = openSession(self, realm, parsed, .{ .backend = key }, .{ .report = requested }) orelse return false;
+    if (requested) |result| result.send(transport, key.stream);
+    return true;
+}
+
+/// 校验和占槽先于任何投递。只有交接沿用已有 ID，只有后端能请求回报。
+fn openSession(
+    self: *DataPlane,
+    realm: RealmId,
+    parsed: codec.Frame,
+    origin: push_session.Origin,
+    options: struct { handoff_id: ?u64 = null, report: ?*ReportBuilder = null },
+) ?*push_session.Session {
+    const list = decodeStreamingTargets(parsed) orelse return null;
+    const sessions = &self.egress.sessions;
+    std.debug.assert((origin == .handoff) == (options.handoff_id != null));
+    std.debug.assert(origin == .backend or options.report == null);
+    const id = options.handoff_id orelse sessions.nextId();
+    const session = sessions.open(id, realm, origin, self.nowUs()) orelse {
+        std.log.warn("[PUSH] worker {} refused {s} streaming session {}", .{ self.worker_id, @tagName(origin), id });
+        return null;
     };
 
-    // 位置集合与一次性推送用同一套判据（§8.5），只是结果被冻结进会话而不是用完就扔。
-    // 节点内仍需广播 OPEN：后续 DATA 没有目标列表，实际受理的 Worker 集合必须在这里冻结。
-    const routes = RouteSet.targets(self.placement.view, &self.egress.target_nodes, realm, parsed.header.dest_kind, list);
+    const view = self.placement.view;
+    const kind = parsed.header.dest_kind;
+    const routes = switch (origin) {
+        .backend => RouteSet.targets(view, &self.egress.target_nodes, realm, kind, list),
+        .peer => RouteSet.fromPeer(view, list),
+        .handoff => RouteSet{},
+    };
     const sent = routes.send(self, realm, parsed.bytes, session);
-    const reached = attachSessionTargets(self, session, parsed, list);
-
-    std.log.info("[PUSH] streaming session {} opened: backend_stream={} realm={} kind={s} targets={} locals={} routed={}", .{
-        session.id,
-        key.stream,
-        realm,
-        @tagName(parsed.header.dest_kind),
-        list.count,
-        session.local_len,
-        sent.count(),
-    });
-
-    if (!parsed.header.flags.report) return true;
-
-    var report = ReportBuilder{ .buf = self.egress.report_buf };
     for (0..list.count) |i| {
-        if (reached[i]) continue;
         const target = list.get(i);
-        // `.peer` 的回报要算上"被别的位置受理"；`.multicast` 不能——组成员在别的位置
-        // 有没有人，发起方无从得知（这正是组播省下 O(成员数) 的代价）。
-        if (parsed.header.dest_kind == .peer and sent.acceptedPeer(self.placement.view, realm, target)) continue;
-        report.add(target);
+        const local = session.hasLocalCapacity() and attachTarget(self, session, parsed, target);
+        // 本地满额后仍要结算其余目标。远端 Worker 或节点可能已受理。
+        if (options.report) |result| {
+            if (!sent.reached(view, realm, kind, target, local)) result.add(target);
+        } else if (!session.hasLocalCapacity()) break;
     }
 
-    // 回报带 fin 写在回程方向上。QUIC 的两个方向各自独立收尾，所以这不会妨碍后端
-    // 继续在同一条流上发 DATA。
-    report.send(transport, key.stream);
-    return true;
+    switch (origin) {
+        .backend => |key| std.log.info("[PUSH] streaming session {} opened: backend_stream={} realm={} kind={s} targets={} locals={} routed={}", .{
+            id, key.stream, realm, @tagName(kind), list.count, session.local_len, sent.count(),
+        }),
+        .peer => std.log.info("[PEER] streaming session {} realm={} kind={s} locals={} routed={}", .{
+            id, realm, @tagName(kind), session.local_len, sent.count(),
+        }),
+        .handoff => {},
+    }
+    return session;
 }
 
 /// 把会话的一帧续传投给所有冻结在里面的位置与本地目标。
@@ -186,9 +156,14 @@ pub fn writeSessionFrame(self: *DataPlane, session: *push_session.Session, parse
         session.node_len = kept;
     }
 
+    session.last_active = self.nowUs();
     var written: u8 = 0;
     for (session.localTargets(), 0..) |target, i| {
         const ctx = self.conn_manager.byToken(target.token) orelse continue;
+        if (!ctx.canUseBindings(session.last_active)) {
+            ctx.transport.resetSend(target.stream_id, 0);
+            continue;
+        }
         ctx.transport.write(target.stream_id, bytes, is_last) catch |err| {
             ctx.transport.resetSend(target.stream_id, 0);
             err_handler.reportError(.session, "Failed to continue a streaming push", err);
@@ -199,11 +174,10 @@ pub fn writeSessionFrame(self: *DataPlane, session: *push_session.Session, parse
     }
     session.local_len = written;
 
-    session.last_active = self.nowUs();
     if (is_last) {
         std.log.info("[PUSH] streaming session {} finished: locals={} nodes={}", .{ session.id, written, session.node_len });
         self.egress.sessions.close(session);
-    }
+    } else closeEmptyHandoff(self, session);
 }
 
 /// 交接失败后，下一次有机会入队时只能作废该接收者的流。若连作废信号
@@ -229,7 +203,7 @@ fn sendToWorkers(self: *DataPlane, session: *push_session.Session, bytes: []cons
 
 /// 每个入口在分配会话和转投之前只解析、校验一次。
 fn decodeStreamingTargets(parsed: codec.Frame) ?body.TargetList {
-    if (parsed.header.dest_kind != .peer and parsed.header.dest_kind != .multicast) return null;
+    if (!parsed.header.isPushOpen() or parsed.header.isLast()) return null;
     const list = body.TargetList.decode(parsed.body) catch |err| {
         std.log.warn("[PUSH] malformed streaming target list: {}", .{err});
         return null;
@@ -244,32 +218,23 @@ fn decodeStreamingTargets(parsed: codec.Frame) ?body.TargetList {
     return list;
 }
 
-/// 为每个本地连接开一条流。回报按目标记账，同一个目标可能有多条连接。
-fn attachSessionTargets(
-    self: *DataPlane,
-    session: *push_session.Session,
-    parsed: codec.Frame,
-    list: body.TargetList,
-) [push_session.max_list_targets]bool {
-    var reached: [push_session.max_list_targets]bool = @splat(false);
-    for (0..list.count) |i| {
-        const id = list.get(i);
-        var it = fanout.localConnections(self, parsed.header.dest_kind, session.realm, id);
-        while (it.next()) |target| {
-            if (session.local_len == push_session.max_local_targets) {
-                std.log.warn("[PUSH] session {} reached its {}-connection limit", .{ session.id, session.local_len });
-                return reached;
-            }
-            const token = self.conn_manager.tokenFor(target.session_handle) orelse continue;
-            const stream = target.transport.open(parsed.bytes, false) catch |err| {
-                err_handler.reportError(.session, "Failed to open a streaming push stream", err);
-                continue;
-            };
-            if (!session.addLocal(.{ .token = token, .stream_id = stream })) unreachable;
-            reached[i] = true;
+/// 一个目标可对应多台设备。只要有一条本地流成功打开，该目标就已命中。
+fn attachTarget(self: *DataPlane, session: *push_session.Session, parsed: codec.Frame, id: u64) bool {
+    const before = session.local_len;
+    var it = fanout.localConnections(self, parsed.header.dest_kind, session.realm, id);
+    while (it.nextRecipient(session.last_active)) |target| {
+        if (!session.hasLocalCapacity()) {
+            std.log.warn("[PUSH] session {} reached its {}-connection limit", .{ session.id, session.local_len });
+            break;
         }
+        const token = self.conn_manager.tokenFor(target.session_handle) orelse continue;
+        const stream = target.transport.open(parsed.bytes, false) catch |err| {
+            err_handler.reportError(.session, "Failed to open a streaming push stream", err);
+            continue;
+        };
+        session.addLocalAssumeCapacity(.{ .token = token, .stream_id = stream });
     }
-    return reached;
+    return session.local_len != before;
 }
 
 /// 异常终止一个会话：把所有下游流重置掉。
@@ -292,4 +257,33 @@ pub fn abortSession(self: *DataPlane, session: *push_session.Session) void {
 
     std.log.warn("[PUSH] streaming session {} aborted", .{session.id});
     self.egress.sessions.close(session);
+}
+
+/// Handoffs terminate locally. The sender owns the upstream stream, and
+/// membership is frozen, so later DATA cannot acquire a new recipient here.
+fn closeEmptyHandoff(self: *DataPlane, session: *push_session.Session) void {
+    if (session.origin == .handoff and session.local_len == 0) self.egress.sessions.close(session);
+}
+
+/// A STOP withdraws one stream. Revocation and disconnect withdraw them all.
+/// A disconnected transport must never be called from its close callback.
+pub fn detachLocal(self: *DataPlane, ctx: *ConnectionContext, event: union(enum) { stop: u64, revoked, closed }) void {
+    const sessions = &self.egress.sessions;
+    if (sessions.liveCount() == 0) return;
+    const token = self.conn_manager.tokenFor(ctx.session_handle) orelse return;
+    for (sessions.sessions) |*session| {
+        if (!session.active()) continue;
+        var i = session.local_len;
+        while (i != 0) {
+            i -= 1;
+            const target = session.locals[i];
+            if (event == .stop and event.stop != target.stream_id) continue;
+            if (target.token.encode() != token.encode()) continue;
+            session.local_len -= 1;
+            session.locals[i] = session.locals[session.local_len];
+            if (event != .closed) ctx.transport.resetSend(target.stream_id, 0);
+            closeEmptyHandoff(self, session);
+            if (event == .stop) return;
+        }
+    }
 }

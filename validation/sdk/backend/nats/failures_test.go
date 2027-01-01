@@ -5,6 +5,7 @@ package natsbackend_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,66 @@ func saturate(t *testing.T, c *client.Client, svc *service) {
 		check(t, await(t, done))
 	}
 	request(t, c, 0, "recovered", "7:recovered")
+}
+
+// A syntactically valid streaming OPEN reserves a broker slot before the
+// Worker checks its targets. Rejection must immediately return that slot.
+func rejectedPushes(t *testing.T, c *client.Client, cfg natsbackend.Config) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	nc, err := nats.Connect(cfg.URL, cfg.Options...)
+	check(t, err)
+	defer nc.Close()
+	sub, err := nc.SubscribeSync(prefix + ".req.7.2.1")
+	check(t, err)
+	check(t, nc.FlushTimeout(time.Second))
+	s, err := c.RequestStream(ctx, 2, 1, []byte("probe"))
+	check(t, err)
+	defer s.Close()
+	m, err := sub.NextMsgWithContext(ctx)
+	check(t, err)
+	i := strings.LastIndex(m.Reply, ".r.")
+	if i <= 0 {
+		t.Fatal("missing response subject")
+	}
+	push := func(targets []uint64) []byte {
+		body, err := protocol.BuildTargetList(targets, nil)
+		check(t, err)
+		f, err := protocol.NewOpen(protocol.DestPeer, 0, 0, protocol.ResponseNone, 0, body)
+		check(t, err)
+		b, err := protocol.MarshalFrame(f)
+		check(t, err)
+		return b
+	}
+	// Use one publisher so the valid OPEN follows a full quota of rejected
+	// ones on the same route. Only eight targets are allowed per stream.
+	rejected := push([]uint64{1, 2, 3, 4, 5, 6, 7, 8, 9})
+	for n := 1; n <= 32; n++ {
+		check(t, nc.Publish(fmt.Sprintf("%s.p.%032x", m.Reply[:i], n), rejected))
+	}
+	subject := fmt.Sprintf("%s.p.%032x", m.Reply[:i], 33)
+	check(t, nc.Publish(subject, push([]uint64{101})))
+	data, err := protocol.NewData(protocol.FlagEOF, []byte("recovered"))
+	check(t, err)
+	tail, err := protocol.MarshalFrame(data)
+	check(t, err)
+	check(t, nc.Publish(subject, tail))
+	reply, err := protocol.NewOpen(protocol.DestService, 2, 1, protocol.ResponseNone, protocol.FlagEOF, []byte("done"))
+	check(t, err)
+	b, err := protocol.MarshalFrame(reply)
+	check(t, err)
+	check(t, nc.Publish(m.Reply, b))
+	_, err = s.ReadAll(128)
+	check(t, err)
+	wire, err := c.Conn().AcceptStream(ctx)
+	check(t, err)
+	defer wire.Close()
+	check(t, wire.SetReadDeadline(time.Now().Add(2*time.Second)))
+	got, err := client.ReadPeerPush(wire)
+	check(t, err)
+	if string(got.Payload) != "recovered" {
+		t.Fatalf("unexpected push after rejection: %q", got.Payload)
+	}
 }
 
 func malformed(t *testing.T, c *client.Client, cfg natsbackend.Config) {

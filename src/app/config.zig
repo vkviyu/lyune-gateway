@@ -10,12 +10,12 @@ const backend = @import("../backend/mod.zig");
 const control = @import("../control/mod.zig");
 const foundation = @import("../foundation/mod.zig");
 const quic = @import("../quic/mod.zig");
+const RoutingPlan = @import("routing_plan.zig");
 const WssConfig = @import("../wss/mod.zig").listener.Config;
 const parseCongestionControl = foundation.config.transport.parseCongestionControl;
 
 /// 组件化的运行期配置：每个子字段直接喂给对应组件的 init。
 pub const RuntimeConfig = struct {
-    threads: u16,
     server_quic: quic.Config,
     wss: ?WssConfig,
     /// 集群监听器的 QUIC 配置；null 表示不启用节点间应用层投递链路。
@@ -56,7 +56,7 @@ fn optionalPath(allocator: std.mem.Allocator, config_path: []const u8, path: ?[]
     return if (path) |p| try certPath(allocator, config_path, p) else null;
 }
 
-const max_direct_connections = (backend.pool.Config{}).max_conns;
+const max_direct_connections = backend.pool.Config.default_max_conns;
 
 fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const u8, raw: GatewayConfig.Backend) !backend.BackendConfig {
     const root = try optionalPath(allocator, path, raw.tls.root_certificate_file);
@@ -65,7 +65,7 @@ fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const 
     return switch (raw.transport) {
         .quic => blk: {
             // 同一路由只为每个 host:port 建一条连接。保留首次出现的轮询顺序。
-            const endpoints = try allocator.alloc(backend.direct.Endpoint, @min(raw.endpoints.len, max_direct_connections));
+            const endpoints = try allocator.alloc(backend.Endpoint, @min(raw.endpoints.len, max_direct_connections));
             var count: usize = 0;
             unique: for (raw.endpoints) |ep| {
                 for (endpoints[0..count]) |existing| {
@@ -76,7 +76,7 @@ fn compileBackend(allocator: std.mem.Allocator, path: []const u8, name: []const 
                 count += 1;
             }
             break :blk .{ .quic = .{
-                .endpoints = endpoints[0..count],
+                .unique_endpoints = endpoints[0..count],
                 .client = .{
                     .verify_cert = raw.tls.verify_certificate,
                     .root_cert_file = root,
@@ -120,42 +120,36 @@ pub const Additions = struct { names_added: usize, routes_added: usize };
 
 /// 单写者。先填未发布的槽位。最后一次可能失败的分配完成后，一次发布路由与 SNI。
 /// 已发布的槽位永远不会被覆盖，失败时调用方可以立即释放 arena。
-pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []const u8, realms: *foundation.realm.Table, routes: *backend.RouteCatalog) !Additions {
+pub fn appendRouting(arena: std.mem.Allocator, plan: *RoutingPlan, path: []const u8, realms: *foundation.realm.Table, routes: *backend.RouteCatalog) !Additions {
     std.debug.assert(realms.publication == routes.publication);
     const previous = routes.published();
-    var names: usize = previous.names;
-    var count: usize = previous.routes;
+    const added = Additions{ .names_added = plan.names.items.len, .routes_added = plan.routes.items.len };
+    if (previous.routes > routes.slots.len or added.routes_added > routes.slots.len - previous.routes) return error.CatalogFull;
+    if (previous.names > realms.slots.len or added.names_added > realms.slots.len - previous.names) return error.TableFull;
+    const names = previous.names + added.names_added;
+    const count = previous.routes + added.routes_added;
+
+    // The temporary name index dies with the plan. Only compiled backend
+    // profiles and copied SNI names survive this publication.
     var profiles: std.StringHashMapUnmanaged(backend.BackendConfig) = .empty;
-    defer profiles.deinit(arena);
-    for (config.realms) |realm| {
-        for (realm.routes) |route| {
-            const scope = backend.ScopedRoute.init(realm.id, route.group, route.route_key);
-            if (routes.find(scope) != null) continue;
-            if (count == routes.slots.len) return error.CatalogFull;
-            const profile = try profiles.getOrPut(arena, route.backend);
-            if (!profile.found_existing) {
-                const raw = config.backends.map.get(route.backend) orelse return error.InvalidBackendConfig;
-                profile.value_ptr.* = try compileBackend(arena, path, route.backend, raw);
-            }
-            routes.slots[count] = .{ .route = scope, .config = profile.value_ptr.* };
-            count += 1;
+    var direct_connections = routes.direct_connections;
+    for (plan.routes.items, routes.slots[previous.routes..count]) |route, *slot| {
+        const profile = try profiles.getOrPut(plan.arena.allocator(), route.name);
+        if (!profile.found_existing) {
+            const raw = plan.backends.map.get(route.name) orelse return error.InvalidBackendConfig;
+            profile.value_ptr.* = try compileBackend(arena, path, route.name, raw);
         }
-        if (realm.default) continue;
-        const policy = try realm.policy();
-        for (realm.server_names) |name| {
-            if (realms.match(name) != null) continue;
-            if (names == realms.slots.len) return error.TableFull;
-            realms.slots[names] = .{ .sni = try arena.dupe(u8, name), .realm = realm.id, .policy = policy };
-            names += 1;
+        const compiled = profile.value_ptr.*;
+        if (compiled == .quic) {
+            const needed = compiled.quic.unique_endpoints.len;
+            if (needed > max_direct_connections - direct_connections) return error.TooManyBackendConnections;
+            direct_connections += needed;
         }
+        slot.* = .{ .route = route.scope, .config = compiled };
     }
-    // 每个 Worker 都可能安装全部路由。同名配置在不同路由上仍独占连接。
-    var remaining = max_direct_connections;
-    for (routes.slots[0..count]) |entry| {
-        if (entry.config != .quic) continue;
-        const needed = entry.config.quic.endpoints.len;
-        if (needed > remaining) return error.TooManyBackendConnections;
-        remaining -= needed;
+    for (plan.names.items, realms.slots[previous.names..names]) |entry, *slot| {
+        slot.* = entry;
+        slot.sni = try arena.dupe(u8, entry.sni);
     }
     // 首次装配时 RuntimeConfig 尚未交给 Worker。原子字由启动 arena 持有，
     // 配置按值返回时地址不变，后续热加载只写原子字，不替换两张表中的指针。
@@ -166,8 +160,9 @@ pub fn appendRouting(arena: std.mem.Allocator, config: GatewayConfig, path: []co
         routes.publication = initial;
         break :blk initial;
     };
+    routes.direct_connections = direct_connections;
     publication.publish(.{ .names = @intCast(names), .routes = @intCast(count) });
-    return .{ .names_added = names - previous.names, .routes_added = count - previous.routes };
+    return added;
 }
 
 pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u8) !RuntimeConfig {
@@ -188,7 +183,9 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
     else
         .{ .slots = try allocator.alloc(foundation.realm.Table.Entry, config.runtime.realm_capacity) };
     var routes = backend.RouteCatalog{ .slots = try allocator.alloc(backend.RouteEntry, config.runtime.route_capacity) };
-    _ = try appendRouting(allocator, config, path, &realms, &routes);
+    var plan = try RoutingPlan.init(parent, null, config);
+    defer plan.deinit();
+    _ = try appendRouting(allocator, &plan, path, &realms, &routes);
     const cluster_seeds = try allocator.alloc(control.membership.runner.Seed, config.cluster.seeds.len);
     for (config.cluster.seeds, cluster_seeds) |raw, *seed| {
         seed.* = .{
@@ -200,7 +197,6 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
     const forward_address = std.Io.net.IpAddress.parseIp4(config.cluster.advertise_host, config.cluster.forward_port) catch return error.InvalidForwardAddress;
 
     return .{
-        .threads = config.runtime.workers,
         .wss = if (config.listeners.wss) |wss| .{
             .bind_address = (try std.Io.net.IpAddress.parseIp4(wss.host, wss.port)).ip4.bytes,
             .bind_port = wss.port,
@@ -234,7 +230,7 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
             .root_cert_file = try certPath(allocator, path, config.cluster.peer_ca_file),
             .verify_cert = true,
             .require_client_auth = true,
-            .max_connections = listener.max_connections,
+            .max_connections = foundation.config.max_peer_links,
             .idle_timeout_ms = listener.idle_timeout_ms,
             .alpn = server_alpn,
             .congestion_algorithm = congestion,
@@ -265,6 +261,21 @@ pub fn prepare(parent: std.mem.Allocator, config: GatewayConfig, path: []const u
     };
 }
 
+test "small client limits do not cap peer connections or disable prewarming" {
+    const t = std.testing;
+    const config = GatewayConfig{
+        .listeners = .{ .quic = .{ .max_connections = 1 }, .tls = .{ .certificate_file = "c", .private_key_file = "k" } },
+        .backends = .{ .map = .empty },
+        .realms = &.{.{ .id = 0, .default = true, .auth = .disabled, .routes = &.{} }},
+        .cluster = .{ .enabled = true, .secret = "0123456789abcdef", .peer_cert_file = "p", .peer_key_file = "k", .peer_ca_file = "ca" },
+    };
+    try config.validate();
+    var runtime = try prepare(t.allocator, config, "gateway.json");
+    defer runtime.deinit();
+    try t.expectEqual(1, runtime.server_quic.max_connections);
+    try t.expectEqual(64, runtime.peer_quic.?.max_connections);
+}
+
 test "a Direct profile compiles the full client settings separately from its endpoints" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -278,8 +289,8 @@ test "a Direct profile compiles the full client settings separately from its end
         .congestion_control = "newreno",
     });
     const client = profile.quic.client;
-    try t.expectEqualStrings("localhost", profile.quic.endpoints[0].host);
-    try t.expectEqual(@as(u16, 9443), profile.quic.endpoints[0].port);
+    try t.expectEqualStrings("localhost", profile.quic.unique_endpoints[0].host);
+    try t.expectEqual(@as(u16, 9443), profile.quic.unique_endpoints[0].port);
     try t.expectEqualStrings("/etc/lyune/ca.pem", client.root_cert_file.?);
     try t.expectEqualStrings("/etc/lyune/gw.pem", client.cert_file.?);
     try t.expectEqualStrings("/keys/gw.key", client.key_file.?);
@@ -331,15 +342,17 @@ test "startup and reload count distinct Direct endpoints per route before public
     try config.validate();
     var runtime = try prepare(t.allocator, config, "gateway.json");
     defer runtime.deinit();
-    const compiled = runtime.routes.entries()[0].config.quic.endpoints;
+    const compiled = runtime.routes.entries()[0].config.quic.unique_endpoints;
     try t.expectEqual(half, compiled.len);
     try t.expect(compiled[0].matches("one", 1));
     try t.expect(compiled[1].matches("other", 1));
-    try t.expectEqual(compiled.ptr, runtime.routes.entries()[1].config.quic.endpoints.ptr);
+    try t.expectEqual(compiled.ptr, runtime.routes.entries()[1].config.quic.unique_endpoints.ptr);
 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const no_change = try appendRouting(arena.allocator(), config, "gateway.json", &runtime.realms, &runtime.routes);
+    var unchanged = try RoutingPlan.init(t.allocator, config, config);
+    defer unchanged.deinit();
+    const no_change = try appendRouting(arena.allocator(), &unchanged, "gateway.json", &runtime.realms, &runtime.routes);
     try t.expectEqual(0, no_change.routes_added);
     var next = config;
     next.realms = &.{ config.realms[0], .{
@@ -350,10 +363,12 @@ test "startup and reload count distinct Direct endpoints per route before public
     } };
     try next.validate();
     try t.expectError(error.TooManyBackendConnections, prepare(t.allocator, next, "gateway.json"));
-    try t.expectError(error.TooManyBackendConnections, appendRouting(arena.allocator(), next, "gateway.json", &runtime.realms, &runtime.routes));
+    var plan = try RoutingPlan.init(t.allocator, config, next);
+    defer plan.deinit();
+    try t.expectError(error.TooManyBackendConnections, appendRouting(arena.allocator(), &plan, "gateway.json", &runtime.realms, &runtime.routes));
     try t.expectEqual(3, runtime.routes.entries().len);
     try t.expect(runtime.realms.match("two") == null);
-    try t.expectEqual(compiled.ptr, runtime.routes.entries()[0].config.quic.endpoints.ptr);
+    try t.expectEqual(compiled.ptr, runtime.routes.entries()[0].config.quic.unique_endpoints.ptr);
 }
 
 test "NATS backend compilation owns all URLs, subjects and credential paths" {

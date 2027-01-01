@@ -108,9 +108,23 @@ func sampleRSS(t *testing.T, room *lobby, stage string, auth, partial int) {
 	// Let queued writes and ACKs settle. Sample only the gateway, never
 	// the Go process which hosts both the generator and backend.
 	time.Sleep(250 * time.Millisecond)
-	snapshot := room.gateway.Snapshot(t)
-	if snapshot["inflight_auth"] != strconv.Itoa(auth) || snapshot["frame_spills"] != strconv.Itoa(partial) || snapshot["inflight_routes"] != "0" {
-		t.Fatalf("%s: unexpected gateway state %v", stage, snapshot)
+	// A periodic lease renewal is counted as a route until its backend FIN.
+	// Only this gauge may take another sample. Never retry a rejected stream,
+	// missing authentication, or incorrect number of partial frames.
+	deadline := time.Now().Add(time.Second)
+	for {
+		snapshot := room.gateway.Snapshot(t)
+		if snapshot["inflight_auth"] != strconv.Itoa(auth) || snapshot["frame_spills"] != strconv.Itoa(partial) ||
+			snapshot["rejected_streams"] != "0" || snapshot["terminal_overflows"] != "0" {
+			t.Fatalf("%s: unexpected gateway state %v", stage, snapshot)
+		}
+		if snapshot["inflight_routes"] == "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: pending routes did not drain %v", stage, snapshot)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(room.gateway.Process.Pid), "-o", "rss=").Output()
 	check(t, err)

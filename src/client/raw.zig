@@ -95,7 +95,7 @@ pub const Raw = struct {
         const action = session.receive(id, data, fin) catch |err| return session.fail(err);
         switch (action) {
             .none => {},
-            .finish_push => conn.streamWrite(id, &.{}, true) catch |err| session.fail(err),
+            .finish_push => _ = conn.finishSendIfOpen(id, .fin),
             .abort_upload => conn.closeStream(id),
             .abort_read, .abort_both => conn.discardStream(id),
         }
@@ -114,7 +114,11 @@ pub const Raw = struct {
             .stream_reset => {
                 const code = quic.c.c.picoquic_get_remote_stream_error(conn.inner, id);
                 const action = session.reset(id, code) catch |err| return session.fail(err);
-                if (action == .abort_upload) conn.closeStream(id);
+                // RESET may be the first event for a push. QUIC still owns
+                // a return half even when no application stream was created.
+                if (action == .abort_upload or quic.StreamType.fromStreamId(id) == .server_bidi) {
+                    _ = conn.finishSendIfOpen(id, .reset);
+                }
             },
             .stop_sending => {
                 session.stop(id, 0) catch |err| return session.fail(err);

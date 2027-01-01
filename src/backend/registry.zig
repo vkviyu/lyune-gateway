@@ -23,12 +23,16 @@ pub const ScopedRoute = packed struct(u32) {
 pub const TransportRegistry = struct {
     allocator: std.mem.Allocator,
     bindings: std.array_hash_map.Auto(ScopedRoute, BackendTransport) = .empty,
+    // Append-only bindings have stable indices even when a reload reallocates
+    // their storage. Cancellation and credit resumption need no route scan.
+    index_by_id: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) TransportRegistry {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *TransportRegistry) void {
+        self.index_by_id.deinit(self.allocator);
         self.bindings.deinit(self.allocator);
     }
 
@@ -37,18 +41,18 @@ pub const TransportRegistry = struct {
         const slot = try self.bindings.getOrPut(self.allocator, scope);
         if (slot.found_existing) return error.DuplicateRoute;
         slot.value_ptr.* = transport;
+        errdefer _ = self.bindings.pop();
+        const reverse = try self.index_by_id.getOrPut(self.allocator, transport.id());
+        if (!reverse.found_existing) reverse.value_ptr.* = slot.index;
     }
 
     pub fn find(self: *const TransportRegistry, scope: ScopedRoute) ?BackendTransport {
         return self.bindings.get(scope);
     }
 
-    /// 只供超时和取消反查。在途条目保存 ID，无须持有可解引用的实现指针。
     pub fn findById(self: *const TransportRegistry, id: usize) ?BackendTransport {
-        for (self.bindings.values()) |transport| {
-            if (transport.id() == id) return transport;
-        }
-        return null;
+        const index = self.index_by_id.get(id) orelse return null;
+        return self.bindings.values()[index];
     }
 
     pub const Entry = struct { scope: ScopedRoute, transport: BackendTransport };
@@ -89,7 +93,7 @@ const Stub = struct {
     pub fn sendStreamImpl(_: *Stub, handle: ?api.StreamHandle, _: []const u8, _: bool) api.TransportError!api.StreamHandle {
         return handle orelse 0;
     }
-    pub fn receiveImpl(_: *Stub) api.TransportError!?api.TransportRecv {
+    pub fn receiveImpl(_: *Stub) ?api.Receive {
         return null;
     }
     pub fn releaseRecvImpl(_: *Stub, _: api.TransportRecv) void {}
@@ -159,4 +163,24 @@ test "registration during a poll can reallocate storage without changing the cur
         try t.expectEqual(transport.id(), entry.transport.id());
     }
     try t.expect(next_poll.next() == null);
+    try t.expectEqual(1, registry.index_by_id.count());
+    try t.expectEqual(transport.id(), registry.findById(transport.id()).?.id());
+}
+
+test "a failed reverse lookup allocation does not publish a partial binding" {
+    const t = std.testing;
+    var registry = TransportRegistry.init(t.allocator);
+    defer registry.deinit();
+    var stub = Stub{};
+    const key = ScopedRoute.init(2, 3, 4);
+    try registry.bindings.ensureUnusedCapacity(t.allocator, 1);
+    {
+        registry.allocator = t.failing_allocator;
+        defer registry.allocator = t.allocator;
+        try t.expectError(error.OutOfMemory, registry.register(key, stub.transport()));
+    }
+    try t.expectEqual(null, registry.find(key));
+    try t.expectEqual(null, registry.findById(stub.transport().id()));
+    try registry.register(key, stub.transport());
+    try t.expectEqual(stub.transport().id(), registry.findById(stub.transport().id()).?.id());
 }

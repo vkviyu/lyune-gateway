@@ -38,7 +38,7 @@ pub fn accept(self: *Pushes, channel: *Channel, id: wire.Token, msg: *Message) ?
             channel.release();
         } else stream.seen_ms = channel.nowMs();
     } else {
-        if (h.response_mode != .none or h.dest_kind == .service) return null;
+        if (!h.isPushOpen()) return null;
         if (h.flags.report != (reply != null)) return null;
         var target: ?wire.Subject = null;
         if (reply) |raw| target = wire.Subject.private(channel.client.config.prefix, raw) orelse return null;
@@ -72,6 +72,23 @@ fn abort(self: *Pushes, channel: *Channel, id: wire.Token) ?Recv {
     return reset(channel, entry.value.handle);
 }
 
+/// Worker rejected a push or expired its delivery state. The handle is local
+/// to this route, while incoming messages are keyed by the broker token.
+/// A rejected OPEN is normally the last entry, so look there first.
+pub fn invalidate(self: *Pushes, channel: *Channel, handle: u64) void {
+    if (self.report) |report| {
+        if (report.handle == handle) self.report = null;
+    }
+    var i = self.streams.count();
+    while (i != 0) {
+        i -= 1;
+        if (self.streams.values()[i].handle != handle) continue;
+        self.streams.swapRemoveAt(i);
+        channel.release();
+        return;
+    }
+}
+
 pub fn disconnectOne(self: *Pushes, channel: *Channel) ?Recv {
     self.sweep = null;
     const entry = self.streams.pop() orelse return null;
@@ -84,10 +101,12 @@ pub fn scheduleSweep(self: *Pushes, now_ms: i64) bool {
     return true;
 }
 
-/// receive() finishes a sweep before processing any new messages. Walk backward
-/// so swapRemoveAt only moves entries we have already checked.
+/// The inbox drains before the sweep. New OPENs have a fresh timestamp.
+/// Walk backward so swapRemoveAt only moves entries already checked.
 pub fn expireOne(self: *Pushes, channel: *Channel) ?Recv {
     const scan = if (self.sweep) |*scan| scan else return null;
+    // Queued DATA or a local cancellation may have shortened the array since scheduling.
+    scan.remaining = @min(scan.remaining, self.streams.count());
     while (scan.remaining != 0) {
         scan.remaining -= 1;
         const stream = self.streams.values()[scan.remaining];

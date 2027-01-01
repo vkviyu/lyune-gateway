@@ -159,23 +159,17 @@ pub const FrameScanner = struct {
     /// 字节流一旦失去边界就不可信，调用方应当关闭整条连接（见设计文档 §7.5）。
     pub fn next(self: *FrameScanner) frame.FrameError!?Frame {
         const rest = self.data[self.offset..];
-        if (rest.len == 0) return null;
-
-        const frame_type = try FrameType.decode(rest[0]);
-        if (frame_type == .datagram) return error.DatagramOnStream;
-
-        const header_size = frame_type.headerSize();
-        if (rest.len < header_size) return null;
-
-        const header = try FrameHeader.decode(rest[0..header_size]);
+        const header = FrameHeader.decodeBounded(rest, self.max_frame_size) catch |err| switch (err) {
+            error.BufferTooSmall => return null,
+            else => return err,
+        };
         const total = header.frameSize();
-        if (total > self.max_frame_size) return error.FrameTooLarge;
         if (rest.len < total) return null;
 
         self.offset += total;
         return .{
             .header = header,
-            .body = rest[header_size..total],
+            .body = rest[header.headerSize()..total],
             .bytes = rest[0..total],
         };
     }
@@ -189,13 +183,6 @@ pub const FrameScanner = struct {
 // ============================================================================
 // 快捷函数
 // ============================================================================
-
-/// 快速解析帧头（不创建扫描器）。
-///
-/// 帧头变长，`data` 必须至少覆盖完整帧头，否则返回 `BufferTooSmall`。
-pub fn parseHeader(data: []const u8) frame.FrameError!FrameHeader {
-    return FrameHeader.decode(data);
-}
 
 /// 解析恰好包含一个完整帧的缓冲区，零拷贝返回帧视图。
 ///

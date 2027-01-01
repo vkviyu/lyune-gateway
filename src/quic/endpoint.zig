@@ -318,9 +318,7 @@ fn connectionIdCallback(
 
     const owner = @as(*const foundation.placement.Location, @ptrCast(@alignCast(cnx_id_cb_data)));
 
-    var entropy: [6]u8 = undefined;
-    std.Io.Threaded.global_single_threaded.io().random(&entropy);
-    const encoded = cluster_cid.encode(owner.node_id, owner.worker_id, entropy);
+    const encoded = cluster_cid.generate(owner.node_id, owner.worker_id);
 
     var new_cid: quic_c.ConnectionId = std.mem.zeroes(quic_c.ConnectionId);
     new_cid.id_len = cluster_cid.length;

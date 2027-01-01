@@ -169,4 +169,4 @@ await client.unbindChannel(2)
 
 上述事件在 C 中带 `LYUNE_` 前缀。Node 低级入口使用 `native.events`、`native.controls` 中的具名常量，`native.next(handle)` 已经复制 Buffer 并弹出队首，空队列返回 `undefined`。同一个句柄只能有一个事件消费者。
 
-当前 Raw 拨号使用 IPv4。集群 redirect 后的自动重连认证和移动端宿主绑定仍待实现。远程 Linux 与移动设备的运行验证仍在后续阶段。
+当前 Raw 拨号使用 IPv4。集群 redirect 后的自动重连认证和移动端宿主绑定仍待实现。[Linux x86_64 实测](validation.md#linux-实机验证)已覆盖 Go 客户端和 glibc 下的 C ABI。Linux Node 绑定与移动设备运行仍待验证。

@@ -24,6 +24,16 @@ pub fn shutdownLibrary() void {
 pub const Message = struct {
     raw: *c.natsMsg,
 
+    /// Exercise the real receive and release path without a broker thread.
+    pub fn forTest(bytes: []const u8) !Message {
+        // The usual connection setup initializes nats.c's message collector.
+        try check(c.nats_Open(-1));
+        library_used.store(true, .release);
+        var raw: ?*c.natsMsg = null;
+        try check(c.natsMsg_Create(&raw, "test.push", null, bytes.ptr, @intCast(bytes.len)));
+        return .{ .raw = raw.? };
+    }
+
     pub fn subject(self: *const Message) []const u8 {
         return std.mem.span(c.natsMsg_GetSubject(self.raw));
     }

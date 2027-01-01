@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/vkviyu/lyune-gateway/validation/sdk/internal/sequence"
 	"github.com/vkviyu/lyune-gateway/validation/sdk/protocol"
 )
 
@@ -242,6 +243,105 @@ func TestCallerCancellationInterruptsResponseWithoutDeadline(t *testing.T) {
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("caller cancellation left stream blocked")
+			}
+		})
+	}
+}
+
+func TestServiceRejectionRequiresEOFAndFIN(t *testing.T) {
+	for _, mode := range []protocol.ResponseMode{protocol.ResponseRequired, protocol.ResponseNone} {
+		for _, tc := range []struct {
+			name  string
+			flags protocol.Flags
+			tail  string
+			want  error
+		}{
+			{"complete", protocol.FlagEOF, "", nil},
+			{"missing-eof", 0, "", errMissingEOF},
+			{"trailing", protocol.FlagEOF, "x", sequence.ErrTrailingBytes},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", mode, tc.name), func(t *testing.T) {
+				wire, peer := newCancellationStream(t)
+				req := testOpen(t, protocol.DestService, 3, "request")
+				req.Header.Response = mode
+				rejection := testOpen(t, protocol.DestGateway, protocol.ControlGatewayError, "not admitted")
+				rejection.Header.Flags = tc.flags
+				go func() {
+					defer peer.Close()
+					_ = protocol.WriteFrame(peer, rejection)
+					if tc.tail != "" {
+						_, _ = io.WriteString(peer, tc.tail)
+					}
+				}()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				s, err := startStream(ctx, wire, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				frame, err := s.RecvFrame()
+				if frame != nil {
+					t.Fatalf("rejection exposed as data: %v", frame)
+				}
+				if tc.want != nil {
+					if !errors.Is(err, tc.want) || !wire.readCancel {
+						t.Fatalf("malformed rejection: %v, canceled %v", err, wire.readCancel)
+					}
+					return
+				}
+				if gw, ok := errors.AsType[*GatewayError](err); !ok || gw.Reason != "not admitted" || wire.readCancel {
+					t.Fatalf("complete rejection: %v, canceled %v", err, wire.readCancel)
+				}
+			})
+		}
+	}
+}
+
+func TestRawResponseLimitsAndEmptyFIN(t *testing.T) {
+	for _, mode := range []string{"oneshot", "body", "none"} {
+		t.Run(mode, func(t *testing.T) {
+			wire, peer := newCancellationStream(t)
+			go func() {
+				<-wire.closed
+				_ = peer.Close()
+			}()
+			_, err := runSDKCancellationMode(t, mode, t.Context(), wire)
+			if mode == "none" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("empty FIN without a required response: %v", err)
+			}
+		})
+	}
+	for _, extra := range []int{0, 1} {
+		t.Run(fmt.Sprintf("limit+%d", extra), func(t *testing.T) {
+			wire, peer := newCancellationStream(t)
+			first := testOpen(t, protocol.DestService, 3, "")
+			first.Header.Flags = 0
+			chunk, _ := protocol.NewData(0, make([]byte, 32<<10))
+			last, _ := protocol.NewData(protocol.FlagEOF, make([]byte, extra))
+			go func() {
+				defer peer.Close()
+				_ = protocol.WriteFrame(peer, first)
+				for range DefaultMessageLimit / len(chunk.Body) {
+					if err := protocol.WriteFrame(peer, chunk); err != nil {
+						return
+					}
+				}
+				_ = protocol.WriteFrame(peer, last)
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			h, body, err := ExchangeStreamBody(ctx, wire, testOpen(t, protocol.DestService, 3, "request"))
+			if extra > 0 {
+				if !errors.Is(err, protocol.ErrMessageTooLarge) || body != nil || h != (protocol.Header{}) {
+					t.Fatalf("oversized response leaked data: %v %d %v", h, len(body), err)
+				}
+			} else if err != nil || len(body) != DefaultMessageLimit || h != first.Header {
+				t.Fatalf("exact limit: %v %d %v", h, len(body), err)
 			}
 		})
 	}

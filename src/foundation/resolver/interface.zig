@@ -21,6 +21,7 @@ pub const ResolveHandle = struct {
     id: u64,
 };
 
+/// Borrowed lookup capability. The concrete owner shuts down the resolver.
 pub const Resolver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -34,7 +35,6 @@ pub const Resolver = struct {
             ctx: ?*anyopaque,
         ) ResolveError!ResolveHandle,
         cancel: *const fn (ptr: *anyopaque, handle: ResolveHandle) void,
-        deinit: *const fn (ptr: *anyopaque) void,
     };
 
     pub fn init(comptime T: type, impl: *T) Resolver {
@@ -54,11 +54,6 @@ pub const Resolver = struct {
                 const self: *T = @ptrCast(@alignCast(ptr));
                 self.cancel(handle);
             }
-
-            fn deinit(ptr: *anyopaque) void {
-                const self: *T = @ptrCast(@alignCast(ptr));
-                self.deinit();
-            }
         };
 
         return .{
@@ -66,7 +61,6 @@ pub const Resolver = struct {
             .vtable = &.{
                 .resolve = gen.resolve,
                 .cancel = gen.cancel,
-                .deinit = gen.deinit,
             },
         };
     }
@@ -83,9 +77,5 @@ pub const Resolver = struct {
 
     pub fn cancel(self: Resolver, handle: ResolveHandle) void {
         self.vtable.cancel(self.ptr, handle);
-    }
-
-    pub fn deinit(self: Resolver) void {
-        self.vtable.deinit(self.ptr);
     }
 };
