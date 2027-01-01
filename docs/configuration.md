@@ -41,6 +41,8 @@
 
 `cluster.handoff_queue_capacity` 和 `cluster.message_queue_capacity` 分别限制每个 Worker 的原始包和应用消息积压数。每条队列在配置容量之外保留一个出队槽，供消费者在锁外读取。两个额外槽位每个 Worker 合计预留 2,048 + 65,543 字节载荷空间。默认容量分别为 1,024 和 16。包含队列结构和所有槽位元数据的测量见[路由和传输契约复验](validation.md#路由和传输契约复验)。
 
+即使未启用多节点集群，多个 Worker 之间也使用应用消息队列。后端批量提交会集中产生推送。双 Worker 部署模板将 `cluster.message_queue_capacity` 设为 256，每个 Worker 额外预留约 15 MiB 载荷空间。按实际突发量和最慢 Worker 的排空间隔调整，压测时检查 `messages_dropped` 是否增长。队列满会拒绝交接，发送确认只证明后端接受请求，接收方仍需按业务游标补收。
+
 ## SIGHUP
 
 网关重新解析整个文件，校验通过后用一次原子写发布路由和 SNI 两个可见长度。可以追加 backend、命名 realm、域名别名和普通路由。已有 realm 的认证模式、控制路由、已有路由的 backend 引用和既有 backend 的 TLS、超时、副本列表等变更需要重启。监听、Worker 数、容量和集群参数的变更也需要重启。无效加载保留上一次成功配置。

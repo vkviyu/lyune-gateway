@@ -66,7 +66,7 @@ pub fn open(self: *DataPlane, ctx: *ConnectionContext, stream_id: u64, parsed: c
         ctx.finishResponse(stream_id, &.{});
     }
 
-    std.log.info("[ROUTE] client_stream={} -> backend_stream={} realm={} group=0x{x} route=0x{x} single={}", .{ stream_id, key.stream, ctx.realm, header.group, header.route_key, is_last });
+    std.log.debug("[ROUTE] client_stream={} -> backend_stream={} realm={} group=0x{x} route=0x{x} single={}", .{ stream_id, key.stream, ctx.realm, header.group, header.route_key, is_last });
     return true;
 }
 

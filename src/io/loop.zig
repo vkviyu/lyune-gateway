@@ -93,6 +93,19 @@ pub const IoLoop = struct {
         };
     }
 
+    /// 单 Worker 自建监听器和多 Worker 预绑定的监听器都承载多条连接。
+    /// 为突发收包留出余量，实际大小由内核按 rmem_max 截断。
+    pub fn tuneListener(self: *const Self) void {
+        if (builtin.os.tag != .linux) return;
+        const capacity: c_int = 4 * 1024 * 1024;
+        var current: c_int = 0;
+        var len: std.posix.socklen_t = @sizeOf(c_int);
+        const fd = self.udp.fd;
+        if (std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &current, &len) != 0 or current >= capacity) return;
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&capacity)) catch |err|
+            std.log.warn("QUIC listener using default UDP receive buffer: {s}", .{@errorName(err)});
+    }
+
     fn closeUdp(udp: xev.UDP) void {
         if (builtin.os.tag == .windows) {
             std.os.windows.CloseHandle(udp.fd);

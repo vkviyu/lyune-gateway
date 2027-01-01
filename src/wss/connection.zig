@@ -81,6 +81,10 @@ pub const Connection = struct {
     const State = enum { tls_handshake, http_upgrade, open, flushing_close, closing };
 
     pub fn create(context: *Context, tcp: xev.TCP) !*Connection {
+        // 同一客户端的业务回执和推送可紧邻到达，第二个小 TLS 记录不应等待前一个 ACK。
+        const no_delay: c_int = 1;
+        try std.posix.setsockopt(tcp.fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&no_delay));
+
         const allocator = context.allocator;
         const self = try allocator.create(Connection);
         errdefer allocator.destroy(self);
@@ -488,6 +492,10 @@ test "a stalled WSS close gets a fresh deadline and waits for the pending write 
     defer _ = std.c.close(tcp.fd);
     const conn = try Connection.create(&context, tcp);
     defer conn.destroy();
+    var no_delay: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    try t.expectEqual(0, std.c.getsockopt(tcp.fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &no_delay, &len));
+    try t.expect(no_delay != 0);
     conn.state = .open;
     conn.write_active = true;
     now = 5_000;

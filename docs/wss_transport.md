@@ -32,6 +32,8 @@ UDP `127.0.0.1:8443`；两个 listener 可同时工作。
 
 [listener.zig](../src/wss/listener.zig) 管监听套接字和连接集合，[connection.zig](../src/wss/connection.zig) 管一条 TCP 连接的 TLS 收发和释放时机。HTTP Upgrade 校验位于 `upgrade.zig`，RFC 6455 帧与分片位于 `websocket.zig`，Lyune 记录与流号位于 `envelope.zig` 和 `streams.zig`。`transport.zig` 把会话能力交给数据面。
 
+网关为接受的 TCP 连接启用 `TCP_NODELAY`，避免短时间内先后发送的小回执和回推因 Nagle 算法等待前一个包的确认。该选项不改变 WSS 记录边界、写队列上限和慢消费者处理。
+
 [浏览器实现](../validation/web-client/src/wss) 将握手、逻辑流、信封和帧拆开，`wss_session.ts` 只对接 IM 命令与事件。Zig 客户端通过 [src/client/wss.zig](../src/client/wss.zig) 接收宿主送入的完整二进制消息。
 
 [Go 客户端](go_sdk.md#go-客户端建连与回退) 通过 [internal/wss](../validation/sdk/internal/wss) 建立 TLS 和 HTTP Upgrade，用一个读取循环和一个写入循环调度逻辑流。`gorilla/websocket` 负责 WebSocket，标准库实现的 [protocol/wss.go](../validation/sdk/protocol/wss.go) 负责编解码每条 Lyune 记录。QUIC 和 WSS 共用 `sdk/client` 中的认证、请求和推送逻辑。

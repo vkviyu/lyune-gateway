@@ -152,9 +152,7 @@ pub const GatewayConfig = struct {
         handoff_queue_capacity: usize = 1024,
         /// 每个 Worker 的应用消息交接队列深度（跨 Worker 投递通路）。
         ///
-        /// 与 `handoff_queue_capacity` 分开：包队列是深队列浅槽位（2KB 槽位，吸收
-        /// 突发重传），应用消息队列是浅队列深槽位（64KB 槽位，低频、一轮事件循环
-        /// 就排空）。槽位大小不暴露——它由协议的单帧上限决定，调小就是静默截断。
+        /// 槽位按协议最大帧预留。批量推送时按峰值积压数设置深度，并计入每个 Worker 的内存。
         message_queue_capacity: usize = 16,
         /// 跨 Worker / 跨节点投递的选路策略（见 protocol_design §8.5 第二层）。
         placement: placement.Strategy = .affinity,
@@ -609,5 +607,6 @@ test "deployment template satisfies the multi-realm routing and credential requi
     var parsed = try load(std.testing.io, std.testing.allocator, "config/production.example.json");
     defer parsed.deinit();
     try std.testing.expectEqual(2, parsed.value.realms.len);
+    try std.testing.expectEqual(256, parsed.value.cluster.message_queue_capacity);
     for (parsed.value.realms) |realm| try std.testing.expect(realm.auth == .required);
 }

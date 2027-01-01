@@ -3,6 +3,9 @@
     "workers": 2,
     "node_id": 1
   },
+  "cluster": {
+    "message_queue_capacity": 256
+  },
   "listeners": {
     "tls": {
       "certificate_file": "/etc/lyune/tls/gateway-chain.pem",

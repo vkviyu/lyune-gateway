@@ -41,7 +41,7 @@ pub fn fanOut(
     }
     if (kind == .multicast) sent = routes.send(self, realm, parsed.bytes, null);
 
-    std.log.info("[PUSH] backend_stream={} realm={} kind={s} targets={} delivered={} routed={} unreachable={}", .{
+    std.log.debug("[PUSH] backend_stream={} realm={} kind={s} targets={} delivered={} routed={} unreachable={}", .{
         backend_stream, realm, @tagName(kind), list.count, delivered, sent.count(), report.count,
     });
     if (parsed.header.flags.report) report.send(transport, backend_stream);
@@ -58,7 +58,7 @@ pub fn deliverFromPeer(self: *DataPlane, realm: RealmId, parsed: codec.Frame) vo
     const routes = RouteSet.fromPeer(self.placement.view, list);
     const sent = routes.send(self, realm, parsed.bytes, null);
     deliverLocal(self, realm, list, parsed);
-    std.log.info("[PEER] realm={} kind={s} targets={} routed={}", .{
+    std.log.debug("[PEER] realm={} kind={s} targets={} routed={}", .{
         realm, @tagName(kind), list.count, sent.count(),
     });
 }

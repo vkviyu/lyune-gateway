@@ -50,10 +50,8 @@ pub const Config = struct {
     handoff_queue_capacity: usize,
     /// 每个 Worker 的应用消息交接队列深度（见 io/handoff.zig 的 MessageRouter）。
     ///
-    /// 与 `handoff_queue_capacity` 分开是因为两者的维度差两个数量级：包队列是
-    /// 深队列浅槽位（2KB 槽位，吸收突发重传），应用消息队列是浅队列深槽位
-    /// （64KB 槽位，低频、一轮事件循环就排空）。槽位大小**不暴露给配置**——
-    /// 它由协议的单帧上限决定，调小就是静默截断。
+    /// 单槽按完整应用帧预留。多 Worker 要为后端批量提交带来的推送突发留出容量。
+    /// 与原始包的交接容量分别配置，单机多 Worker 也会走此队列。
     message_queue_capacity: usize = 16,
     /// 跨 Worker / 跨节点投递的选路策略（设计文档 §8.5 第二层）。
     ///

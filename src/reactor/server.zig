@@ -76,6 +76,7 @@ pub const ServerDriver = struct {
         // IoLoop takes ownership of socket_fd immediately, including failure paths.
         var io_loop = try io.loop.IoLoop.init(allocator, config.bind_address, config.bind_port, loop, socket_fd);
         errdefer io_loop.deinit();
+        io_loop.tuneListener();
 
         const ed = try endpoint.Endpoint.create(allocator, config, .{ .node_id = node_id, .worker_id = thread_id });
         errdefer ed.destroy();
