@@ -81,7 +81,7 @@
 - 已有真实用户验证表明 WSS 会话能读取 Raw 用户持久化的群消息，并且双方同时在线时 Raw→WSS、WSS→Raw 两个方向的新消息都能实时到达；这证明共享认证、路由、SQLite 历史和双向在线推送链路；
 - 双向实时互通的人工证据已经关闭，但不能替代错误密码、注册、建群/入群等完整 UI 操作清单；
 - 默认本地配置的 Gateway 前端端口与 Reactor 后端端口必须分离；文档和配置统一使用 UDP 8443 / TCP 8444 接入 Gateway、UDP 9443 接入 Reactor；
-- [Linux 实机验证](validation.md#linux-实机验证)已开始，跨主机集群和长时间运行的结果仍需分开记录。
+- [Linux 实机验证](validation.md#linux-实机验证)已覆盖公网接入、同机多进程和[单机四小时负载](validation.md#linux-单机五万在线)。跨主机集群与跨保留周期的运行仍需独立记录。
 
 ## 7. 审计完成条件
 
@@ -313,3 +313,14 @@
 | AUDIT-080 | 请求 STOP 先到会占用最后一个数据槽。反过来，正文已填满数据池时，独立的空 FIN 也会导致整个流被取消。 | [接收队列](../src/backend/receive.zig)优先用预留元数据记录终止事件，仍按 FIFO 交付。单槽测试覆盖 STOP 先到、FIN 后到和预留耗尽。 |
 | AUDIT-081 | 后端发送推送时取消读取回执，STOP 插入两段正文之间。单槽里只用了 2,014 字节，随后到达的 4 字节却被拒绝。 | [副本回调](../src/backend/replica.zig)直接结束回执方向，保持推送正文连续。网关发起的请求仍向 Worker 传递 STOP。[回归](../src/backend/integration_test.zig)分别验证两种流。 |
 | AUDIT-082 | libxev 的 UDP 绑定默认允许复用。独立拨号端随机获得相同源端口时，Peer 就绪或多域后端握手可能不全。 | [IoLoop](../src/io/loop.zig)复用[独占绑定](../src/io/socket.zig)，仅接管[监听组](../src/app/listeners.zig)预先共享的描述符。回归验证临时端口不能再次绑定，并对照多 Worker 监听和真实重启记录。 |
+
+### 2027-01-01 单机负载复核
+
+负载、对照、未通过的轮次和复测数据见 [Linux 单机五万在线](validation.md#linux-单机五万在线)。以下调整没有修改帧格式、ALPN 或 SDK 接口。
+
+| 编号 | 观察 | 处理与复核 |
+| --- | --- | --- |
+| AUDIT-083 | 同一 WSS 连接先后收到小回执和本人回推，后者在低负载也会等待数十毫秒。 | [接入端](../src/wss/connection.zig)设置并测试 `TCP_NODELAY`。分别观察发送人回推和对方收件，见[版本对照](validation.md#同机版本对照)。 |
+| AUDIT-084 | 后端批量提交后集中推送，双 Worker 使用 16 槽应用消息队列时发生 46 次交接溢出，实际出现缺失收件。 | [生产模板](../config/production.example.json)显式配置 256 槽，[配置测试](../src/foundation/config.zig)锁定模板值。另测调度暂停和四小时负载。通用缺省值保留 16，仍需按部署实测容量。 |
+| AUDIT-085 | Linux 共享监听器在突发负载中出现 UDP 接收缓冲错误。单 Worker 长测的异常时段还与全量套接字枚举重合。 | [监听器](../src/reactor/server.zig)统一调用[缓冲调节](../src/io/loop.zig)，按内核限制尽量增加收包余量。正式轮使用双 Worker 和汇总采样，未将复测差异归因于某个单一因素。 |
+| AUDIT-086 | 成功请求和推送逐条产生常规日志，日志量随业务量持续增长。 | [服务转发](../src/worker/ingress/service.zig)和[投递](../src/worker/delivery/fanout.zig)的逐条成功日志改为 debug。保留告警、失败与[运行快照](operations.md)。 |

@@ -1,8 +1,8 @@
 # 当前实现状态
 
-> 2027-01-01 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
+> 2027-01-02 更新。项目处于开发与源码审计阶段，尚未发版。工具链固定为 Zig 0.16.0，详见 [评估记录](zig_0_17_migration.md)。
 
-原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession` 和 WSS 接入。本轮补齐逐流背压、接收过载隔离、Peer 预留与预热、多域后端校验、热加载发布、排空提示和本地诊断。继续使用 `lyune/2`、`lyune.v2` 和 C ABI v1。逐行审计与 [Linux 实机验证](validation.md#linux-实机验证)同步进行。实现入口见 [模块地图](directory_design.md)，行为变化及复现用例见 [审计记录](code_audit.md)。
+原始 Mac Raw QUIC 验证基线为 `425f2a6`，其后完成了 `TransportSession`、WSS 接入、逐流背压和接收过载隔离。本轮调整了 Linux QUIC 监听缓冲、WSS 小包发送、成功日志级别和双 Worker 生产模板。继续使用 `lyune/2`、`lyune.v2` 和 C ABI v1。实测范围见 [Linux 实机验证](validation.md#linux-实机验证)及[单机五万在线](validation.md#linux-单机五万在线)。实现入口见[模块地图](directory_design.md)，行为变化及复现用例见[审计记录](code_audit.md)。
 
 ## 1. 已形成闭环的能力
 
@@ -66,6 +66,8 @@
 
 ## 2. 已验证范围
 
+2027-01-01 完成 [Linux 单机五万在线](validation.md#linux-单机五万在线)。同机双 Worker 网关经 Direct QUIC 连接独立的 SQLite 业务后端。四小时主测达到每秒 1,700 条的平均背景输入目标。附加轮将每秒输入提高到 2,000 条，并把 100 份 SDK 收件库也放上云盘，持续 10 分钟。两轮均逐条核对服务端库，收发、补收和入库记录一致。网关协议与 C ABI 保持不变。
+
 [Linux 实机验证](validation.md#linux-实机验证)覆盖公网 Raw QUIC 和 WSS、原业务后端的隔离副本、单机多个独立网关进程。集群使用不同回环地址和同一 Peer 端口。此前 Mac 的[生产故障模拟](validation.md#生产故障模拟)通过测试副本映射 Peer 端口，另测了后端失联、停读、集中取消和配置重载。
 
 在途表与 L4 测量、核心回归和端到端验证见[表操作与回归](validation.md#表操作与回归)。上一轮记录见[模块职责与执行流回归](validation.md#模块职责与执行流回归)和[接收队列与最大帧复验](resource_validation.md#接收队列与最大帧复验)。此前的[资源与运维回归](validation.md#资源与运维回归)保留了资源占用和运行诊断的基线。
@@ -93,11 +95,13 @@
 - [Linux 实机验证](validation.md#linux-实机验证)已覆盖 x86_64 上的 `io_uring`、四 Worker 共享监听与 cBPF 分流、独占出站端口、Direct 背压和同机多节点恢复。其他架构和跨主机集群仍待验证。
 - 跨主机验证独立后端、forward tunnel 和 Peer 链路。客户端经公网接入已通过。
 - 3–5 节点 `tc netem` 丢包、延迟、重排、分区和长时间 soak；
-- socket `EAGAIN`、持续内存压力和发布容量下的 soak；M7 已覆盖受控慢后端、慢客户端与接收池满载；
+- 仍需独立验证 socket `EAGAIN`、持续内存压力、跨过消息保留周期的老化负载和大库冷启动。四小时单机结果的范围见[测量边界](validation.md#单机结果的适用范围)。
 - 多域 Direct 与 NATS 已在本机验证双向 TLS，生产环境的信任根、证书轮换和代理权限尚待部署验收；
 - 跨主机滚动扩缩容、集群排空和大规模同时重连。
 
 ## 3. 已知缺口
+
+四小时单机结果来自空消息库起步的隔离回环，无法推断公网、跨机或多副本容量。按本轮持续峰值估算，七天净增长会超过测试机系统盘容量。低负载 WSS 的发送人回推加快，但对方收件 P99 上升。见[资源与容量](validation.md#单机资源与容量)及[同机版本对照](validation.md#同机版本对照)。
 
 本机混合群聊和 32 轮最大帧测试在标准配置下各有一次超时或延迟超限。两项按原参数复跑通过，首次超限的原因尚未确定。2026-12-31 额外设置 `GOMAXPROCS=2` 的两组最大帧测试超时。2027-01-01 [按相同设置复测](validation.md#流终止与授权过期回归)，本轮修复前后均通过。见[Direct 双 Worker 延迟复核](validation.md#direct-双-worker-延迟复核)和[最大帧与背压复核](validation.md#最大帧与背压复核)。
 

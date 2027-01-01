@@ -4,7 +4,7 @@
 
 常规服务请求的逐流路由、一次性推送和 Peer 转发明细使用 `debug` 级别。发布构建保留 `[METRICS]`、`[HEALTH]`、路由安装结果和警告。统计业务消息时，以服务端提交和接收端确认计数为准。
 
-Linux 上，共享 QUIC 监听套接字在默认接收缓冲小于 4 MiB 时请求 4 MiB。实际生效值受内核 `rmem_max` 和 Linux 缓冲记账方式影响。可在对应网络命名空间用 `ss -ulm` 核实 `rb`，同时观察 `Udp:RcvbufErrors` 的增量。网关不会改动主机内核参数。独立出站套接字沿用系统默认值。
+Linux 上，共享 QUIC 监听套接字在默认接收缓冲小于 4 MiB 时请求 4 MiB。实际生效值受内核 `rmem_max` 和 Linux 缓冲记账方式影响。低负载时可在对应网络命名空间用 `ss -ulm` 核实监听器的 `rb`。高连接数时优先采集 `/proc/net/snmp` 的 UDP 汇总计数，避免周期性遍历全部套接字干扰测量。网关不会改动主机内核参数。独立出站套接字沿用系统默认值。
 
 [健康检查脚本](../tools/gateway-health.mjs)只使用 Node.js 内置模块。它读取单个网关的日志文件或标准输入，写入标准输出，不连接网关，也不发送信号。以下命令在仓库根目录运行。示例中的 `gateway_log` 指向当前网关的原始标准错误日志，保留 `info:` 级别和原始行序。
 
@@ -69,3 +69,12 @@ Worker 相关指标使用 `node`、`worker` 标签，SWIM 只使用 `node`。累
 ```bash
 node --test tools/gateway-health.test.mjs
 ```
+
+## 高负载时的排查顺序
+
+1. **按同一次采样合并 Worker。** 在节点和进程不变时，核对每个 Worker 的 `ready_routes`、`clients` 和 `inflight_routes`。保留每个 Worker 的峰值，避免总连接数掩盖单个 Worker 已接近上限。
+2. **区分未发、在途和漏投。** 对比计划发送、实际发送、提交确认、对方收到和收件端保存。到时先停止发新消息，单列在途排空时间，再按消息 ID 和收件人对账。群聊分别计消息数、收件份数和发送人回推。
+3. **分开看队列和内核。** 检查 `messages_dropped`、`packets_dropped`、`push_refused` 与 `Udp:RcvbufErrors` 的增量。若提交成批完成后仅应用消息交接溢出，检查各 Worker 的 `cluster.message_queue_capacity`。容量调整会增加预留内存，配置变更需要重启，见[配置说明](configuration.md)。
+4. **对齐资源和延迟的时间轴。** 将积压、业务库写等待、检查点、主机写 IOPS 与 `memory.events` 的 `high`、`oom_kill` 一起看。分别记录进程 RSS 和 `memory.stat` 的 `anon`、`file`。磁盘累计写入量用于评估 I/O 负载，库文件净增长用于估算保留空间。
+
+[单机五万在线记录](validation.md#linux-单机五万在线)包含交接溢出、云盘积压和客户端内存受限三类情况，以及调整后的复测结果。

@@ -1,0 +1,518 @@
+{
+  "main": {
+    "plan": {
+      "users": 50000,
+      "rate": 1700,
+      "seconds": 14400,
+      "goal": 24480000,
+      "ramp": 400,
+      "heartbeat_period": 90,
+      "renew_period": 2400
+    },
+    "ramp_seconds": 128.081,
+    "background": {
+      "sent": 24480000,
+      "ack": 24480000,
+      "receiver": 24480000,
+      "echo": 24480000,
+      "complete": 24480000,
+      "heartbeat": 7999723,
+      "heartbeat_sent": 7999723,
+      "refresh": 299994,
+      "refresh_sent": 299994
+    },
+    "before_drain": {
+      "sent": 24480000,
+      "ack": 24479987,
+      "receiver": 24479987,
+      "echo": 24479987,
+      "complete": 24479987
+    },
+    "during_drain": {
+      "sent": 0,
+      "ack": 13,
+      "receiver": 13,
+      "echo": 13,
+      "complete": 13
+    },
+    "timing": {
+      "senders": 50000,
+      "receivers": 50000,
+      "min_sent": 401,
+      "min_received": 401,
+      "drain_us": 10650,
+      "post_window_dispatch": 0,
+      "average_sent_per_s": 1700.0,
+      "including_drain_per_s": 1699.9987,
+      "rows_per_s_with_drain": 1711.8598
+    },
+    "verification": {
+      "final_heartbeats": 50000,
+      "min_heartbeat": 160,
+      "min_refresh": 5
+    },
+    "background_rate_by_sent_at": {
+      "1s": {
+        "min": 1629.0,
+        "median": 1700.0,
+        "max": 1766.0,
+        "p01": 1659.0,
+        "p99": 1741.0
+      },
+      "10s": {
+        "min": 1693.0,
+        "median": 1700.0,
+        "max": 1706.7,
+        "p01": 1696.0,
+        "p99": 1704.1
+      },
+      "60s": {
+        "min": 1698.8,
+        "median": 1700.0,
+        "max": 1701.1833,
+        "p01": 1699.35,
+        "p99": 1700.6667
+      },
+      "600s": {
+        "min": 1699.88,
+        "median": 1700.0,
+        "max": 1700.115,
+        "p01": 1699.9333,
+        "p99": 1700.0667
+      }
+    },
+    "background_latency_ms": {
+      "ack": {
+        "count": 24480000,
+        "avg_ms": 17.247,
+        "p50_ms": 14.5,
+        "p95_ms": 39.8,
+        "p99_ms": 51.9,
+        "p999_ms": 64.3,
+        "max_ms": 204.696
+      },
+      "receiver": {
+        "count": 24480000,
+        "avg_ms": 17.6325,
+        "p50_ms": 14.8,
+        "p95_ms": 40.7,
+        "p99_ms": 53.1,
+        "p999_ms": 65.8,
+        "max_ms": 214.679
+      },
+      "scheduled_receiver": {
+        "count": 24480000,
+        "avg_ms": 17.6973,
+        "p50_ms": 14.9,
+        "p95_ms": 40.7,
+        "p99_ms": 53.1,
+        "p999_ms": 65.9,
+        "max_ms": 229.655
+      }
+    },
+    "sdk_inbox_storage": "tmpfs",
+    "sdk": {
+      "users": 100,
+      "immediate": 80,
+      "delayed": 20,
+      "quic": 50,
+      "wss": 50,
+      "sends": 170800,
+      "direct": 85400,
+      "groups": 85400,
+      "sync": 337,
+      "expected": 597800,
+      "verified": 597800,
+      "online_ms": {
+        "count": 426663,
+        "avg_ms": 19.0903,
+        "p50_ms": 16.224,
+        "p95_ms": 42.463,
+        "p99_ms": 54.934,
+        "p999_ms": 66.538,
+        "max_ms": 182.137
+      },
+      "direct_ms": {
+        "count": 85333,
+        "avg_ms": 18.9926,
+        "p50_ms": 16.151,
+        "p95_ms": 42.278,
+        "p99_ms": 54.695,
+        "p999_ms": 66.586,
+        "max_ms": 155.604
+      },
+      "group_ms": {
+        "count": 341330,
+        "avg_ms": 19.1147,
+        "p50_ms": 16.242,
+        "p95_ms": 42.522,
+        "p99_ms": 54.979,
+        "p999_ms": 66.454,
+        "max_ms": 182.137
+      },
+      "sync_ms": {
+        "count": 337,
+        "avg_ms": 5467.2337,
+        "p50_ms": 5554.84,
+        "p95_ms": 9955.559,
+        "p99_ms": 10366.894,
+        "p999_ms": 10422.727,
+        "max_ms": 10422.727
+      },
+      "echo_ms": {
+        "count": 170800,
+        "avg_ms": 18.9918,
+        "p50_ms": 16.195,
+        "p95_ms": 42.211,
+        "p99_ms": 54.809,
+        "p999_ms": 66.51,
+        "max_ms": 174.881
+      },
+      "including_delayed_ms": {
+        "count": 427000,
+        "avg_ms": 23.3901,
+        "max_ms": 10422.727
+      }
+    },
+    "database": {
+      "background": 24480000,
+      "samples": 170800,
+      "verified_rows": 24650800,
+      "missing": 0,
+      "duplicates": 0,
+      "mismatches": 0,
+      "first_id": 1,
+      "last_id": 24650800,
+      "db_bytes": 6907576320,
+      "records_sha256": "3f43ca881fe8f600ba6eac1dc0ff93bcafa4ead34e976f59c02d3997389577dd",
+      "ack_trace_sha256": "1fd6211b2ea2c7167dd45b35b9a31bbdf1466d328af480cbf7eed1273442d63b",
+      "quick_check": "ok",
+      "foreign_key_check": "ok"
+    },
+    "gateway": {
+      "workers": 2,
+      "measurement_health_checks": 480,
+      "unready": 0,
+      "min_online_sample": 50100,
+      "peak_clients_by_worker": [
+        25197,
+        24903
+      ],
+      "messages_enqueued": 24650800,
+      "messages_dropped": 0,
+      "peak_inflight": 88,
+      "last_inflight": 0,
+      "counter_peaks": {
+        "client_udp_rejected": 0,
+        "push_refused": 0,
+        "messages_dropped": 0,
+        "packets_dropped": 0,
+        "pending_backend_failures": 0,
+        "rejected_streams": 0,
+        "flow_pauses": 0,
+        "terminal_overflows": 0
+      }
+    },
+    "udp": {
+      "measurement_udp_errors": {
+        "InErrors": 0,
+        "RcvbufErrors": 0,
+        "SndbufErrors": 0,
+        "NoPorts": 0
+      },
+      "all_udp_errors": {
+        "InErrors": 0,
+        "RcvbufErrors": 0,
+        "SndbufErrors": 0,
+        "NoPorts": 7
+      }
+    },
+    "resources": {
+      "server_cpu_pct": 116.16,
+      "server_peak_rss_MiB": 1467.05,
+      "min_available_MiB": 3718.16,
+      "host_busy_pct": 40.31,
+      "host_iowait_pct": 43.24,
+      "host_disk": {
+        "read_iops": 7.52,
+        "write_iops": 2639.59,
+        "read_MiB_s": 0.06,
+        "write_MiB_s": 26.71,
+        "busy_pct": 36.67,
+        "write_await_ms": 2.019,
+        "write_GiB": 375.42,
+        "read_GiB": 0.78
+      },
+      "server_high_events": 2004,
+      "server_oom_events": 0,
+      "db_growth_MiB_per_hour": 1641.97
+    },
+    "server_sha256": {
+      "lyune_gateway": "ee3e0ef7beb31a8fd335371244d2a4ee1976a97505ece9694af1e0c585ec1470",
+      "lyune-backend": "749b867e616cbe0c2998b7c11b8f0625eb85e5c74d39c1400da6cde0499ca4fc"
+    }
+  },
+  "disk": {
+    "plan": {
+      "users": 50000,
+      "rate": 2000,
+      "seconds": 600,
+      "goal": 1200000,
+      "ramp": 400,
+      "heartbeat_period": 90,
+      "renew_period": 2400
+    },
+    "ramp_seconds": 128.1,
+    "background": {
+      "sent": 1200000,
+      "ack": 1200000,
+      "receiver": 1200000,
+      "echo": 1200000,
+      "complete": 1200000,
+      "heartbeat": 333056,
+      "heartbeat_sent": 333056,
+      "refresh": 12494,
+      "refresh_sent": 12494
+    },
+    "before_drain": {
+      "sent": 1200000,
+      "ack": 1199971,
+      "receiver": 1199971,
+      "echo": 1199971,
+      "complete": 1199971
+    },
+    "during_drain": {
+      "sent": 0,
+      "ack": 29,
+      "receiver": 29,
+      "echo": 29,
+      "complete": 29
+    },
+    "timing": {
+      "senders": 50000,
+      "receivers": 50000,
+      "min_sent": 6,
+      "min_received": 6,
+      "drain_us": 15613,
+      "post_window_dispatch": 0,
+      "average_sent_per_s": 2000.0,
+      "including_drain_per_s": 1999.948,
+      "rows_per_s_with_drain": 2011.9476
+    },
+    "verification": {
+      "final_heartbeats": 50000,
+      "min_heartbeat": 7,
+      "min_refresh": 0
+    },
+    "background_rate_by_sent_at": {
+      "1s": {
+        "min": 1929.0,
+        "median": 2000.0,
+        "max": 2067.0,
+        "p01": 1956.0,
+        "p99": 2037.0
+      },
+      "10s": {
+        "min": 1994.3,
+        "median": 2000.0,
+        "max": 2006.4,
+        "p01": 1995.4,
+        "p99": 2004.6
+      },
+      "60s": {
+        "min": 1999.0333,
+        "median": 2000.0,
+        "max": 2000.9833,
+        "p01": 1999.35,
+        "p99": 2000.6333
+      },
+      "600s": {
+        "min": 1999.9867,
+        "median": 1999.9867,
+        "max": 1999.9867,
+        "p01": 1999.9867,
+        "p99": 1999.9867
+      }
+    },
+    "background_latency_ms": {
+      "ack": {
+        "count": 1200000,
+        "avg_ms": 18.4993,
+        "p50_ms": 16.1,
+        "p95_ms": 38.3,
+        "p99_ms": 49.7,
+        "p999_ms": 60.9,
+        "max_ms": 119.451
+      },
+      "receiver": {
+        "count": 1200000,
+        "avg_ms": 19.0026,
+        "p50_ms": 16.5,
+        "p95_ms": 39.3,
+        "p99_ms": 51.0,
+        "p999_ms": 62.5,
+        "max_ms": 122.335
+      },
+      "scheduled_receiver": {
+        "count": 1200000,
+        "avg_ms": 19.0648,
+        "p50_ms": 16.6,
+        "p95_ms": 39.3,
+        "p99_ms": 51.1,
+        "p999_ms": 62.6,
+        "max_ms": 122.4
+      }
+    },
+    "sdk_inbox_storage": "ext4",
+    "sdk": {
+      "users": 100,
+      "immediate": 80,
+      "delayed": 20,
+      "quic": 50,
+      "wss": 50,
+      "sends": 7200,
+      "direct": 3600,
+      "groups": 3600,
+      "sync": 337,
+      "expected": 25200,
+      "verified": 25200,
+      "online_ms": {
+        "count": 17663,
+        "avg_ms": 23.1033,
+        "p50_ms": 20.826,
+        "p95_ms": 43.216,
+        "p99_ms": 55.471,
+        "p999_ms": 66.923,
+        "max_ms": 73.333
+      },
+      "direct_ms": {
+        "count": 3533,
+        "avg_ms": 22.3873,
+        "p50_ms": 20.238,
+        "p95_ms": 42.627,
+        "p99_ms": 54.539,
+        "p999_ms": 63.366,
+        "max_ms": 68.403
+      },
+      "group_ms": {
+        "count": 14130,
+        "avg_ms": 23.2824,
+        "p50_ms": 20.983,
+        "p95_ms": 43.527,
+        "p99_ms": 55.646,
+        "p999_ms": 66.923,
+        "max_ms": 73.333
+      },
+      "sync_ms": {
+        "count": 337,
+        "avg_ms": 5685.1719,
+        "p50_ms": 5726.925,
+        "p95_ms": 10197.204,
+        "p99_ms": 10566.128,
+        "p999_ms": 10688.805,
+        "max_ms": 10688.805
+      },
+      "echo_ms": {
+        "count": 7200,
+        "avg_ms": 22.688,
+        "p50_ms": 20.507,
+        "p95_ms": 42.697,
+        "p99_ms": 54.424,
+        "p999_ms": 64.698,
+        "max_ms": 72.727
+      },
+      "including_delayed_ms": {
+        "count": 18000,
+        "avg_ms": 129.1098,
+        "max_ms": 10688.805
+      },
+      "inbox_check": {
+        "independent_files": 100,
+        "same_volume": true,
+        "filesystem": "ext4",
+        "quick_check": "ok",
+        "rooms": 130,
+        "expected": 25200,
+        "matched": 25200,
+        "receipt_sha256": "1cc47a323893e0905cc46184b0224bacaec4862e6ac307e30042227cc3dc229e"
+      }
+    },
+    "database": {
+      "background": 1200000,
+      "samples": 7200,
+      "verified_rows": 1207200,
+      "missing": 0,
+      "duplicates": 0,
+      "mismatches": 0,
+      "first_id": 1,
+      "last_id": 1207200,
+      "db_bytes": 344211456,
+      "records_sha256": "b5c6061db4d5b4ea28b20a08f968eb59aa75eac0768f5268dc1954def7c5b9ab",
+      "ack_trace_sha256": "181d416ceb4a8cb0dc8ab461da290a8ca2da4062840a1770f3c70d61dcb16dcf",
+      "quick_check": "ok",
+      "foreign_key_check": "ok"
+    },
+    "gateway": {
+      "workers": 2,
+      "measurement_health_checks": 20,
+      "unready": 0,
+      "min_online_sample": 50100,
+      "peak_clients_by_worker": [
+        25106,
+        24994
+      ],
+      "messages_enqueued": 1207200,
+      "messages_dropped": 0,
+      "peak_inflight": 58,
+      "last_inflight": 0,
+      "counter_peaks": {
+        "client_udp_rejected": 0,
+        "push_refused": 0,
+        "messages_dropped": 0,
+        "packets_dropped": 0,
+        "pending_backend_failures": 0,
+        "rejected_streams": 0,
+        "flow_pauses": 0,
+        "terminal_overflows": 0
+      }
+    },
+    "udp": {
+      "measurement_udp_errors": {
+        "InErrors": 0,
+        "RcvbufErrors": 0,
+        "SndbufErrors": 0,
+        "NoPorts": 0
+      },
+      "all_udp_errors": {
+        "InErrors": 0,
+        "RcvbufErrors": 0,
+        "SndbufErrors": 0,
+        "NoPorts": 41
+      }
+    },
+    "resources": {
+      "server_cpu_pct": 125.71,
+      "server_peak_rss_MiB": 1460.36,
+      "min_available_MiB": 4044.57,
+      "host_busy_pct": 40.03,
+      "host_iowait_pct": 43.37,
+      "host_disk": {
+        "read_iops": 0.35,
+        "write_iops": 2786.44,
+        "read_MiB_s": 0.01,
+        "write_MiB_s": 30.09,
+        "busy_pct": 38.04,
+        "write_await_ms": 1.679,
+        "write_GiB": 17.48,
+        "read_GiB": 0.0
+      },
+      "server_high_events": 0,
+      "server_oom_events": 0,
+      "db_growth_MiB_per_hour": 1851.88
+    },
+    "server_sha256": {
+      "lyune_gateway": "ee3e0ef7beb31a8fd335371244d2a4ee1976a97505ece9694af1e0c585ec1470",
+      "lyune-backend": "749b867e616cbe0c2998b7c11b8f0625eb85e5c74d39c1400da6cde0499ca4fc"
+    }
+  }
+}

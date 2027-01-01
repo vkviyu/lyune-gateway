@@ -43,6 +43,8 @@
 
 即使未启用多节点集群，多个 Worker 之间也使用应用消息队列。后端批量提交会集中产生推送。双 Worker 部署模板将 `cluster.message_queue_capacity` 设为 256，每个 Worker 额外预留约 15 MiB 载荷空间。按实际突发量和最慢 Worker 的排空间隔调整，压测时检查 `messages_dropped` 是否增长。队列满会拒绝交接，发送确认只证明后端接受请求，接收方仍需按业务游标补收。
 
+旧配置省略 `cluster.message_queue_capacity` 时仍使用 16 槽。[五万在线测试](validation.md#linux-单机五万在线)还把每个 Worker 的共享连接上限设为 27,000，WSS 子上限设为 256。为了容纳 90 秒的心跳间隔，测试将 `listeners.quic.idle_timeout_ms` 从默认的 30,000 调到 120,000。部署模板沿用常规连接上限和空闲超时。上线前核对客户端心跳、实际分流偏差和内存预算，变更容量后需重启。
+
 ## SIGHUP
 
 网关重新解析整个文件，校验通过后用一次原子写发布路由和 SNI 两个可见长度。可以追加 backend、命名 realm、域名别名和普通路由。已有 realm 的认证模式、控制路由、已有路由的 backend 引用和既有 backend 的 TLS、超时、副本列表等变更需要重启。监听、Worker 数、容量和集群参数的变更也需要重启。无效加载保留上一次成功配置。

@@ -6,7 +6,7 @@
 
 2026-12-31 的[冗余代码复核](code_audit.md#2026-12-31-冗余代码复核)列出触发条件、改动和测试入口。[表操作与回归](validation.md#表操作与回归)记录在途请求、L4 回程表和端到端验证的结果。早先的 Linux 交叉构建范围见[交换与推送回归](validation.md#交换与推送回归)。
 
-本机复测可从[资源和背压验证](resource_validation.md)开始。部署和排障参见[双域配置](configuration.md)、[健康检查与指标导出](operations.md)。
+容量评估从 [Linux 单机五万在线](validation.md#linux-单机五万在线)开始，按需查阅[分钟记录](../validation/results/linux-2027-01-01/minutes.csv)、[优化前后对照](validation.md#同机版本对照)和[负载下的排障顺序](operations.md#高负载时的排查顺序)。本机复测可从[资源和背压验证](resource_validation.md)开始。部署参见[双域配置](configuration.md)。
 
 ## 推荐阅读顺序
 

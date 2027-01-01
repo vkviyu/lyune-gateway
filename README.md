@@ -7,6 +7,7 @@ Lyune Gateway 是一个使用 Zig 构建的分布式实时通信网关。它负�
 - 想跑通 IM，先看 [本机运行](#配置与运行)。
 - 想逐行读代码，从 [目录与所有权](docs/directory_design.md) 和 [运行时执行流](docs/execution_flow.md) 开始。
 - 想复核行为，查看 [源码审计](docs/code_audit.md)、[验证记录](docs/validation.md)、[生产故障模拟](docs/validation.md#生产故障模拟) 和 [Linux 实机验证](docs/validation.md#linux-实机验证)。
+- 想评估容量，查看 [Linux 单机五万在线](docs/validation.md#linux-单机五万在线)。4 核 8 GB 单机在隔离回环中保持 5 万个背景账号在线，连续 4 小时平均每秒发送 1,700 条私聊。另有 100 个 SDK 账号抽样，服务端云盘共核对 24,650,800 条消息。报告单列了每秒 2,000 条的 10 分钟附加轮及其适用范围。
 
 ## 当前基线
 
